@@ -1,0 +1,27 @@
+# Normalize line endings across platforms
+* text=auto eol=lf
+
+*.c text eol=lf
+*.h text eol=lf
+*.py text eol=lf
+*.ps1 text eol=lf
+*.lua text eol=lf
+*.cfg text eol=lf
+*.cmake text eol=lf
+CMakeLists.txt text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.json text eol=lf
+*.md text eol=lf
+*.txt text eol=lf
+LICENSE text eol=lf
+LICENSE-EXCEPTION text eol=lf
+NOTICE text eol=lf
+
+*.fwpkg binary
+*.bin binary
+*.elf binary
+*.png binary
+*.jpg binary
+*.pdf binary

@@ -1,0 +1,21 @@
+Near-DAP WS63 SDK Linking Exception
+===================================
+
+Additional permission under GNU GPL version 3 section 7:
+
+If you modify this Program, or any covered work, by linking or combining it
+with the HiSpark / HiSilicon WS63 FBB SDK (`fbb_ws63`) — including its
+headers, RTOS libraries, networking/BLE/SLE/Wi-Fi libraries, precompiled
+static libraries (`interim_binary`), and bootloader/signing components —
+the licensors of this Program grant you additional permission to convey the
+resulting work. Corresponding Source for a non-source form of such a
+combination shall include the source code for the parts of Near-DAP and any
+open-source modifications you made, as well as instructions to obtain the
+compatible WS63 SDK, without requiring you to provide source code for
+closed-source vendor libraries distributed only in object form by the chip
+vendor.
+
+Note: This exception applies solely to the copyrightable portions authored
+by Near-DAP Contributors. Third-party components (such as Arm CMSIS-DAP under
+Apache-2.0 and components within `fbb_ws63`) remain governed by their
+respective licenses and terms.

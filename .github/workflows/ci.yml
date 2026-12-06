@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+        python-version: ["3.9", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run protocol & bridge unit tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Verify CLI shims and editable install
+        run: |
+          python tools/dap_usbip.py --help
+          python tools/benchmark_dap.py --help
+          python -m pip install --no-build-isolation --no-deps -e .
+          near-dap --help
+          near-dap-bench --help
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install ruff
+        run: python -m pip install ruff
+
+      - name: Lint Python sources
+        run: ruff check host tests tools
+
+      - name: Check for forbidden artifacts and personal path leaks
+        run: |
+          python - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          errors = []
+
+          for f in root.rglob("*"):
+              if ".git" in f.parts or "build" in f.parts or not f.is_file():
+                  continue
+              if f.as_posix() == ".github/workflows/ci.yml":
+                  continue
+              if f.suffix in {".fwpkg", ".pyc", ".pyo"}:
+                  errors.append(f"Forbidden binary/cache tracked: {f}")
+              if f.suffix in {".md", ".py", ".ps1", ".c", ".h", ".cfg", ".lua", ".txt", ".yml", ".yaml", ".toml"}:
+                  text = f.read_text(encoding="utf-8", errors="ignore")
+                  for pat in (r"C:\\Users\\", r"D:\\software\\DevelopEnv", r"be12-router"):
+                      if re.search(pat, text, re.IGNORECASE):
+                          errors.append(f"Personal environment reference ({pat}) in {f}")
+
+          if errors:
+              print("\n".join(errors), file=sys.stderr)
+              sys.exit(1)
+          print("Hygiene checks passed.")
+          PY

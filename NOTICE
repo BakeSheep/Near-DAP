@@ -1,0 +1,35 @@
+Near-DAP
+Copyright (c) 2026 Near-DAP Contributors
+
+This product is licensed under the GNU General Public License v3.0 or later
+(GPL-3.0-or-later), with the WS63 SDK Linking Exception described in
+LICENSE-EXCEPTION.
+
+========================================================================
+Third-Party Components and Notices
+========================================================================
+
+1. Arm CMSIS-DAP (v2.1.2)
+   Location: source/e528h_dap/cmsis_dap/
+   Upstream: https://github.com/ARM-software/CMSIS-DAP
+   Copyright: Copyright (c) 2013-2022 ARM Limited. All rights reserved.
+   License: Apache License, Version 2.0 (see source/e528h_dap/cmsis_dap/LICENSE)
+
+   Local modifications applied by Near-DAP Contributors (2026) in compliance
+   with Apache-2.0 Section 4(b):
+   - source/e528h_dap/cmsis_dap/DAP.h:
+     Extended DELAY_FAST_CYCLES macro and PIN_DELAY_FAST() from 0..3 up to
+     0..8 NOP cycles for 160 MHz WS63 SWD timing calibration.
+   - source/e528h_dap/cmsis_dap/SW_DP.c:
+     Added GCC -O2 pragma, placed hot SWD transfer functions in the
+     .patch.text.on.sram section (SWD_HOT_FUNC), and cached DAP_Data.clock_delay
+     in a local variable to minimize flash-wait jitter on WS63.
+
+2. External Build Dependency (Not Bundled in This Repository)
+   - HiSpark WS63 FBB SDK (fbb_ws63): https://gitcode.com/HiSpark/fbb_ws63
+     Contains components under Apache-2.0, BSD-3-Clause, MIT, Mulan PSL v2,
+     GPL-2.0, and vendor binary terms. Refer to the upstream SDK repository's
+     LICENSE and LICENSE.OpenSource before redistributing compiled firmware
+     binaries (.fwpkg).
+   - usbip-win2 (optional Windows runtime dependency, installed separately):
+     https://github.com/vadimgrn/usbip-win2

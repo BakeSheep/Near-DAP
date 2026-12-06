@@ -1,0 +1,258 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Near-DAP Contributors
+
+param(
+    [Parameter(Mandatory)]
+    [ValidatePattern('^COM[1-9][0-9]*$')]
+    [string]$Port,
+
+    [ValidateRange(1, 65535)]
+    [int]$TcpPort = 4441,
+
+    [ValidateRange(25, 1000)]
+    [int]$SpeedKHz = 100,
+
+    [switch]$Probe,
+
+    [switch]$CheckTarget,
+
+    [switch]$Wireless,
+
+    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair')]
+    [string]$RoleAction = ''
+)
+
+$ErrorActionPreference = 'Stop'
+$packetSize = 64
+$headerSize = 8
+$signature = 0x00504144
+$requestType = 1
+$responseType = 2
+$script:nextTag = 0
+$atCommand = if ($Wireless) { 'E5SLE' } else { 'E5DAP' }
+
+function Invoke-RoleCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine, [int]$TimeoutMs = 1500) {
+    $Serial.Write("$AtLine`r`n")
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -match '^\+E5ROLE:([A-Z]+),([A-Z]+),([A-Z]+),([0-9A-F]{12}),([0-9A-F]{12})$') {
+            return [PSCustomObject]@{
+                BootMode   = $Matches[1]
+                ActiveRole = $Matches[2]
+                LinkState  = $Matches[3]
+                LocalMac   = $Matches[4]
+                PeerMac    = $Matches[5]
+            }
+        }
+        if ($line -eq 'ERROR') {
+            return $null
+        }
+    }
+    return $null
+}
+
+function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [int]$WaitMs = 6000) {
+    $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
+    if ($null -eq $status) {
+        return
+    }
+    if ($status.ActiveRole -ne 'HOST') {
+        Write-Host "Switching $Port from $($status.ActiveRole) to HOST..."
+        $status = Invoke-RoleCommand $Serial 'AT+E5ROLE=HOST' 1500
+    }
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($null -ne $status -and $status.LinkState -ne 'READY' -and $deadline.ElapsedMilliseconds -lt $WaitMs) {
+        Start-Sleep -Milliseconds 200
+        $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
+    }
+    if ($null -ne $status) {
+        Write-Host "Unified Near-DAP [$($status.BootMode)/$($status.ActiveRole)] link=$($status.LinkState) local=$($status.LocalMac) peer=$($status.PeerMac)"
+    }
+}
+
+function Invoke-SerialDap([System.IO.Ports.SerialPort]$Serial, [byte[]]$Request) {
+    if ($Request.Length -lt 1 -or $Request.Length -gt $packetSize) {
+        throw "CMSIS-DAP request length $($Request.Length) is outside 1-$packetSize."
+    }
+    $tag = '{0:X4}' -f $script:nextTag
+    $script:nextTag = ($script:nextTag + 1) -band 0xFFFF
+    $hex = [BitConverter]::ToString($Request).Replace('-', '')
+    $Serial.Write("AT+$atCommand=$tag$hex`r`n")
+
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt 2500) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -eq "+E5DAPERR:$tag,SLE_LINK") {
+            throw 'The E528H host did not receive a reply from its SLE peer.'
+        }
+        if ($line -match "^\+E5DAP:${tag}([0-9A-F]+)$") {
+            $value = $Matches[1]
+            if (($value.Length % 2) -ne 0 -or $value.Length -gt 2 * $packetSize) {
+                throw "Invalid CMSIS-DAP serial response for tag $tag."
+            }
+            $response = [byte[]]::new($value.Length / 2)
+            for ($i = 0; $i -lt $response.Length; $i++) {
+                $response[$i] = [Convert]::ToByte($value.Substring(2 * $i, 2), 16)
+            }
+            if ($response[0] -ne $Request[0] -and $response[0] -ne 0xFF) {
+                throw "CMSIS-DAP response command mismatch for tag $tag."
+            }
+            return ,$response
+        }
+    }
+    throw "No matching CMSIS-DAP response from $Port for command 0x$('{0:X2}' -f $Request[0])."
+}
+
+function Read-Exact([IO.Stream]$Stream, [int]$Size) {
+    $buffer = [byte[]]::new($Size)
+    $offset = 0
+    while ($offset -lt $Size) {
+        $read = $Stream.Read($buffer, $offset, $Size - $offset)
+        if ($read -eq 0) {
+            if ($offset -eq 0) { return $null }
+            throw 'OpenOCD closed a partial CMSIS-DAP frame.'
+        }
+        $offset += $read
+    }
+    return ,$buffer
+}
+
+function Read-SwdDpidr([System.IO.Ports.SerialPort]$Serial) {
+    $connected = Invoke-SerialDap $Serial ([byte[]]@(2, 1))
+    if ($connected.Length -ne 2 -or $connected[1] -ne 1) {
+        throw 'The E528H could not enable its SWD pins.'
+    }
+    try {
+        $clock = [BitConverter]::GetBytes([uint32]($SpeedKHz * 1000))
+        $commands = @(
+            [byte[]](@(0x11) + $clock),
+            [byte[]]@(0x13, 0),                  # One-clock turnaround
+            [byte[]]@(0x12, 56, 255, 255, 255, 255, 255, 255, 255),
+            [byte[]]@(0x12, 16, 0x9E, 0xE7),    # JTAG-to-SWD sequence, LSB first
+            [byte[]]@(0x12, 64, 255, 255, 255, 255, 255, 255, 255, 0)
+        )
+        foreach ($command in $commands) {
+            $reply = Invoke-SerialDap $Serial $command
+            if ($reply.Length -ne 2 -or $reply[1] -ne 0) {
+                throw "SWD setup command 0x$('{0:X2}' -f $command[0]) failed."
+            }
+        }
+        $reply = Invoke-SerialDap $Serial ([byte[]]@(5, 0, 1, 2))
+        if ($reply.Length -ne 7 -or $reply[1] -ne 1 -or $reply[2] -ne 1) {
+            throw "No valid DPIDR from target at $SpeedKHz kHz. CMSIS-DAP response $([BitConverter]::ToString($reply))."
+        }
+        $dpidr = [BitConverter]::ToUInt32($reply, 3)
+        if ($dpidr -eq 0 -or $dpidr -eq [uint32]::MaxValue) {
+            throw "Invalid target DPIDR 0x$('{0:X8}' -f $dpidr)."
+        }
+        Write-Host ('SWD DPIDR = 0x{0:X8}' -f $dpidr)
+    } finally {
+        $null = Invoke-SerialDap $Serial ([byte[]]@(3))
+    }
+}
+
+function Invoke-DapClient([Net.Sockets.TcpClient]$Client, [System.IO.Ports.SerialPort]$Serial) {
+    $Client.NoDelay = $true
+    $stream = $Client.GetStream()
+    while ($true) {
+        $header = Read-Exact $stream $headerSize
+        if ($null -eq $header) { return }
+        $length = [BitConverter]::ToUInt16($header, 4)
+        if ([BitConverter]::ToUInt32($header, 0) -ne $signature -or
+            $header[6] -ne $requestType -or $length -lt 1 -or $length -gt $packetSize) {
+            throw 'Invalid OpenOCD CMSIS-DAP TCP request header.'
+        }
+        $request = Read-Exact $stream $length
+        if ($null -eq $request) { throw 'OpenOCD closed before sending the request payload.' }
+        $response = Invoke-SerialDap $Serial $request
+        $frame = [byte[]]::new($headerSize + $response.Length)
+        [Array]::Copy([BitConverter]::GetBytes([uint32]$signature), $frame, 4)
+        [Array]::Copy([BitConverter]::GetBytes([uint16]$response.Length), 0, $frame, 4, 2)
+        $frame[6] = $responseType
+        [Array]::Copy($response, 0, $frame, $headerSize, $response.Length)
+        $stream.Write($frame, 0, $frame.Length)
+    }
+}
+
+$serial = [System.IO.Ports.SerialPort]::new($Port, 115200)
+$listener = $null
+try {
+    $serial.RtsEnable = $false
+    $serial.DtrEnable = $false
+    $serial.ReadTimeout = 250
+    $serial.WriteTimeout = 1000
+    $serial.Open()
+    $serial.DiscardInBuffer()
+
+    if ($RoleAction) {
+        $cmdMap = @{
+            Status     = 'AT+E5ROLE?'
+            Auto       = 'AT+E5ROLE=AUTO'
+            Host       = 'AT+E5ROLE=HOST'
+            Target     = 'AT+E5ROLE=TARGET'
+            AutoSave   = 'AT+E5ROLE=AUTO,SAVE'
+            HostSave   = 'AT+E5ROLE=HOST,SAVE'
+            TargetSave = 'AT+E5ROLE=TARGET,SAVE'
+            Unpair     = 'AT+E5ROLE=UNPAIR'
+        }
+        $res = Invoke-RoleCommand $serial $cmdMap[$RoleAction] 2000
+        if ($null -eq $res) {
+            throw "$Port did not reply to $($cmdMap[$RoleAction]). Make sure the unified Near-DAP firmware is flashed."
+        }
+        Write-Host "Role: boot=$($res.BootMode) active=$($res.ActiveRole) link=$($res.LinkState) local=$($res.LocalMac) peer=$($res.PeerMac)"
+        return
+    }
+
+    if ($Wireless) {
+        Ensure-WirelessHost $serial
+    }
+
+    $id = Invoke-SerialDap $serial ([byte[]]@(0, 2))
+    $caps = Invoke-SerialDap $serial ([byte[]]@(0, 0xF0))
+    $size = Invoke-SerialDap $serial ([byte[]]@(0, 0xFF))
+    if ($id.Length -le 2 -or $id[1] -ne ($id.Length - 2) -or
+        $caps.Length -lt 3 -or ($caps[2] -band 1) -ne 1 -or
+        $size.Length -ne 4 -or [BitConverter]::ToUInt16($size, 2) -ne $packetSize) {
+        throw "$Port does not identify as the E528H SWD probe."
+    }
+    $product = [Text.Encoding]::ASCII.GetString($id, 2, $id.Length - 2).TrimEnd([char]0)
+    $transport = if ($Wireless) { 'SLE to SWD' } else { 'SWD' }
+    Write-Host "$product on $Port, $transport, $packetSize-byte packets."
+    if ($CheckTarget) {
+        Read-SwdDpidr $serial
+        return
+    }
+    if ($Probe) { return }
+
+    $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $TcpPort)
+    $listener.Start()
+    Write-Host "OpenOCD CMSIS-DAP TCP bridge listening on 127.0.0.1:$TcpPort."
+    while ($true) {
+        while (!$listener.Pending()) { Start-Sleep -Milliseconds 25 }
+        $client = $listener.AcceptTcpClient()
+        try {
+            Invoke-DapClient $client $serial
+        } catch {
+            Write-Warning $_.Exception.Message
+        } finally {
+            $client.Dispose()
+            try {
+                $null = Invoke-SerialDap $serial ([byte[]]@(3))
+            } catch {
+                Write-Warning "Could not release SWD pins on $Port. $($_.Exception.Message)"
+            }
+        }
+    }
+} finally {
+    if ($null -ne $listener) { $listener.Stop() }
+    $serial.Dispose()
+}

@@ -1,0 +1,4 @@
+[project]
+name = "near_dap"
+chip = "ws63"
+target = "ws63-liteos-app"
