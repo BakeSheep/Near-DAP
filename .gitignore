@@ -39,3 +39,8 @@ venv/
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Local audit and benchmark notes
+docs/code-audit-2026-12-06.md
+docs/streaming-benchmark-report.md
+docs/wifi-latency-analysis.md
