@@ -115,6 +115,8 @@ void e528h_dap_port_off(void)
     (void)uapi_pin_set_pull(DAP_SWDIO_PIN, PIN_PULL_TYPE_DISABLE);
     (void)uapi_pin_set_pull(DAP_SWCLK_PIN, PIN_PULL_TYPE_DISABLE);
     (void)uapi_pin_set_pull(DAP_NRESET_PIN, PIN_PULL_TYPE_DISABLE);
+    (void)uapi_pin_set_ds(DAP_SWDIO_PIN, PIN_DS_0);
+    (void)uapi_pin_set_ds(DAP_SWCLK_PIN, PIN_DS_0);
     enable_pad_input(DAP_SWDIO_PIN);
     enable_pad_input(DAP_SWCLK_PIN);
     enable_pad_input(DAP_NRESET_PIN);
@@ -122,6 +124,9 @@ void e528h_dap_port_off(void)
 
 void e528h_dap_port_setup(void)
 {
+    /* Moderate drive strength gives crisp 8-12 MHz SWD edges without excessive overshoot. */
+    (void)uapi_pin_set_ds(DAP_SWDIO_PIN, PIN_DS_3);
+    (void)uapi_pin_set_ds(DAP_SWCLK_PIN, PIN_DS_3);
     /* Preload SWDIO/SWCLK latches HIGH before enabling output drivers to prevent low attach glitches. */
     PIN_SWDIO_TMS_SET();
     PIN_SWCLK_TCK_SET();

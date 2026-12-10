@@ -337,8 +337,14 @@ __STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
 }
 #elif defined(__riscv)
 __STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
-  while (delay-- != 0U) {
-    __NOP();
+  if (delay != 0U) {
+    __ASM volatile (
+      "1:\n\t"
+      "nop\n\t"
+      "addi %0, %0, -1\n\t"
+      "bnez %0, 1b\n"
+      : "+r" (delay) : :
+    );
   }
 }
 #else

@@ -2872,6 +2872,133 @@ class TestNearDapUsbip(unittest.TestCase):
                 backend.close()
             self.assertFalse(fake.adv_paused)
 
+    def test_p0_perf_default_2mbps_fallback_and_full_mss_stream(self) -> None:
+        """Verify 2 Mbps default wireless baud with 921600 binary fallback, 1452 B MSS stream batch, and 100 kHz rate."""
+        self.assertEqual(near_dap.DEFAULT_HIGH_BAUD, 2000000)
+        self.assertEqual(near_dap.BIN_STREAM_MAX_PAYLOAD, 1452)
+
+        # Full TCP MSS stream batch (24 B header + 238 * 6 B = 1452 B) + 100 kHz start request
+        start_req = near_dap.encode_stream_start_req(
+            [near_dap.StreamVar(0x20000000, 4)],
+            sample_rate_hz=100_000,
+            swd_clock_hz=12_000_000,
+            flags=near_dap.STREAM_FLAG_DELTA_TS,
+            max_batch_bytes=1452,
+        )
+        self.assertEqual(struct.unpack_from("<IIH", start_req, 4), (100_000, 12_000_000, 1452))
+        hdr = struct.pack(
+            "<BBHIIQHBB",
+            near_dap.STREAM_PROTO_VERSION,
+            near_dap.STREAM_BATCH_FLAG_DELTA_TS,
+            7,
+            1,
+            0,
+            1_000_000,
+            238,
+            6,
+            1,
+        )
+        body = b"".join(struct.pack("<HI", 0 if i == 0 else 10, i) for i in range(238))
+        batch_payload = hdr + body
+        self.assertEqual(len(batch_payload), 1452)
+        wire = bytearray(
+            near_dap.encode_bin_frame(
+                near_dap.BIN_CMD_STREAM_DATA, 1, batch_payload, max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD
+            )
+        )
+        parsed_frame = near_dap.pop_bin_frame(wire, max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD)
+        self.assertIsNotNone(parsed_frame)
+        assert parsed_frame is not None
+        batch = near_dap.parse_stream_batch(parsed_frame[3], (4,))
+        self.assertEqual(batch.sample_count, 238)
+        self.assertEqual(batch.samples[0], (1_000_000, (0,)))
+        self.assertEqual(batch.samples[-1], (1_000_000 + 2370, (237,)))
+
+        # Default wireless SerialDapBackend tries 2 Mbps first and falls back to 921600 binary if 2 Mbps fails.
+        attempted_bauds: list[int] = []
+
+        class Marginal2MbpsSerial:
+            def __init__(self) -> None:
+                self.baud = 115200
+                self.bin_mode = False
+                self.at_lines: list[str] = []
+                self.rx_buf = bytearray()
+                self.tx_buf = bytearray()
+
+            def _status_payload(self) -> bytes:
+                return (
+                    struct.pack("<BBHIBBBBBHH", 2, 0xC7, 512, self.baud, 0, 1, 5, 2, 10, 0x0C, 1500)
+                    + bytes.fromhex("E21122334455")
+                    + bytes.fromhex("E266778899AA")
+                    + b"\x00" * 6
+                )
+
+            def set_baudrate(self, baud: int) -> None:
+                self.baud = baud
+                self.at_lines.clear()
+                self.rx_buf.clear()
+
+            def flush_input(self) -> None:
+                self.at_lines.clear()
+                self.rx_buf.clear()
+
+            def write(self, data: bytes) -> None:
+                if not self.bin_mode:
+                    cmd = data.decode("ascii", errors="ignore").strip()
+                    if cmd == "AT+E5ROLE?":
+                        self.at_lines.extend(["+E5ROLE:AUTO,HOST,READY,E21122334455,E266778899AA", "OK"])
+                    elif cmd.startswith("AT+E5BIN="):
+                        req_baud = int(cmd.split("=", 1)[1])
+                        attempted_bauds.append(req_baud)
+                        if req_baud > 921600:
+                            self.at_lines.append("ERROR")
+                        else:
+                            self.bin_mode = True
+                            self.at_lines.extend([f"+E5BIN:OK,{req_baud},512", "OK"])
+                    return
+                self.tx_buf.extend(data)
+                while True:
+                    frame = near_dap.pop_bin_frame(self.tx_buf)
+                    if frame is None:
+                        break
+                    cmd_type, _flags, seq, payload = frame
+                    if cmd_type == near_dap.BIN_CMD_PING:
+                        self.rx_buf.extend(
+                            near_dap.encode_bin_frame(cmd_type, seq, self._status_payload(), flags=near_dap.BIN_STATUS_OK)
+                        )
+                    elif cmd_type == near_dap.BIN_CMD_NEW_SESSION:
+                        self.rx_buf.extend(
+                            near_dap.encode_bin_frame(cmd_type, seq, payload[:8], flags=near_dap.BIN_STATUS_OK)
+                        )
+                    elif cmd_type == near_dap.BIN_CMD_EXIT_BIN:
+                        self.bin_mode = False
+                        self.rx_buf.extend(near_dap.encode_bin_frame(cmd_type, seq, b"", flags=near_dap.BIN_STATUS_OK))
+
+            def readline(self, _timeout_s: float) -> str | None:
+                return self.at_lines.pop(0) if self.at_lines else None
+
+            def read_some(self, max_bytes: int = 2048) -> bytes:
+                if not self.rx_buf:
+                    return b""
+                out = bytes(self.rx_buf[:max_bytes])
+                del self.rx_buf[:max_bytes]
+                return out
+
+            def close(self) -> None:
+                pass
+
+        fake = Marginal2MbpsSerial()
+        backend = near_dap.SerialDapBackend(
+            "COM99", wireless=True, link_wait_s=1.0, port_factory=lambda *_a, **_kw: fake
+        )
+        try:
+            self.assertEqual(backend.high_baud, 2000000)
+            self.assertEqual(attempted_bauds, [2000000, 921600])
+            self.assertTrue(backend.binary_mode)
+            self.assertEqual(fake.baud, 921600)
+        finally:
+            backend.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

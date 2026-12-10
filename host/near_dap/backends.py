@@ -378,7 +378,7 @@ class MockDapBackend(DapBackend):
                 if (
                     ver != STREAM_PROTO_VERSION
                     or not 1 <= var_count <= STREAM_MAX_VARS
-                    or not 1 <= rate_hz <= 50_000
+                    or not 1 <= rate_hz <= 100_000
                     or len(payload) < 24 + var_count * 8
                 ):
                     return bytes([subcmd, STREAM_STATUS_PARAM_ERR]) + b"\x00" * (STREAM_START_RSP_SIZE - 2)
@@ -1016,6 +1016,18 @@ class SerialDapBackend(DapBackend):
 
             if self.high_baud > 0:
                 status_dict = self._enter_binary_from_at(self.high_baud)
+                if status_dict is None and self.high_baud > 921600:
+                    # Auto-fallback from 2 Mbps to 921600 on marginal cables/bridges before AT fallback.
+                    self._serial.set_baudrate(self.at_baudrate)
+                    time.sleep(0.05)
+                    self._serial.flush_input()
+                    if self._query_role_unlocked(timeout_s=0.3) is not None:
+                        status_dict = self._enter_binary_from_at(921600)
+                        if status_dict is not None:
+                            print(
+                                f"[Near-DAP] Binary mode @ {self.high_baud} unavailable; "
+                                f"fell back to 921600 binary mode."
+                            )
                 if status_dict is not None:
                     self._binary_mode = True
                     self._packet_size = status_dict["packet_size"]

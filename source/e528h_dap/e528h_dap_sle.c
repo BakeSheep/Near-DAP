@@ -113,10 +113,12 @@ static unsigned long g_target_requests;
 static sle_dap_request_t g_rx_req_scratch;
 static sle_dap_request_t g_tgt_req_buf;
 static sle_dap_frame_t g_tgt_reply_buf;
-static uint8_t g_tgt_stream_air_buf[sizeof(uint32_t) + E528H_STREAM_MAX_PAYLOAD];
 static sle_dap_frame_t g_host_tx_frame;
 static sle_dap_frame_t g_host_rx_frame;
 static sle_dap_frame_t g_async_rx_frame;
+
+_Static_assert(E528H_STREAM_TX_HEADROOM >= sizeof(uint32_t),
+               "Stream TX headroom must fit SLE stream tag");
 
 typedef struct {
     bool valid;
@@ -1758,7 +1760,7 @@ bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], 
     return true;
 }
 
-bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
                                uint32_t *credit_waits_out, const volatile bool *abort_flag)
 {
     if (payload == NULL || size == 0U || size > E528H_STREAM_MAX_PAYLOAD) {
@@ -1774,15 +1776,16 @@ bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, const uint8_t 
         return false;
     }
 
+    /* Write the 4-byte SLE stream tag into the caller-provided leading headroom (zero copy). */
     uint32_t tag = SLE_TAG_STREAM_DATA | (uint32_t)seq;
-    (void)memcpy(g_tgt_stream_air_buf, &tag, sizeof(tag));
-    (void)memcpy(g_tgt_stream_air_buf + sizeof(tag), payload, size);
+    uint8_t *frame = payload - sizeof(tag);
+    (void)memcpy(frame, &tag, sizeof(tag));
 
     ssaps_ntf_ind_t notification = {
         .handle = handle,
         .type = SSAP_PROPERTY_TYPE_VALUE,
         .value_len = (uint16_t)(sizeof(tag) + size),
-        .value = g_tgt_stream_air_buf,
+        .value = frame,
     };
 
     uint64_t deadline = uapi_tcxo_get_us() + 80000ULL;

@@ -442,8 +442,8 @@ def encode_stream_start_req(
 ) -> bytes:
     if not 1 <= len(variables) <= STREAM_MAX_VARS:
         raise ValueError(f"variables must contain 1..{STREAM_MAX_VARS} entries")
-    if not 1 <= sample_rate_hz <= 50_000:
-        raise ValueError("sample_rate_hz must be in 1..50000")
+    if not 1 <= sample_rate_hz <= 100_000:
+        raise ValueError("sample_rate_hz must be in 1..100000")
     if not 64 <= max_batch_bytes <= BIN_STREAM_MAX_PAYLOAD:
         raise ValueError(f"max_batch_bytes must be in 64..{BIN_STREAM_MAX_PAYLOAD}")
     if not 0 <= keepalive_ms <= 0xFFFF:

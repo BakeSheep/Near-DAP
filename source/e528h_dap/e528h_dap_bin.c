@@ -12,6 +12,10 @@
 #include "tcxo.h"
 #include "uart.h"
 #include "uart_porting.h"
+#if defined(CONFIG_UART_SUPPORT_DMA)
+#include "dma.h"
+#include "hal_dma.h"
+#endif
 
 #define BIN_MAGIC_0 0xA5U
 #define BIN_MAGIC_1 0x5AU
@@ -132,7 +136,8 @@ typedef struct {
 typedef struct {
     uint16_t seq;
     uint16_t len;
-    uint8_t data[E528H_STREAM_MAX_PAYLOAD];
+    /* In-place binary wire buffer: [8 B hdr | payload | 2 B CRC16] eliminates extra wire copy. */
+    uint8_t raw[BIN_HEADER_SIZE + E528H_STREAM_MAX_PAYLOAD + BIN_CRC_SIZE];
 } bin_stream_slot_t;
 
 typedef struct {
@@ -161,10 +166,11 @@ static volatile uint32_t g_tx_tail;
 static bin_stream_slot_t g_stream_tx_ring[BIN_STREAM_RING_SLOTS];
 static volatile uint32_t g_stream_ring_head;
 static volatile uint32_t g_stream_ring_tail;
-static uint8_t g_stream_wire_buf[BIN_STREAM_WIRE_MAX_SIZE];
 static volatile bool g_stream_host_sink_only;
 static bin_stream_host_stats_t g_host_stream_stats;
 static volatile bool g_tx_busy;
+static volatile bool g_uart_tx_dma_active;
+static bool g_uart_dma_inited;
 static volatile bool g_tx_ready_signaled;
 static volatile bool g_tx_space_waiter;
 static volatile bool g_stream_space_waiter;
@@ -283,7 +289,7 @@ static const uint16_t k_crc16_table[256] __attribute__((section(".patch.rodata.o
     0x6E17U, 0x7E36U, 0x4E55U, 0x5E74U, 0x2E93U, 0x3EB2U, 0x0ED1U, 0x1EF0U,
 };
 
-__attribute__((section(".patch.text.on.sram")))
+__attribute__((section(".patch.text.on.itcm")))
 static uint16_t crc16_ccitt_update(uint16_t crc, const uint8_t *data, size_t len)
 {
     for (size_t i = 0; i < len; i++) {
@@ -633,9 +639,12 @@ static void uart0_tx_done_cb(const void *buffer, uint32_t length, const void *pa
     (void)buffer;
     (void)length;
     uint32_t cookie = (uint32_t)(uintptr_t)params;
-    if (g_uart_tx_waiting == cookie && g_uart_tx_completed != cookie) {
+    if (cookie != 0U) {
         g_uart_tx_completed = cookie;
-        osal_sem_up(&g_uart_tx_done_sem);
+        uint32_t waiting = g_uart_tx_waiting;
+        if (waiting != 0U && (int32_t)(cookie - waiting) >= 0) {
+            osal_sem_up(&g_uart_tx_done_sem);
+        }
     }
 }
 
@@ -655,11 +664,42 @@ static void signal_tx_ready(void)
     }
 }
 
+static uint32_t frame_stream_slot_inplace(bin_stream_slot_t *s)
+{
+    uint16_t slen = s->len;
+    s->raw[0] = BIN_MAGIC_0;
+    s->raw[1] = BIN_MAGIC_1;
+    s->raw[2] = BIN_CMD_STREAM_DATA;
+    s->raw[3] = BIN_STATUS_OK;
+    put_u16_le(s->raw + 4U, s->seq);
+    put_u16_le(s->raw + 6U, slen);
+    uint16_t crc = crc16_ccitt_update(0xFFFFU, s->raw + 2U, 6U + (size_t)slen);
+    put_u16_le(s->raw + BIN_HEADER_SIZE + slen, crc);
+    return BIN_HEADER_SIZE + (uint32_t)slen + BIN_CRC_SIZE;
+}
+
 static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
 {
     if (data == NULL || len == 0U) {
         return false;
     }
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    if (g_uart_tx_dma_active) {
+        uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
+        uart_write_dma_config_t dma_cfg = {
+            .src_width = HAL_DMA_TRANSFER_WIDTH_8,
+            .dest_width = HAL_DMA_TRANSFER_WIDTH_8,
+            .burst_length = HAL_DMA_BURST_TRANSACTION_LENGTH_1,
+            .priority = HAL_DMA_CH_PRIORITY_0,
+        };
+        int32_t dma_ret = uapi_uart_write_by_dma(UART_BUS_0, data, len, &dma_cfg);
+        uart_porting_unlock(UART_BUS_0, tx_lock);
+        if (dma_ret == 0 || dma_ret == (int32_t)len) {
+            return true;
+        }
+        return uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len;
+    }
+#endif
     if (g_uart_tx_done_sem_ready) {
         /* Hold UART0 TX mutex across the whole binary frame so SDK debug prints cannot interleave mid-frame. */
         uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
@@ -667,21 +707,20 @@ static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
             ++g_uart_tx_cookie;
         }
         uint32_t cookie = g_uart_tx_cookie;
-        g_uart_tx_completed = 0U;
         g_uart_tx_waiting = cookie;
         errcode_t ret = uapi_uart_write_int(UART_BUS_0, data, len, (void *)(uintptr_t)cookie, uart0_tx_done_cb);
         if (ret == ERRCODE_SUCC) {
             /* The driver owns this buffer until its callback, including after a timed-out wait. */
             uint8_t timeouts = 0U;
-            while (g_uart_tx_completed != cookie) {
+            while ((int32_t)(g_uart_tx_completed - cookie) < 0) {
                 if (osal_sem_down_timeout(&g_uart_tx_done_sem, BIN_UART_TX_DONE_TIMEOUT_MS) == OSAL_ETIME &&
-                    g_uart_tx_completed != cookie) {
+                    (int32_t)(g_uart_tx_completed - cookie) < 0) {
                     if (++timeouts >= BIN_UART_TX_MAX_TIMEOUTS && !uapi_uart_has_pending_transmissions(UART_BUS_0)) {
                         break;
                     }
                 }
             }
-            bool ok = (g_uart_tx_completed == cookie);
+            bool ok = ((int32_t)(g_uart_tx_completed - cookie) >= 0);
             g_uart_tx_waiting = 0U;
             uart_porting_unlock(UART_BUS_0, tx_lock);
             return ok;
@@ -691,6 +730,103 @@ static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
     }
     return uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len;
 }
+
+#if !defined(CONFIG_UART_SUPPORT_DMA)
+/* Pipelined 2-fragment stream TX over uapi_uart_write_int eliminates inter-frame UART gaps. */
+static void uart0_drain_stream_pipelined_int(void)
+{
+    if (!g_uart_tx_done_sem_ready) {
+        return;
+    }
+    uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
+    uint32_t inflight_cookies[2] = {0U, 0U};
+    uint8_t inflight_cnt = 0U;
+
+    for (;;) {
+        /* Top up to 2 queued fragments while no higher-priority reply is pending. */
+        while (inflight_cnt < 2U && g_bin_active && !g_stream_tx_paused && g_tx_tail == g_tx_head) {
+            uint32_t next_idx = g_stream_ring_tail + inflight_cnt;
+            if (next_idx == g_stream_ring_head) {
+                break;
+            }
+            bin_stream_slot_t *s = &g_stream_tx_ring[next_idx & BIN_STREAM_RING_MASK];
+            if (s->len == 0U || s->len > E528H_STREAM_MAX_PAYLOAD) {
+                if (inflight_cnt == 0U) {
+                    __asm__ volatile("" ::: "memory");
+                    g_stream_ring_tail = g_stream_ring_tail + 1U;
+                    wake_stream_space_waiter();
+                    continue;
+                }
+                break;
+            }
+            uint32_t wire_len = frame_stream_slot_inplace(s);
+            if (++g_uart_tx_cookie == 0U) {
+                ++g_uart_tx_cookie;
+            }
+            uint32_t cookie = g_uart_tx_cookie;
+            if (inflight_cnt == 0U) {
+                g_uart_tx_waiting = cookie;
+            }
+            if (uapi_uart_write_int(UART_BUS_0, s->raw, wire_len, (void *)(uintptr_t)cookie,
+                                    uart0_tx_done_cb) != ERRCODE_SUCC) {
+                if (inflight_cnt == 0U) {
+                    g_uart_tx_waiting = 0U;
+                    bool sent = (uapi_uart_write(UART_BUS_0, s->raw, wire_len, 0) == (int32_t)wire_len);
+                    unsigned int irq = osal_irq_lock();
+                    if (sent) {
+                        g_host_stream_stats.uart_tx_frames++;
+                    } else {
+                        g_host_stream_stats.uart_tx_drops++;
+                    }
+                    osal_irq_restore(irq);
+                    __asm__ volatile("" ::: "memory");
+                    g_stream_ring_tail = g_stream_ring_tail + 1U;
+                    wake_stream_space_waiter();
+                }
+                break;
+            }
+            inflight_cookies[inflight_cnt++] = cookie;
+        }
+
+        if (inflight_cnt == 0U) {
+            break;
+        }
+
+        uint32_t wait_cookie = inflight_cookies[0];
+        uint8_t timeouts = 0U;
+        while ((int32_t)(g_uart_tx_completed - wait_cookie) < 0) {
+            if (osal_sem_down_timeout(&g_uart_tx_done_sem, BIN_UART_TX_DONE_TIMEOUT_MS) == OSAL_ETIME &&
+                (int32_t)(g_uart_tx_completed - wait_cookie) < 0) {
+                if (++timeouts >= BIN_UART_TX_MAX_TIMEOUTS && !uapi_uart_has_pending_transmissions(UART_BUS_0)) {
+                    break;
+                }
+            }
+        }
+        bool ok = ((int32_t)(g_uart_tx_completed - wait_cookie) >= 0);
+        unsigned int irq = osal_irq_lock();
+        if (ok) {
+            g_host_stream_stats.uart_tx_frames++;
+        } else {
+            g_host_stream_stats.uart_tx_drops++;
+        }
+        if (inflight_cnt == 2U) {
+            inflight_cookies[0] = inflight_cookies[1];
+            inflight_cnt = 1U;
+            g_uart_tx_waiting = inflight_cookies[0];
+        } else {
+            inflight_cnt = 0U;
+            g_uart_tx_waiting = 0U;
+        }
+        osal_irq_restore(irq);
+        __asm__ volatile("" ::: "memory");
+        g_stream_ring_tail = g_stream_ring_tail + 1U;
+        wake_stream_space_waiter();
+    }
+
+    g_uart_tx_waiting = 0U;
+    uart_porting_unlock(UART_BUS_0, tx_lock);
+}
+#endif
 
 static int bin_uart_tx_task(void *arg)
 {
@@ -733,32 +869,24 @@ static int bin_uart_tx_task(void *arg)
             } else {
                 g_stream_tx_in_flight = true;
                 osal_irq_restore(irq);
-                bin_stream_slot_t *s = &g_stream_tx_ring[g_stream_ring_tail & BIN_STREAM_RING_MASK];
-                uint16_t slen = s->len;
-                uint16_t sseq = s->seq;
-                if (slen > 0U && slen <= E528H_STREAM_MAX_PAYLOAD) {
-                    g_stream_wire_buf[0] = BIN_MAGIC_0;
-                    g_stream_wire_buf[1] = BIN_MAGIC_1;
-                    g_stream_wire_buf[2] = BIN_CMD_STREAM_DATA;
-                    g_stream_wire_buf[3] = BIN_STATUS_OK;
-                    put_u16_le(g_stream_wire_buf + 4U, sseq);
-                    put_u16_le(g_stream_wire_buf + 6U, slen);
-                    (void)memcpy(g_stream_wire_buf + BIN_HEADER_SIZE, s->data, slen);
-                    uint16_t crc = crc16_ccitt_update(0xFFFFU, g_stream_wire_buf + 2U, 6U + (size_t)slen);
-                    put_u16_le(g_stream_wire_buf + BIN_HEADER_SIZE + slen, crc);
-                    uint32_t wire_len = BIN_HEADER_SIZE + (uint32_t)slen + BIN_CRC_SIZE;
-                    __asm__ volatile("" ::: "memory");
-                    g_stream_ring_tail = g_stream_ring_tail + 1U;
-                    wake_stream_space_waiter();
-                    bool sent = uart0_send_frame_async(g_stream_wire_buf, wire_len);
-                    irq = osal_irq_lock();
-                    if (sent) {
-                        g_host_stream_stats.uart_tx_frames++;
-                    } else {
-                        g_host_stream_stats.uart_tx_drops++;
+#if !defined(CONFIG_UART_SUPPORT_DMA)
+                if (g_uart_tx_done_sem_ready) {
+                    uart0_drain_stream_pipelined_int();
+                } else
+#endif
+                {
+                    bin_stream_slot_t *s = &g_stream_tx_ring[g_stream_ring_tail & BIN_STREAM_RING_MASK];
+                    if (s->len > 0U && s->len <= E528H_STREAM_MAX_PAYLOAD) {
+                        uint32_t wire_len = frame_stream_slot_inplace(s);
+                        bool sent = uart0_send_frame_async(s->raw, wire_len);
+                        irq = osal_irq_lock();
+                        if (sent) {
+                            g_host_stream_stats.uart_tx_frames++;
+                        } else {
+                            g_host_stream_stats.uart_tx_drops++;
+                        }
+                        osal_irq_restore(irq);
                     }
-                    osal_irq_restore(irq);
-                } else {
                     __asm__ volatile("" ::: "memory");
                     g_stream_ring_tail = g_stream_ring_tail + 1U;
                     wake_stream_space_waiter();
@@ -790,7 +918,7 @@ static bool queue_stream_batch_locked(uint16_t seq, const uint8_t *payload, uint
     bin_stream_slot_t *slot = &g_stream_tx_ring[head & BIN_STREAM_RING_MASK];
     slot->seq = seq;
     slot->len = len;
-    (void)memcpy(slot->data, payload, len);
+    (void)memcpy(slot->raw + BIN_HEADER_SIZE, payload, len);
     __asm__ volatile("" ::: "memory");
     g_stream_ring_head = head + 1U;
     return true;
@@ -1028,9 +1156,20 @@ static void switch_uart0_to_binary(uint32_t baudrate)
         .stop_bits = UART_STOP_BIT_1,
         .parity = UART_PARITY_NONE,
     };
+    bool use_tx_dma = false;
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    if (!g_uart_dma_inited) {
+        if (uapi_dma_init() == ERRCODE_SUCC && uapi_dma_open() == ERRCODE_SUCC) {
+            g_uart_dma_inited = true;
+        }
+    }
+    use_tx_dma = g_uart_dma_inited;
+#endif
     uart_extra_attr_t extra_attr = {
-        .tx_dma_enable = false,
-        .tx_int_threshold = (baudrate >= 1500000U) ? UART_FIFO_INT_TX_LEVEL_1_2 : UART_FIFO_INT_TX_LEVEL_1_4,
+        .tx_dma_enable = use_tx_dma,
+        .tx_int_threshold = use_tx_dma
+                                ? UART_FIFO_INT_TX_LEVEL_1_2
+                                : ((baudrate >= 1500000U) ? UART_FIFO_INT_TX_LEVEL_1_2 : UART_FIFO_INT_TX_LEVEL_1_4),
         .rx_dma_enable = false,
         .rx_int_threshold = (baudrate <= 921600U) ? UART_FIFO_INT_RX_LEVEL_1_CHARACTER : UART_FIFO_INT_RX_LEVEL_1_4,
     };
@@ -1065,6 +1204,7 @@ static void switch_uart0_to_binary(uint32_t baudrate)
     (void)uapi_uart_deinit(UART_BUS_0);
     if (uapi_uart_init(UART_BUS_0, &pins, &attr, &extra_attr, &buf_cfg) != ERRCODE_SUCC) {
         g_bin_active = false;
+        g_uart_tx_dma_active = false;
         g_bin_baudrate = 115200U;
         e528h_dap_sle_set_async_mode(false);
         at_uart_init();
@@ -1077,6 +1217,7 @@ static void switch_uart0_to_binary(uint32_t baudrate)
         16U,
         bin_uart_rx_cb);
     g_bin_baudrate = baudrate;
+    g_uart_tx_dma_active = use_tx_dma;
     g_bin_active = true;
     e528h_dap_sle_set_async_mode(true);
     if (g_bin_tx_wake_ready) {
@@ -1105,6 +1246,7 @@ static void switch_uart0_to_at(void)
     }
     wait_uart0_tx_idle(50U);
     g_bin_baudrate = 115200U;
+    g_uart_tx_dma_active = false;
     g_bin_rx_error_streak = 0U;
     g_bin_wired_used = false;
     g_sle_stream_keepalive_us = 0ULL;
@@ -1997,7 +2139,8 @@ void e528h_dap_bin_start(void)
     osal_kthread_lock();
     osal_task *uart_tx_task = osal_kthread_create(bin_uart_tx_task, NULL, "E528hUartTx", 0x1000);
     if (uart_tx_task != NULL) {
-        osal_kthread_set_priority(uart_tx_task, 15);
+        /* Above bt_sdk/bt_service (12) so 15 us DMA re-arm never starves the 64 B UART TX FIFO. */
+        osal_kthread_set_priority(uart_tx_task, 11);
         osal_kfree(uart_tx_task);
     } else {
         osal_printk("E528H BIN DAP: could not start uart tx worker\r\n");

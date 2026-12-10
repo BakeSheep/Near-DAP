@@ -7,15 +7,19 @@
 #ifndef E528H_DAP_CONFIG_H
 #define E528H_DAP_CONFIG_H
 
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "hal_gpio_v150_regs_def.h"
 #include "platform_core.h"
 #include "tcxo.h"
 
-#define CPU_CLOCK 160000000U
-#define IO_PORT_WRITE_CYCLES 4U
-#define DELAY_FAST_CYCLES 8U
+/* WS63 RV32 application core runs at 240 MHz (480 MHz PLL / 2), verified via rdcycle() vs TCXO. */
+#define CPU_CLOCK 240000000U
+#define IO_PORT_WRITE_CYCLES 10U
+#define DELAY_SLOW_CYCLES 4U
+#define DELAY_FAST_CYCLES 5U
+#define DAP_SWJ_TURBO_CLOCK 12000000U
 #define DAP_DEFAULT_SWJ_CLOCK 100000U
 #define DAP_DEFAULT_PORT 1U
 #define DAP_SWD 1U
@@ -106,13 +110,13 @@ static inline __attribute__((always_inline)) uint32_t PIN_SWDIO_TMS_IN(void)
     return (DAP_DATA_GPIO->gpio_sw_out & DAP_SWDIO_BIT) != 0U;
 }
 
+_Static_assert(offsetof(gpio_group_regs_t, gpio_data_clr) - offsetof(gpio_group_regs_t, gpio_data_set) == 4U,
+               "GPIO data_set and data_clr registers must be adjacent");
+
 static inline __attribute__((always_inline)) void PIN_SWDIO_OUT(uint32_t value)
 {
-    if ((value & 1U) != 0U) {
-        PIN_SWDIO_TMS_SET();
-    } else {
-        PIN_SWDIO_TMS_CLR();
-    }
+    uintptr_t reg = (uintptr_t)&DAP_DATA_GPIO->gpio_data_clr - ((value & 1U) << 2U);
+    *(volatile uint32_t *)reg = DAP_SWDIO_BIT;
 }
 
 #define PIN_SWDIO_IN() PIN_SWDIO_TMS_IN()

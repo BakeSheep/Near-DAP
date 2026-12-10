@@ -63,6 +63,20 @@
 #define WIFI_ETH_HDR_LEN 14U
 #define WIFI_IPV4_MIN_HDR_LEN 20U
 #define WIFI_IP_PROTO_TCP 6U
+/* During Wi-Fi bulk autonomous streaming, packets above this Ethernet length
+ * skip the ICMP low-latency bypass so WS63 DMAC enables 802.11ax A-MPDU
+ * performance mode; control replies and small FINAL batches stay low-latency. */
+#define WIFI_STREAM_BULK_FRAME_LEN 600U
+#define WIFI_STREAM_IOV_MAX 4U
+
+#if defined(__GNUC__)
+#define WIFI_HOOK_ITCM_FUNC __attribute__((section(".patch.text.on.itcm")))
+#else
+#define WIFI_HOOK_ITCM_FUNC
+#endif
+
+_Static_assert(E528H_STREAM_TX_HEADROOM >= WIFI_DAP_HEADER_SIZE,
+               "Stream TX headroom must fit Wi-Fi DAP header");
 
 typedef struct {
     void *next;
@@ -152,6 +166,7 @@ static bool g_config_saved;
 static volatile int g_wifi_client_fd = -1;
 static volatile uint32_t g_wifi_client_generation;
 static volatile bool g_wifi_client_closing;
+static volatile bool g_wifi_stream_active;
 static volatile uint64_t g_wifi_last_rx_us;
 static volatile bool g_sta_assoc_failed;
 static volatile wifi_dap_reason_t g_last_reason;
@@ -164,15 +179,17 @@ static volatile wifi_dap_state_t g_state;
 static ip4_addr_t g_address;
 static uint8_t g_wifi_rx_buf[WIFI_DAP_RX_BUF_SIZE];
 static uint8_t g_wifi_tx_buf[WIFI_DAP_TX_BUF_SIZE];
-static uint8_t g_wifi_stream_tx_frame[WIFI_DAP_HEADER_SIZE + E528H_STREAM_MAX_PAYLOAD];
 
-static uint32_t wifi_dap_tx_low_latency_hook(wifi_oal_netbuf_t **netbuf, void *hmac_vap)
+WIFI_HOOK_ITCM_FUNC static uint32_t wifi_dap_tx_low_latency_hook(wifi_oal_netbuf_t **netbuf, void *hmac_vap)
 {
     (void)hmac_vap;
     if (netbuf == NULL || *netbuf == NULL) {
         return WIFI_OAL_CONTINUE;
     }
     wifi_oal_netbuf_t *buf = *netbuf;
+    if (g_wifi_stream_active && buf->len > WIFI_STREAM_BULK_FRAME_LEN) {
+        return WIFI_OAL_CONTINUE;
+    }
     const uint8_t *data = buf->data;
     if (data == NULL || buf->len < WIFI_ETH_HDR_LEN + WIFI_IPV4_MIN_HDR_LEN + 4U) {
         return WIFI_OAL_CONTINUE;
@@ -425,6 +442,43 @@ static bool send_frame_locked(int fd, uint32_t generation, const uint8_t *frame,
     return ok;
 }
 
+static bool send_iov(int fd, struct iovec *iov, size_t count)
+{
+    size_t idx = 0U;
+    while (idx < count) {
+        ssize_t sent = lwip_writev(fd, &iov[idx], (int)(count - idx));
+        if (sent <= 0) {
+            return false;
+        }
+        size_t rem = (size_t)sent;
+        while (idx < count && rem > 0U) {
+            if (rem >= iov[idx].iov_len) {
+                rem -= iov[idx].iov_len;
+                idx++;
+            } else {
+                iov[idx].iov_base = (uint8_t *)iov[idx].iov_base + rem;
+                iov[idx].iov_len -= rem;
+                rem = 0U;
+            }
+        }
+    }
+    return true;
+}
+
+static bool send_iov_locked(int fd, uint32_t generation, struct iovec *iov, size_t count)
+{
+    (void)osal_mutex_lock(&g_wifi_tx_mutex);
+    bool ok = false;
+    if (!g_wifi_client_closing && g_wifi_client_fd == fd && g_wifi_client_generation == generation) {
+        ok = send_iov(fd, iov, count);
+        if (!ok) {
+            fail_client_locked(fd);
+        }
+    }
+    osal_mutex_unlock(&g_wifi_tx_mutex);
+    return ok;
+}
+
 static void put_frame_header(uint8_t *frame, uint16_t length, uint8_t type, uint8_t flags)
 {
     (void)memcpy(frame, g_dap_signature, sizeof(g_dap_signature));
@@ -434,10 +488,15 @@ static void put_frame_header(uint8_t *frame, uint16_t length, uint8_t type, uint
     frame[7] = flags;
 }
 
-bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
-                               const volatile bool *abort_flag)
+void e528h_dap_wifi_set_stream_active(bool active)
 {
-    if (payload == NULL || size == 0U || size > E528H_STREAM_MAX_PAYLOAD ||
+    g_wifi_stream_active = active;
+}
+
+bool e528h_dap_wifi_send_stream_batch(uint32_t generation, uint8_t *const *payloads, const uint16_t *seqs,
+                                      const uint16_t *sizes, size_t count, const volatile bool *abort_flag)
+{
+    if (payloads == NULL || seqs == NULL || sizes == NULL || count == 0U || count > WIFI_STREAM_IOV_MAX ||
         (abort_flag != NULL && *abort_flag)) {
         return false;
     }
@@ -445,9 +504,17 @@ bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t
     if (fd < 0) {
         return false;
     }
-    put_frame_header(g_wifi_stream_tx_frame, size, WIFI_DAP_STREAM_DATA, (uint8_t)seq);
-    (void)memcpy(g_wifi_stream_tx_frame + WIFI_DAP_HEADER_SIZE, payload, size);
-    return send_frame_locked(fd, generation, g_wifi_stream_tx_frame, WIFI_DAP_HEADER_SIZE + size);
+    struct iovec iov[WIFI_STREAM_IOV_MAX];
+    for (size_t i = 0U; i < count; i++) {
+        if (payloads[i] == NULL || sizes[i] == 0U || sizes[i] > E528H_STREAM_MAX_PAYLOAD) {
+            return false;
+        }
+        uint8_t *frame = payloads[i] - WIFI_DAP_HEADER_SIZE;
+        put_frame_header(frame, sizes[i], WIFI_DAP_STREAM_DATA, (uint8_t)seqs[i]);
+        iov[i].iov_base = frame;
+        iov[i].iov_len = (size_t)WIFI_DAP_HEADER_SIZE + (size_t)sizes[i];
+    }
+    return send_iov_locked(fd, generation, iov, count);
 }
 
 static int wifi_command_worker(void *arg)
@@ -681,6 +748,7 @@ static int serve_client(int fd, int listener, int udp_fd, const wifi_dap_config_
 
     receive_requests(fd, listener, udp_fd, config, netif, address, session, &handover_fd);
     g_wifi_client_closing = true;
+    g_wifi_stream_active = false;
     e528h_dap_abort_transfer(session);
     e528h_dap_stream_request_stop(session);
     (void)osal_mutex_lock(&g_wifi_tx_mutex);

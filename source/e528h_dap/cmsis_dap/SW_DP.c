@@ -25,9 +25,9 @@
  *
  *---------------------------------------------------------------------------
  * Modified by Near-DAP Contributors (2026) in compliance with Apache-2.0
- * Section 4(b): added GCC -O2 pragma, placed hot SWD transfer functions in
- * .patch.text.on.sram (SWD_HOT_FUNC), and cached DAP_Data.clock_delay in a
- * local variable to minimize flash-wait jitter on WS63.
+ * Section 4(b): added GCC -O2 pragma, placed Fast/Turbo SWD transfer paths in
+ * .patch.text.on.itcm (Slow in .patch.text.on.sram), added balanced Fast/Turbo
+ * half-cycle delays, out-of-loop XOR-fold parity, and cached clock_delay.
  *---------------------------------------------------------------------------*/
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -38,10 +38,43 @@
 #include "DAP.h"
 
 #if defined(__GNUC__)
-#define SWD_HOT_FUNC __attribute__((section(".patch.text.on.sram")))
+#define SWD_ITCM_FUNC __attribute__((section(".patch.text.on.itcm"), noinline))
+#define SWD_ITCM_ENTRY __attribute__((section(".patch.text.on.itcm")))
+#define SWD_SRAM_FUNC __attribute__((section(".patch.text.on.sram"), noinline))
 #else
-#define SWD_HOT_FUNC
+#define SWD_ITCM_FUNC
+#define SWD_ITCM_ENTRY
+#define SWD_SRAM_FUNC
 #endif
+
+static inline __attribute__((always_inline)) uint32_t swd_parity32(uint32_t v)
+{
+  v ^= v >> 16U;
+  v ^= v >> 8U;
+  v ^= v >> 4U;
+  v ^= v >> 2U;
+  v ^= v >> 1U;
+  return v & 1U;
+}
+
+static inline __attribute__((always_inline)) void pin_delay_fast_low(void)
+{
+  __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP(); __NOP();
+}
+
+static inline __attribute__((always_inline)) void pin_delay_fast_high(void)
+{
+  __NOP(); __NOP(); __NOP();
+}
+
+static inline __attribute__((always_inline)) void pin_delay_turbo_low(void)
+{
+  __NOP(); __NOP(); __NOP();
+}
+
+static inline __attribute__((always_inline)) void pin_delay_turbo_high(void)
+{
+}
 
 
 // SW Macros
@@ -51,25 +84,26 @@
 
 #define SW_CLOCK_CYCLE()                \
   PIN_SWCLK_CLR();                      \
-  PIN_DELAY();                          \
+  PIN_DELAY_LOW();                      \
   PIN_SWCLK_SET();                      \
-  PIN_DELAY()
+  PIN_DELAY_HIGH()
 
 #define SW_WRITE_BIT(bit)               \
   PIN_SWDIO_OUT(bit);                   \
   PIN_SWCLK_CLR();                      \
-  PIN_DELAY();                          \
+  PIN_DELAY_LOW();                      \
   PIN_SWCLK_SET();                      \
-  PIN_DELAY()
+  PIN_DELAY_HIGH()
 
 #define SW_READ_BIT(bit)                \
   PIN_SWCLK_CLR();                      \
-  PIN_DELAY();                          \
+  PIN_DELAY_LOW();                      \
   bit = PIN_SWDIO_IN();                 \
   PIN_SWCLK_SET();                      \
-  PIN_DELAY()
+  PIN_DELAY_HIGH()
 
-#define PIN_DELAY() PIN_DELAY_SLOW(DAP_Data.clock_delay)
+#define PIN_DELAY_LOW()  PIN_DELAY_SLOW(DAP_Data.clock_delay)
+#define PIN_DELAY_HIGH() PIN_DELAY_SLOW(DAP_Data.clock_delay)
 
 
 // Generate SWJ Sequence
@@ -148,8 +182,8 @@ void SWD_Sequence (uint32_t info, const uint8_t *swdo, uint8_t *swdi) {
 //   request: A[3:2] RnW APnDP
 //   data:    DATA[31:0]
 //   return:  ACK[2:0]
-#define SWD_TransferFunction(speed)     /**/                                    \
-SWD_HOT_FUNC static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *data) { \
+#define SWD_TransferFunction(speed, attr) /**/                                  \
+attr static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *data) {    \
   uint32_t ack;                                                                 \
   uint32_t bit;                                                                 \
   uint32_t val;                                                                 \
@@ -197,14 +231,12 @@ SWD_HOT_FUNC static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *dat
     if (request & DAP_TRANSFER_RnW) {                                           \
       /* Read data */                                                           \
       val = 0U;                                                                 \
-      parity = 0U;                                                              \
       for (n = 32U; n; n--) {                                                   \
         SW_READ_BIT(bit);               /* Read RDATA[0:31] */                  \
-        parity += bit;                                                          \
-        val >>= 1;                                                              \
-        val  |= bit << 31;                                                      \
+        val = (val >> 1U) | (bit << 31U);                                       \
       }                                                                         \
       SW_READ_BIT(bit);                 /* Read Parity */                       \
+      parity = swd_parity32(val);                                               \
       if ((parity ^ bit) & 1U) {                                                \
         ack = DAP_TRANSFER_ERROR;                                               \
       }                                                                         \
@@ -222,11 +254,10 @@ SWD_HOT_FUNC static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *dat
       PIN_SWDIO_OUT_ENABLE();                                                   \
       /* Write data */                                                          \
       val = *data;                                                              \
-      parity = 0U;                                                              \
+      parity = swd_parity32(val);                                               \
       for (n = 32U; n; n--) {                                                   \
         SW_WRITE_BIT(val);              /* Write WDATA[0:31] */                 \
-        parity += val;                                                          \
-        val >>= 1;                                                              \
+        val >>= 1U;                                                             \
       }                                                                         \
       SW_WRITE_BIT(parity);             /* Write Parity Bit */                  \
     }                                                                           \
@@ -278,25 +309,38 @@ SWD_HOT_FUNC static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *dat
 }
 
 
-#undef  PIN_DELAY
-#define PIN_DELAY() PIN_DELAY_FAST()
-SWD_TransferFunction(Fast)
+#undef  PIN_DELAY_LOW
+#undef  PIN_DELAY_HIGH
+#define PIN_DELAY_LOW()  pin_delay_fast_low()
+#define PIN_DELAY_HIGH() pin_delay_fast_high()
+SWD_TransferFunction(Fast, SWD_ITCM_FUNC)
 
-#undef  PIN_DELAY
-#define PIN_DELAY() PIN_DELAY_SLOW(swd_delay)
-SWD_TransferFunction(Slow)
+#undef  PIN_DELAY_LOW
+#undef  PIN_DELAY_HIGH
+#define PIN_DELAY_LOW()  pin_delay_turbo_low()
+#define PIN_DELAY_HIGH() pin_delay_turbo_high()
+SWD_TransferFunction(Turbo, SWD_ITCM_FUNC)
+
+#undef  PIN_DELAY_LOW
+#undef  PIN_DELAY_HIGH
+#define PIN_DELAY_LOW()  PIN_DELAY_SLOW(swd_delay)
+#define PIN_DELAY_HIGH() PIN_DELAY_SLOW(swd_delay)
+SWD_TransferFunction(Slow, SWD_SRAM_FUNC)
 
 
 // SWD Transfer I/O
 //   request: A[3:2] RnW APnDP
 //   data:    DATA[31:0]
 //   return:  ACK[2:0]
-SWD_HOT_FUNC uint8_t  SWD_Transfer(uint32_t request, uint32_t *data) {
-  if (DAP_Data.fast_clock) {
+SWD_ITCM_ENTRY uint8_t SWD_Transfer(uint32_t request, uint32_t *data) {
+  uint8_t fast = DAP_Data.fast_clock;
+  if (fast == 1U) {
     return SWD_TransferFast(request, data);
-  } else {
-    return SWD_TransferSlow(request, data);
   }
+  if (fast >= 2U) {
+    return SWD_TransferTurbo(request, data);
+  }
+  return SWD_TransferSlow(request, data);
 }
 
 

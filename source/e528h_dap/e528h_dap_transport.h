@@ -13,8 +13,10 @@
 #include "DAP_config.h"
 
 #define DAP_AT_MAX_PACKET_SIZE 64U
-#define E528H_STREAM_MAX_PAYLOAD 1360U
+#define E528H_STREAM_MAX_PAYLOAD 1452U
 #define E528H_STREAM_DEFAULT_BATCH_BYTES 1200U
+#define E528H_STREAM_TX_HEADROOM 8U
+#define E528H_STREAM_TX_TAILROOM 2U
 #define E528H_STREAM_MAX_VARS 48U
 
 #if defined(__has_include)
@@ -181,8 +183,9 @@ bool e528h_dap_wifi_ready(void);
 e528h_wifi_led_state_t e528h_dap_wifi_led_state(void);
 uint64_t e528h_dap_wifi_last_rx_us(void);
 bool e528h_dap_wifi_session_is_current(uint32_t generation);
-bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
-                               const volatile bool *abort_flag);
+void e528h_dap_wifi_set_stream_active(bool active);
+bool e528h_dap_wifi_send_stream_batch(uint32_t generation, uint8_t *const *payloads, const uint16_t *seqs,
+                                      const uint16_t *sizes, size_t count, const volatile bool *abort_flag);
 
 void e528h_dap_sle_start(void);
 void e528h_dap_sle_set_wired_busy(bool busy);
@@ -198,7 +201,7 @@ void e528h_dap_sle_restart_host_link(void);
 uint32_t e528h_dap_sle_link_generation(void);
 bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size);
 bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], uint16_t *rsp_len, uint32_t timeout_ms);
-bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
                                uint32_t *credit_waits_out, const volatile bool *abort_flag);
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots);
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist);

@@ -80,7 +80,9 @@ if (-not $baseKconfig) {
 }
 $appKconfig = Join-Path $buildRoot 'ws63-liteos-app.config'
 $config = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $baseKconfig).ProviderPath)
-$config = ($config -replace '(?m)^CONFIG_LOG_UART=[^\r\n]*\r?\n?', '').TrimEnd() + "`nCONFIG_LOG_UART=3`n"
+$config = ($config -replace '(?m)^CONFIG_LOG_UART=[^\r\n]*\r?\n?', '')
+$config = ($config -replace '(?m)^(?:#\s*)?CONFIG_UART_SUPPORT_DMA(?:=[^\r\n]*| is not set)\r?\n?', '')
+$config = $config.TrimEnd() + "`nCONFIG_LOG_UART=3`nCONFIG_UART_SUPPORT_DMA=y`n"
 if (-not (Test-Path -LiteralPath $appKconfig) -or [IO.File]::ReadAllText($appKconfig) -cne $config) {
     [IO.File]::WriteAllText($appKconfig, $config)
 }

@@ -27,9 +27,19 @@
  *
  *---------------------------------------------------------------------------*/
 
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O2")
+#endif
+
 #include <string.h>
 #include "DAP_config.h"
 #include "DAP.h"
+
+#if defined(__GNUC__)
+#define DAP_HOT_FUNC __attribute__((section(".patch.text.on.sram")))
+#else
+#define DAP_HOT_FUNC
+#endif
 
 
 #if (DAP_PACKET_SIZE < 64U)
@@ -63,6 +73,13 @@ static const char DAP_FW_Ver [] = DAP_FW_VER;
 static void Set_Clock_Delay(uint32_t clock) {
   uint32_t delay;
 
+#if defined(DAP_SWJ_TURBO_CLOCK)
+  if (clock >= DAP_SWJ_TURBO_CLOCK) {
+    DAP_Data.fast_clock  = 2U;
+    DAP_Data.clock_delay = 1U;
+    return;
+  }
+#endif
   if (clock >= MAX_SWJ_CLOCK(DELAY_FAST_CYCLES)) {
     DAP_Data.fast_clock  = 1U;
     DAP_Data.clock_delay = 1U;
@@ -696,7 +713,7 @@ static uint32_t DAP_TransferConfigure(const uint8_t *request, uint8_t *response)
 #define DAP_WAIT_TIMEOUT_US  80000U
 #define DAP_MATCH_TIMEOUT_US 100000U
 
-static uint8_t SWD_TransferWait(uint32_t request, uint32_t *data) {
+DAP_HOT_FUNC static uint8_t SWD_TransferWait(uint32_t request, uint32_t *data) {
   uint8_t response_value = SWD_Transfer(request, data);
   if (response_value != DAP_TRANSFER_WAIT) {
     return response_value;
@@ -1270,7 +1287,7 @@ static uint32_t DAP_Dummy_Transfer(const uint8_t *request, uint8_t *response) {
 //   response: pointer to response data
 //   return:   number of bytes in response (lower 16 bits)
 //             number of bytes in request (upper 16 bits)
-static uint32_t DAP_Transfer(const uint8_t *request, uint8_t *response) {
+DAP_HOT_FUNC static uint32_t DAP_Transfer(const uint8_t *request, uint8_t *response) {
   uint32_t num;
 
   switch (DAP_Data.debug_port) {
@@ -1499,7 +1516,7 @@ end:
 //   response: pointer to response data
 //   return:   number of bytes in response (lower 16 bits)
 //             number of bytes in request (upper 16 bits)
-static uint32_t DAP_TransferBlock(const uint8_t *request, uint8_t *response) {
+DAP_HOT_FUNC static uint32_t DAP_TransferBlock(const uint8_t *request, uint8_t *response) {
   uint32_t num;
 
   switch (DAP_Data.debug_port) {
