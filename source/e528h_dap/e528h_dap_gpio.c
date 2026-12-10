@@ -8,9 +8,46 @@
 #include "gpio.h"
 #include "pinctrl.h"
 #include "soc_osal.h"
+#include "uart.h"
 
 #define WS63_PAD_GPIO_CTRL_BASE 0x4400D800U
 #define WS63_PAD_INPUT_ENABLE (1U << 11U)
+
+static errcode_t set_tx1_input(void)
+{
+    errcode_t ret = uapi_gpio_set_dir(GPIO_15, GPIO_DIRECTION_INPUT);
+    if (ret != ERRCODE_SUCC) {
+        return ret;
+    }
+    return uapi_pin_set_mode(GPIO_15, PIN_MODE_0);
+}
+
+errcode_t __real_uapi_uart_init(uart_bus_t bus, const uart_pin_config_t *pins, const uart_attr_t *attr,
+                              const uart_extra_attr_t *extra_attr, uart_buffer_config_t *buffer_config);
+
+errcode_t __wrap_uapi_uart_init(uart_bus_t bus, const uart_pin_config_t *pins, const uart_attr_t *attr,
+                              const uart_extra_attr_t *extra_attr, uart_buffer_config_t *buffer_config)
+{
+    /* Reserve TX1 as a high-impedance input and RX1 for SWDIO. */
+    if (bus == UART_BUS_1) {
+        errcode_t ret = set_tx1_input();
+        return ret == ERRCODE_SUCC ? ERRCODE_NOT_SUPPORT : ret;
+    }
+    return __real_uapi_uart_init(bus, pins, attr, extra_attr, buffer_config);
+}
+
+errcode_t __real_uapi_uart_register_rx_callback(uart_bus_t bus, uart_rx_condition_t condition,
+                                               uint32_t size, uart_rx_callback_t callback);
+
+errcode_t __wrap_uapi_uart_register_rx_callback(uart_bus_t bus, uart_rx_condition_t condition,
+                                               uint32_t size, uart_rx_callback_t callback)
+{
+    /* The SDK can register its log callback after an early UART1 init error. */
+    if (bus == UART_BUS_1) {
+        return ERRCODE_NOT_SUPPORT;
+    }
+    return __real_uapi_uart_register_rx_callback(bus, condition, size, callback);
+}
 
 static void enable_pad_input(pin_t pin)
 {
@@ -37,6 +74,7 @@ void e528h_dap_swdio_output(int enable)
 
 void e528h_dap_port_off(void)
 {
+    (void)set_tx1_input();
     (void)uapi_gpio_set_dir(DAP_SWDIO_PIN, GPIO_DIRECTION_INPUT);
     (void)uapi_gpio_set_dir(DAP_SWCLK_PIN, GPIO_DIRECTION_INPUT);
     (void)uapi_pin_set_mode(DAP_SWDIO_PIN, PIN_MODE_0);

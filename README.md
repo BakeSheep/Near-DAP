@@ -37,6 +37,7 @@ flowchart LR
   - Full-duplex Win32 `FILE_FLAG_OVERLAPPED` serial I/O with auto-upgraded binary UART framing (`AT+E5BIN=921600`, `CRC-16/CCITT`, 25 ms truncation resync, 8-slot `(type, seq)` idempotent cache, Go-Back-N ordering, automatic fallback to legacy 115200 AT).
   - SLE wireless link automatically negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10`, `1.50 ms` (`0x0C`) zero-latency interval, and hardware TX credit flow control.
   - `512 B × 6` pipelined CMSIS-DAP v2 transfers — measured on STM32H750 over SLE up to **627 Hz** variable sampling (**618 Hz** over USB/IP v2), **81.99 KiB/s** 508 B block reads, and **78.41 KiB/s** 504 B block writes.
+  - **Onboard Autonomous Hardware-Timer Streaming (SLE, Wi-Fi, & Wired)**: Target WS63 samples up to **32** variables directly from SRAM using dedicated `TIMER_2` (`13–17 µs` per single-variable SWD read) and streams timestamped `1200–1360 B` batches over SLE 4M + 2 Mbps UART, Wi-Fi TCP (`:4441`), or **wired 2 Mbps USB-UART** (`BIN_CMD_STREAM_CTRL_WIRED` and dual-mode `127.0.0.1:4441` TCP bridge), while preserving full OpenOCD compatibility (USB/IP, TCP, and legacy AT).
 - **Native USB Enumeration on Windows Without Hardware USB**: Because WS63 has no USB peripheral (Type-C is wired to a CH330N USB-UART bridge), `near-dap` implements a pure-stdlib USB/IP v1.1.1 server exposing **CMSIS-DAP v2 High-Speed 512 B WinUSB** (with Microsoft OS 2.0/1.0 descriptors) or **CMSIS-DAP v1 64 B HID** via the Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2) driver.
 - **Single-Board Wi-Fi DAP Mode**: Connect a single target-side E528H-WS63 to a trusted 2.4 GHz WPA2-PSK LAN (RAM-only credentials, single-client IPv4 allowlist, HMAC/DMAC low-latency TX controls) and attach it either via OpenOCD TCP or as a virtual USB CMSIS-DAP v2 probe (`--wifi-host`).
 
@@ -75,6 +76,12 @@ flowchart LR
 | `RX1` (`GPIO16`) | `SWDIO` |
 | `GND` | `GND` |
 
+With USB-C at the bottom, the highlighted pins are the fifth through seventh holes from the top on the right edge. `GND` sits directly above `IO12`.
+
+![E528H-WS63 front view with GND, IO12 for SWCLK, and RX1 for SWDIO marked on the right edge](docs/images/e528h-ws63-swd-pinout.png)
+
+Leave `TX1`, the hole directly below `RX1`, unconnected. The Near-DAP application puts `TX1` in high-impedance input mode and disables UART1 logging on the header. An externally driven voltage can still backfeed the board while it is powered off.
+
 > Power the target E528H-WS63 and target MCU separately (3.3 V logic levels). This 3-pin hookup does not connect `NRST` (`reset_config none`).
 
 ---
@@ -89,9 +96,27 @@ Flash the **same** `e528h-near-dap.fwpkg` onto both E528H-WS63 boards using **Hi
 3. Click `Connect`, press `RST` on the E528H board, and wait for `All images burn successfully`.
 4. Close BurnTool before starting the host bridge so the COM port is released.
 
+### Web Flasher (GitHub Pages)
+
+Open this repository's GitHub Pages site in desktop Chrome or Edge. Select the release firmware or a local `e528h-near-dap.fwpkg` and choose the board's USB serial port. The page tries a software reset when it identifies a running Near-DAP firmware. Keep the page in the foreground and press `RST` when prompted to enter download mode. The web flasher supports E528H-WS63 boards with compatible boot partitions. A blank or fully erased board needs the matching full firmware package installed with the official tool first.
+
+The flasher connects and loads LoaderBoot at `115200` baud. It then tests rates starting at `2000000` and steps down if the board fails to respond. If reopening the port resets the board, the flasher reloads LoaderBoot and finishes at `115200`. The progress view shows the baud rate in use.
+
+To deploy, select **GitHub Actions** in the repository's **Settings → Pages**, then run **Deploy Near-DAP Web Flasher** from the default branch. The workflow verifies `e528h-near-dap.fwpkg` against `SHA256SUMS.txt` from the latest stable Release and serves the verified package alongside the page. Publishing a stable Release triggers a refresh. Local file selection remains available when the release assets are missing.
+
+On Windows, the local flasher can change baud rates on the open COM port and avoid the automatic reset that some USB serial adapters trigger when the browser reopens the port. Run the command from the repository root, use your board's COM port, and open the [local flasher](http://127.0.0.1:8000/).
+
+```powershell
+python .\tools\serve_web_flasher.py --serial-port COM17
+```
+
 ---
 
 ## Usage
+
+SWD priority on the same board is **wired > SLE > Wi-Fi**. A higher-priority session takes over after the current SWD command finishes or the lower-priority stream stops. Reconnect the debugger or restart sampling when returning to a preempted session. The board identifies wired mode from local SWD traffic on the serial port.
+
+The onboard WS2812 is green for wired, blue for SLE, and amber for Wi-Fi. It stays steady while idle, blinks at about 1 Hz for regular CMSIS-DAP activity, and blinks at about 4 Hz for native EmberProbe requests carrying the backend flag and for autonomous streaming.
 
 ### Mode 1: Virtual USB CMSIS-DAP on Windows (Recommended)
 
@@ -114,10 +139,11 @@ Flash the **same** `e528h-near-dap.fwpkg` onto both E528H-WS63 boards using **Hi
 
 Useful flags:
 - Legacy CMSIS-DAP v1 (64 B HID): `.\tools\start_virtual_dap.ps1 -Port COMx -Protocol hid`
-- Single-board wired SWD (2 Mbps default): `.\tools\start_virtual_dap.ps1 -Port COMx -Wired`
-- Custom baud / SLE interval (`0x0C` = `1.50 ms`, `0x10` = `2.00 ms`, `-HighBaud 0` for legacy 115200 AT):
+- Single-board wired SWD (2 Mbps default, serving both OpenOCD USB/IP + TCP and autonomous streaming on `127.0.0.1:4441`): `.\tools\start_virtual_dap.ps1 -Port COMx -Wired`
+- Wired autonomous streaming benchmark: `python .\tools\benchmark_stream.py --port COMx --wired` (or via running local bridge: `python .\tools\benchmark_stream.py --tcp-host 127.0.0.1 --tcp-port 4441`)
+- Custom baud / SLE interval / peer pinning (`0x0C` = `1.50 ms`, `0x10` = `2.00 ms`, `-HighBaud 0` for legacy 115200 AT):
   ```powershell
-  .\tools\start_virtual_dap.ps1 -Port COMx -HighBaud 921600 -SleInterval 0x0C
+  .\tools\start_virtual_dap.ps1 -Port COMx -HighBaud 921600 -SleInterval 0x0C -Peer <TARGET_MAC> -PeerSave
   ```
 - Press `Ctrl+C` to detach the virtual USB device, restore 115200 AT mode, and release target SWD pins.
 
@@ -145,7 +171,7 @@ Once `READY`, choose either option:
   openocd -f .\tools\e528h-cmsis-dap-tcp.cfg -c "cmsis-dap tcp host $($probe.IPv4)" -f target/stm32h7x.cfg
   ```
 
-Query status or stop Wi-Fi DAP (clears credentials from RAM):
+Query status or stop Wi-Fi DAP. The stop command clears Near-DAP's configured key. See [SECURITY.md](SECURITY.md) for the lifetime of other RAM copies.
 
 ```powershell
 .\tools\configure_wifi_dap.ps1 -Port COMx -Action Status
@@ -165,6 +191,8 @@ If tunnelling via SSH through an OpenWrt router, use a non-interactive remote se
 
 ### Mode 3: Role Management & Legacy OpenOCD TCP Bridge
 
+With three or more boards nearby, read each board's `LOCAL_MAC` with `-RoleAction Status` (`AT+E5ROLE?`), then configure **mutual peer pinning**: pin the host to `<TARGET_MAC>` (`-Peer <TARGET_MAC> -PeerSave` or `AT+E5PEER=<TARGET_MAC>,SAVE`) and pin the target to `<HOST_MAC>` (`-RoleAction PeerSet -Peer <HOST_MAC> -PeerSave`). A pinned target advertises its allowed host and rejects incoming connections from other hosts. You can also list recently discovered targets with `-RoleAction Scan` (`AT+E5SCAN?`).
+
 ```powershell
 # Query current role, link state, and MAC addresses
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Status
@@ -173,6 +201,15 @@ If tunnelling via SSH through an OpenWrt router, use a non-interactive remote se
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction HostSave
 .\tools\dap_bridge.ps1 -Port COMy -RoleAction TargetSave
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction AutoSave
+
+# Mutual peer pinning for 3+ board environments (HOST <-> TARGET)
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerSet -Peer <TARGET_MAC> -PeerSave
+.\tools\dap_bridge.ps1 -Port COMy -RoleAction PeerSet -Peer <HOST_MAC> -PeerSave
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerStatus
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerAnySave
+
+# List nearby Near-DAP targets seen by a HOST board
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction Scan
 
 # Clear SLE pairings
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Unpair

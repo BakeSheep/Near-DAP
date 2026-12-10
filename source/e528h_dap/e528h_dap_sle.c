@@ -29,11 +29,27 @@
 #define SLE_DAP_LINK_WAIT_MS 250U
 #define SLE_DAP_STACK_WAIT_MS 2500U
 #define SLE_DAP_TEARDOWN_WAIT_MS 400U
+#define SLE_DAP_CONNECT_TIMEOUT_MS 2500U
+#define SLE_DAP_HANDSHAKE_TIMEOUT_MS 3500U
+#define SLE_DAP_PEER_BACKOFF_SLOTS 4U
+#define SLE_DAP_PEER_BACKOFF_MS 3000U
+#define SLE_DAP_SCAN_CACHE_TTL_MS 30000U
+#define SLE_DAP_WATCHDOG_POLL_MS 100U
+#define SLE_DAP_IDLE_RECOVERY_POLLS 5U
+#define SLE_DAP_INIT_SCAN_INTERVAL 100U
+#define SLE_DAP_INIT_SCAN_WINDOW 80U
 #define SLE_DAP_ADV_HANDLE 1U
 #define SLE_DAP_ADV_DISCOVERY_LEVEL 0x01U
 #define SLE_DAP_ADV_COMPLETE_UUIDS 0x06U
 #define SLE_DAP_ADV_TX_POWER_LEVEL 0x0CU
+#define SLE_DAP_ADV_MANUF_DATA 0xFFU
+#define SLE_DAP_ADV_MANUF_MAGIC_0 0xE5U
+#define SLE_DAP_ADV_MANUF_MAGIC_1 0x28U
+#define SLE_DAP_ADV_PINNED_DATA_LEN (2U + SLE_ADDR_LEN)
 #define SLE_DAP_ADV_TX_POWER 20
+
+#define SLE_PAUSE_WIRED_STREAM (1U << 0U)
+#define SLE_PAUSE_WIFI_TARGET  (1U << 1U)
 
 #define E528H_NV_KEY_CONFIG 0x5280U
 #define E528H_NV_MAGIC 0x4E444150U /* "NDAP" */
@@ -85,15 +101,38 @@ static osal_mutex g_role_mutex;
 static bool g_role_mutex_ready;
 static osal_mutex g_exchange_mutex;
 static bool g_exchange_mutex_ready;
+static osal_mutex g_target_tx_mutex;
+static bool g_target_tx_mutex_ready;
 static unsigned long g_host_replies;
 static unsigned long g_target_requests;
 
 static sle_dap_request_t g_rx_req_scratch;
 static sle_dap_request_t g_tgt_req_buf;
 static sle_dap_frame_t g_tgt_reply_buf;
+static uint8_t g_tgt_stream_air_buf[sizeof(uint32_t) + E528H_STREAM_MAX_PAYLOAD];
 static sle_dap_frame_t g_host_tx_frame;
 static sle_dap_frame_t g_host_rx_frame;
 static sle_dap_frame_t g_async_rx_frame;
+
+typedef struct {
+    bool valid;
+    sle_addr_t addr;
+    uint64_t until_us;
+} sle_peer_backoff_t;
+
+typedef struct {
+    bool valid;
+    uint8_t addr[SLE_ADDR_LEN];
+    int8_t rssi;
+    bool peer_pinned;
+    uint8_t pinned_addr[SLE_ADDR_LEN];
+    uint64_t seen_us;
+} sle_scan_cache_slot_t;
+
+static sle_peer_backoff_t g_peer_backoff[SLE_DAP_PEER_BACKOFF_SLOTS];
+static sle_scan_cache_slot_t g_scan_cache[E528H_SCAN_CACHE_MAX];
+static uint64_t g_connect_deadline_us;
+static uint64_t g_handshake_deadline_us;
 
 static sle_addr_t g_local_address;
 static sle_addr_t g_peer_address;
@@ -105,7 +144,7 @@ static e528h_boot_mode_t g_runtime_mode = E528H_BOOT_AUTO;
 static volatile e528h_active_role_t g_active_role = E528H_ROLE_TARGET;
 static volatile bool g_sle_enabled;
 static volatile bool g_switching;
-static volatile bool g_wifi_radio_paused;
+static volatile uint8_t g_sle_pause_mask;
 static volatile bool g_advertising;
 static volatile bool g_scanning;
 static volatile bool g_connecting;
@@ -154,6 +193,133 @@ static bool is_zero_mac(const uint8_t *mac)
     return true;
 }
 
+static bool is_valid_unicast_mac(const uint8_t *mac)
+{
+    return mac != NULL && !is_zero_mac(mac) && (mac[0] & 0x01U) == 0U;
+}
+
+static bool is_sle_radio_paused_for_role(e528h_active_role_t role)
+{
+    uint8_t mask = g_sle_pause_mask;
+    if ((mask & SLE_PAUSE_WIRED_STREAM) != 0U) {
+        return true;
+    }
+    return role == E528H_ROLE_TARGET && (mask & SLE_PAUSE_WIFI_TARGET) != 0U;
+}
+
+static void sanitize_pinned_peer_against_local(void)
+{
+    unsigned int irq = osal_irq_lock();
+    if (g_peer_pinned &&
+        (!is_valid_unicast_mac(g_pinned_address.addr) ||
+         (!is_zero_mac(g_local_address.addr) &&
+          memcmp(g_pinned_address.addr, g_local_address.addr, SLE_ADDR_LEN) == 0))) {
+        g_peer_pinned = false;
+        (void)memset(&g_pinned_address, 0, sizeof(g_pinned_address));
+    }
+    osal_irq_restore(irq);
+}
+
+static void backoff_clear_all(void)
+{
+    unsigned int irq = osal_irq_lock();
+    (void)memset(g_peer_backoff, 0, sizeof(g_peer_backoff));
+    osal_irq_restore(irq);
+}
+
+static void backoff_record_peer(const sle_addr_t *addr, uint32_t duration_ms)
+{
+    if (addr == NULL || is_zero_mac(addr->addr)) {
+        return;
+    }
+    uint64_t now = uapi_tcxo_get_us();
+    uint64_t until = now + (uint64_t)duration_ms * 1000ULL;
+    unsigned int irq = osal_irq_lock();
+    if (g_peer_pinned) {
+        osal_irq_restore(irq);
+        return;
+    }
+    size_t victim = 0U;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < SLE_DAP_PEER_BACKOFF_SLOTS; i++) {
+        if (g_peer_backoff[i].valid && same_address(&g_peer_backoff[i].addr, addr)) {
+            g_peer_backoff[i].until_us = until;
+            osal_irq_restore(irq);
+            return;
+        }
+        if (!g_peer_backoff[i].valid || now >= g_peer_backoff[i].until_us) {
+            victim = i;
+            oldest = 0ULL;
+        } else if (g_peer_backoff[i].until_us < oldest) {
+            oldest = g_peer_backoff[i].until_us;
+            victim = i;
+        }
+    }
+    g_peer_backoff[victim].valid = true;
+    g_peer_backoff[victim].addr = *addr;
+    g_peer_backoff[victim].until_us = until;
+    osal_irq_restore(irq);
+}
+
+static void scan_cache_record(const uint8_t addr[SLE_ADDR_LEN], int8_t rssi,
+                              bool peer_pinned, const uint8_t pinned_addr[SLE_ADDR_LEN], uint64_t now)
+{
+    unsigned int irq = osal_irq_lock();
+    size_t victim = 0U;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < E528H_SCAN_CACHE_MAX; i++) {
+        if (g_scan_cache[i].valid && memcmp(g_scan_cache[i].addr, addr, SLE_ADDR_LEN) == 0) {
+            victim = i;
+            break;
+        }
+        if (!g_scan_cache[i].valid) {
+            victim = i;
+            oldest = 0ULL;
+        } else if (g_scan_cache[i].seen_us < oldest) {
+            oldest = g_scan_cache[i].seen_us;
+            victim = i;
+        }
+    }
+    g_scan_cache[victim].valid = true;
+    (void)memcpy(g_scan_cache[victim].addr, addr, SLE_ADDR_LEN);
+    g_scan_cache[victim].rssi = rssi;
+    g_scan_cache[victim].peer_pinned = peer_pinned;
+    if (peer_pinned) {
+        (void)memcpy(g_scan_cache[victim].pinned_addr, pinned_addr, SLE_ADDR_LEN);
+    } else {
+        (void)memset(g_scan_cache[victim].pinned_addr, 0, SLE_ADDR_LEN);
+    }
+    g_scan_cache[victim].seen_us = now;
+    osal_irq_restore(irq);
+}
+
+static bool backoff_is_active(const sle_addr_t *addr, uint64_t now)
+{
+    if (addr == NULL) {
+        return false;
+    }
+    unsigned int irq = osal_irq_lock();
+    if (g_peer_pinned) {
+        osal_irq_restore(irq);
+        return false;
+    }
+    bool active = false;
+    for (size_t i = 0; i < SLE_DAP_PEER_BACKOFF_SLOTS; i++) {
+        if (!g_peer_backoff[i].valid) {
+            continue;
+        }
+        if (now >= g_peer_backoff[i].until_us) {
+            g_peer_backoff[i].valid = false;
+            continue;
+        }
+        if (same_address(&g_peer_backoff[i].addr, addr)) {
+            active = true;
+        }
+    }
+    osal_irq_restore(irq);
+    return active;
+}
+
 static bool check_status(const char *operation, errcode_t status)
 {
     if (status != ERRCODE_SUCC) {
@@ -179,10 +345,12 @@ static void load_nv_config(void)
         is_valid_boot_mode(cfg.boot_mode)) {
         g_saved_mode = (e528h_boot_mode_t)cfg.boot_mode;
         g_runtime_mode = g_saved_mode;
-        g_peer_pinned = (cfg.peer_pinned != 0U) && !is_zero_mac(cfg.peer_addr);
+        g_peer_pinned = (cfg.peer_pinned != 0U) && is_valid_unicast_mac(cfg.peer_addr);
         if (g_peer_pinned) {
             g_pinned_address.type = SLE_ADDRESS_TYPE_PUBLIC;
             (void)memcpy(g_pinned_address.addr, cfg.peer_addr, SLE_ADDR_LEN);
+        } else {
+            (void)memset(&g_pinned_address, 0, sizeof(g_pinned_address));
         }
     } else {
         g_saved_mode = E528H_BOOT_AUTO;
@@ -195,6 +363,7 @@ static void load_nv_config(void)
 
 static bool save_nv_config(void)
 {
+    unsigned int irq = osal_irq_lock();
     e528h_nv_config_t cfg = {
         .magic = E528H_NV_MAGIC,
         .version = E528H_NV_VERSION,
@@ -204,10 +373,11 @@ static bool save_nv_config(void)
     if (g_peer_pinned) {
         (void)memcpy(cfg.peer_addr, g_pinned_address.addr, SLE_ADDR_LEN);
     }
+    osal_irq_restore(irq);
     return check_status("save NV config", uapi_nv_write(E528H_NV_KEY_CONFIG, (const uint8_t *)&cfg, sizeof(cfg)));
 }
 
-static void init_local_address(void)
+static void init_local_address(bool allow_stack_fallback)
 {
     uint8_t die_id[E528H_DIE_ID_LEN] = {0};
     bool has_die_id = false;
@@ -236,8 +406,13 @@ static void init_local_address(void)
         return;
     }
 
+    if (!allow_stack_fallback) {
+        /* Defer sle_get_local_addr() until sle_enabled() so the SLE stack is ready. */
+        return;
+    }
+
     sle_addr_t existing = {0};
-    if (sle_get_local_addr(&existing) == ERRCODE_SUCC && !is_zero_mac(existing.addr)) {
+    if (sle_get_local_addr(&existing) == ERRCODE_SUCC && is_valid_unicast_mac(existing.addr)) {
         g_local_address = existing;
         return;
     }
@@ -252,44 +427,75 @@ static void init_local_address(void)
     g_local_address.addr[5] = (uint8_t)((ticks >> 24U) & 0xFFU);
 }
 
-static bool adv_has_service_uuid(const uint8_t *data, uint8_t len)
+static bool parse_target_adv_tlv(const uint8_t *data, uint8_t len, bool type_first,
+                                 bool *has_pinned_peer, uint8_t pinned_peer_out[SLE_ADDR_LEN])
 {
+    bool has_uuid = false;
+    bool has_pin = false;
+    size_t pos = 0;
+    while (pos + 2U <= len) {
+        uint8_t ad_type;
+        uint8_t val_len;
+        size_t step;
+        if (type_first) {
+            ad_type = data[pos];
+            val_len = data[pos + 1U];
+            step = 2U + val_len;
+        } else {
+            uint8_t ad_len = data[pos];
+            if (ad_len < 1U) {
+                break;
+            }
+            ad_type = data[pos + 1U];
+            val_len = (uint8_t)(ad_len - 1U);
+            step = 1U + ad_len;
+        }
+        if (pos + step > len) {
+            break;
+        }
+        const uint8_t *val = data + pos + 2U;
+        if (ad_type == SLE_DAP_ADV_COMPLETE_UUIDS && val_len == SLE_UUID_LEN &&
+            memcmp(val, g_service_uuid.uuid, SLE_UUID_LEN) == 0) {
+            has_uuid = true;
+        } else if (ad_type == SLE_DAP_ADV_MANUF_DATA && val_len == SLE_DAP_ADV_PINNED_DATA_LEN &&
+                   val[0] == SLE_DAP_ADV_MANUF_MAGIC_0 && val[1] == SLE_DAP_ADV_MANUF_MAGIC_1) {
+            has_pin = true;
+            if (pinned_peer_out != NULL) {
+                (void)memcpy(pinned_peer_out, val + 2U, SLE_ADDR_LEN);
+            }
+        }
+        pos += step;
+    }
+    if (has_uuid && has_pinned_peer != NULL) {
+        *has_pinned_peer = has_pin;
+    }
+    return has_uuid;
+}
+
+static bool parse_target_adv(const uint8_t *data, uint8_t len,
+                             bool *has_pinned_peer, uint8_t pinned_peer_out[SLE_ADDR_LEN])
+{
+    if (has_pinned_peer != NULL) {
+        *has_pinned_peer = false;
+    }
     if (data == NULL || len == 0) {
         return false;
     }
     /* SLE AD TLV format: [type, value_len, value...] */
-    size_t pos = 0;
-    while (pos + 2U <= len) {
-        uint8_t ad_type = data[pos];
-        uint8_t ad_len = data[pos + 1U];
-        if (pos + 2U + ad_len > len) {
-            break;
-        }
-        if (ad_type == SLE_DAP_ADV_COMPLETE_UUIDS && ad_len == SLE_UUID_LEN &&
-            memcmp(data + pos + 2U, g_service_uuid.uuid, SLE_UUID_LEN) == 0) {
-            return true;
-        }
-        pos += 2U + ad_len;
+    if (parse_target_adv_tlv(data, len, true, has_pinned_peer, pinned_peer_out)) {
+        return true;
     }
     /* Fallback: tolerate [len, type, value...] framing if rewritten by lower layer. */
-    pos = 0;
-    while (pos + 2U <= len) {
-        uint8_t ad_len = data[pos];
-        if (ad_len < 1U || pos + 1U + ad_len > len) {
-            break;
-        }
-        uint8_t ad_type = data[pos + 1U];
-        if (ad_type == SLE_DAP_ADV_COMPLETE_UUIDS && (uint8_t)(ad_len - 1U) == SLE_UUID_LEN &&
-            memcmp(data + pos + 2U, g_service_uuid.uuid, SLE_UUID_LEN) == 0) {
-            return true;
-        }
-        pos += 1U + ad_len;
-    }
-    return false;
+    return parse_target_adv_tlv(data, len, false, has_pinned_peer, pinned_peer_out);
 }
 
 static bool configure_advertising(void)
 {
+    unsigned int irq = osal_irq_lock();
+    bool peer_pinned = g_peer_pinned;
+    sle_addr_t pinned_addr = g_pinned_address;
+    osal_irq_restore(irq);
+
     sle_announce_param_t announce = {
         .announce_mode = SLE_ANNOUNCE_MODE_CONNECTABLE_SCANABLE,
         .announce_handle = SLE_DAP_ADV_HANDLE,
@@ -305,14 +511,23 @@ static bool configure_advertising(void)
         .announce_tx_power = SLE_DAP_ADV_TX_POWER,
         .own_addr = g_local_address,
     };
-    uint8_t adv[5U + SLE_UUID_LEN] = {
+    uint8_t adv[5U + SLE_UUID_LEN + 2U + SLE_DAP_ADV_PINNED_DATA_LEN] = {
         SLE_DAP_ADV_DISCOVERY_LEVEL, 1, SLE_ANNOUNCE_LEVEL_NORMAL,
         SLE_DAP_ADV_COMPLETE_UUIDS, SLE_UUID_LEN,
     };
     (void)memcpy(adv + 5U, g_service_uuid.uuid, SLE_UUID_LEN);
+    uint16_t adv_len = (uint16_t)(5U + SLE_UUID_LEN);
+    if (peer_pinned) {
+        adv[adv_len++] = SLE_DAP_ADV_MANUF_DATA;
+        adv[adv_len++] = SLE_DAP_ADV_PINNED_DATA_LEN;
+        adv[adv_len++] = SLE_DAP_ADV_MANUF_MAGIC_0;
+        adv[adv_len++] = SLE_DAP_ADV_MANUF_MAGIC_1;
+        (void)memcpy(adv + adv_len, pinned_addr.addr, SLE_ADDR_LEN);
+        adv_len = (uint16_t)(adv_len + SLE_ADDR_LEN);
+    }
     uint8_t scan_response[] = {SLE_DAP_ADV_TX_POWER_LEVEL, 1, SLE_DAP_ADV_TX_POWER};
     sle_announce_data_t advert_data = {
-        .announce_data_len = sizeof(adv),
+        .announce_data_len = adv_len,
         .announce_data = adv,
         .seek_rsp_data_len = sizeof(scan_response),
         .seek_rsp_data = scan_response,
@@ -323,11 +538,15 @@ static bool configure_advertising(void)
 
 static void start_advertising(void)
 {
-    if (g_wifi_radio_paused) {
+    if (is_sle_radio_paused_for_role(E528H_ROLE_TARGET)) {
         return;
     }
+    unsigned int irq = osal_irq_lock();
     g_connecting = false;
     g_host_ready = false;
+    g_connect_deadline_us = 0ULL;
+    g_handshake_deadline_us = 0ULL;
+    osal_irq_restore(irq);
     if (configure_advertising()) {
         (void)check_status("start advertising request", sle_start_announce(SLE_DAP_ADV_HANDLE));
     }
@@ -335,7 +554,7 @@ static void start_advertising(void)
 
 static void start_scan(void)
 {
-    if (g_wifi_radio_paused) {
+    if (is_sle_radio_paused_for_role(E528H_ROLE_HOST)) {
         return;
     }
     sle_seek_param_t scan = {
@@ -343,8 +562,12 @@ static void start_scan(void)
         .seek_interval = {100},
         .seek_window = {100},
     };
+    unsigned int irq = osal_irq_lock();
     g_connecting = false;
     g_host_ready = false;
+    g_connect_deadline_us = 0ULL;
+    g_handshake_deadline_us = 0ULL;
+    osal_irq_restore(irq);
     if (check_status("configure scan", sle_set_seek_param(&scan))) {
         (void)check_status("start scan", sle_start_seek());
     }
@@ -390,34 +613,65 @@ static void scan_started(errcode_t status)
 
 static void scan_result(sle_seek_result_info_t *result)
 {
-    if (result == NULL || g_switching || g_active_role != E528H_ROLE_HOST || g_connecting ||
-        g_connection != SLE_DAP_NO_CONNECTION) {
+    if (result == NULL || g_switching || is_sle_radio_paused_for_role(E528H_ROLE_HOST) ||
+        g_active_role != E528H_ROLE_HOST || g_connecting || g_connection != SLE_DAP_NO_CONNECTION) {
         return;
     }
     if (same_address(&result->addr, &g_local_address)) {
         return;
     }
-    if (!adv_has_service_uuid(result->data, result->data_length)) {
+    bool target_has_pin = false;
+    uint8_t target_pinned_mac[SLE_ADDR_LEN] = {0};
+    if (!parse_target_adv(result->data, result->data_length, &target_has_pin, target_pinned_mac)) {
         return;
     }
-    if (g_peer_pinned && !same_address(&result->addr, &g_pinned_address)) {
+    uint64_t now = uapi_tcxo_get_us();
+    scan_cache_record(result->addr.addr, (int8_t)result->rssi, target_has_pin, target_pinned_mac, now);
+    if (target_has_pin && memcmp(target_pinned_mac, g_local_address.addr, SLE_ADDR_LEN) != 0) {
+        /* Target explicitly advertised that it is pinned to another Host. */
         return;
     }
+    unsigned int irq = osal_irq_lock();
+    bool peer_pinned = g_peer_pinned;
+    sle_addr_t pinned_addr = g_pinned_address;
+    osal_irq_restore(irq);
+    if (peer_pinned && !same_address(&result->addr, &pinned_addr)) {
+        return;
+    }
+    if (!peer_pinned && backoff_is_active(&result->addr, now)) {
+        return;
+    }
+    irq = osal_irq_lock();
     g_peer_address = result->addr;
     g_connecting = true;
+    g_connect_deadline_us = now + (uint64_t)SLE_DAP_CONNECT_TIMEOUT_MS * 1000ULL;
+    osal_irq_restore(irq);
     if (!check_status("stop scan", sle_stop_seek())) {
+        irq = osal_irq_lock();
         g_connecting = false;
+        g_connect_deadline_us = 0ULL;
+        (void)memset(&g_peer_address, 0, sizeof(g_peer_address));
+        osal_irq_restore(irq);
     }
 }
 
 static void scan_stopped(errcode_t status)
 {
     g_scanning = false;
-    if (g_switching || g_active_role != E528H_ROLE_HOST || !g_connecting) {
+    if (g_switching || is_sle_radio_paused_for_role(E528H_ROLE_HOST) ||
+        g_active_role != E528H_ROLE_HOST || !g_connecting) {
         return;
     }
+    unsigned int irq = osal_irq_lock();
+    sle_addr_t target = g_peer_address;
+    g_connect_deadline_us = uapi_tcxo_get_us() + (uint64_t)SLE_DAP_CONNECT_TIMEOUT_MS * 1000ULL;
+    osal_irq_restore(irq);
     if (!check_status("scan stopped", status) ||
-        !check_status("connect", sle_connect_remote_device(&g_peer_address))) {
+        !check_status("connect", sle_connect_remote_device(&target))) {
+        backoff_record_peer(&target, SLE_DAP_PEER_BACKOFF_MS);
+        irq = osal_irq_lock();
+        (void)memset(&g_peer_address, 0, sizeof(g_peer_address));
+        osal_irq_restore(irq);
         start_scan();
     }
 }
@@ -501,39 +755,75 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
             }
             return;
         }
-        g_tx_phy = SLE_PHY_1M;
-        g_mcs = SLE_MCS_04;
-        g_conn_interval = SLE_DAP_INTERVAL;
-        g_mtu_size = 0U;
-        g_phy_fallback_tried = false;
         if (g_active_role == E528H_ROLE_HOST) {
-            if (!same_address(addr, &g_peer_address)) {
+            unsigned int irq = osal_irq_lock();
+            uint16_t cur_conn = g_connection;
+            sle_addr_t expected_peer = g_peer_address;
+            bool peer_pinned = g_peer_pinned;
+            sle_addr_t pinned_addr = g_pinned_address;
+            osal_irq_restore(irq);
+            if ((cur_conn != SLE_DAP_NO_CONNECTION && cur_conn != conn_id) ||
+                !same_address(addr, &expected_peer) ||
+                (peer_pinned && !same_address(addr, &pinned_addr))) {
                 if (addr != NULL) {
                     (void)sle_disconnect_remote_device(addr);
                 }
                 return;
             }
+            irq = osal_irq_lock();
+            g_tx_phy = SLE_PHY_1M;
+            g_mcs = SLE_MCS_04;
+            g_conn_interval = SLE_DAP_INTERVAL;
+            g_mtu_size = 0U;
+            g_phy_fallback_tried = false;
             g_connection = conn_id;
             g_connecting = false;
             g_scanning = false;
-            if (pair_state == SLE_PAIR_PAIRED) {
-                exchange_mtu(conn_id);
-            } else if (pair_state == SLE_PAIR_NONE &&
-                       !check_status("pair", sle_pair_remote_device(&g_peer_address))) {
-                (void)sle_disconnect_remote_device(&g_peer_address);
+            g_connect_deadline_us = 0ULL;
+            g_handshake_deadline_us = uapi_tcxo_get_us() + (uint64_t)SLE_DAP_HANDSHAKE_TIMEOUT_MS * 1000ULL;
+            osal_irq_restore(irq);
+            if (pair_state == SLE_PAIR_NONE || pair_state == SLE_PAIR_PAIRED) {
+                /* Even when SLE_PAIR_PAIRED is restored from NV on boot, the link starts unencrypted
+                 * until sle_pair_remote_device() enables SM encryption (or performs fresh DH pairing
+                 * after UNPAIR). Wait for pair_complete() before exchanging MTU. */
+                if (!check_status("pair", sle_pair_remote_device(&expected_peer))) {
+                    backoff_record_peer(&expected_peer, SLE_DAP_PEER_BACKOFF_MS);
+                    (void)sle_disconnect_remote_device(&expected_peer);
+                }
             }
         } else {
-            if (g_connection != SLE_DAP_NO_CONNECTION && g_connection != conn_id) {
+            unsigned int irq = osal_irq_lock();
+            uint16_t cur_conn = g_connection;
+            bool peer_pinned = g_peer_pinned;
+            sle_addr_t pinned_addr = g_pinned_address;
+            bool paused = is_sle_radio_paused_for_role(E528H_ROLE_TARGET);
+            osal_irq_restore(irq);
+            if (cur_conn != SLE_DAP_NO_CONNECTION && cur_conn != conn_id) {
                 if (addr != NULL) {
                     (void)sle_disconnect_remote_device(addr);
                 }
                 return;
             }
+            if (paused || (peer_pinned && !same_address(addr, &pinned_addr))) {
+                g_advertising = false;
+                SLE_LOG("E528H SLE DAP target rejected %s peer\r\n", paused ? "paused" : "unpinned");
+                if (addr != NULL) {
+                    (void)sle_disconnect_remote_device(addr);
+                }
+                return;
+            }
+            irq = osal_irq_lock();
+            g_tx_phy = SLE_PHY_1M;
+            g_mcs = SLE_MCS_04;
+            g_conn_interval = SLE_DAP_INTERVAL;
+            g_mtu_size = 0U;
+            g_phy_fallback_tried = false;
             if (addr != NULL) {
                 g_peer_address = *addr;
             }
             g_connection = conn_id;
             g_advertising = false;
+            osal_irq_restore(irq);
             sle_connection_param_update_t param = {
                 .conn_id = conn_id,
                 .interval_min = SLE_DAP_INTERVAL,
@@ -547,6 +837,7 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
     } else if (state == SLE_ACB_STATE_DISCONNECTED) {
         unsigned int irq = osal_irq_lock();
         bool was_active = (conn_id == g_connection);
+        const e528h_dap_session_t session = { E528H_STREAM_SINK_SLE, g_connection_epoch };
         e528h_active_role_t role = g_active_role;
         bool switching = g_switching;
         if (was_active) {
@@ -554,6 +845,8 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
             g_host_ready = false;
             g_host_property = 0;
             g_connecting = false;
+            g_connect_deadline_us = 0ULL;
+            g_handshake_deadline_us = 0ULL;
             g_tx_phy = SLE_PHY_1M;
             g_mcs = SLE_MCS_04;
             g_conn_interval = SLE_DAP_INTERVAL;
@@ -565,20 +858,44 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
         osal_irq_restore(irq);
 
         if (was_active) {
+            e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
             if (role == E528H_ROLE_TARGET) {
+                e528h_dap_abort_transfer(session);
+                e528h_dap_stream_request_stop(session);
                 notify_target_release();
                 SLE_LOG("E528H SLE DAP target disconnected\r\n");
             } else {
+                e528h_dap_bin_sle_disconnected();
                 SLE_LOG("E528H SLE DAP host disconnected\r\n");
             }
         }
-        if (!switching && g_connection == SLE_DAP_NO_CONNECTION) {
+        if (!switching && !is_sle_radio_paused_for_role(role) && g_connection == SLE_DAP_NO_CONNECTION) {
             if (role == E528H_ROLE_HOST) {
-                start_scan();
-            } else {
+                if (!g_scanning && !g_connecting) {
+                    start_scan();
+                }
+            } else if (!g_advertising) {
                 start_advertising();
             }
         }
+    }
+}
+
+static void auth_complete(uint16_t conn_id, const sle_addr_t *addr, errcode_t status,
+                          const sle_auth_info_evt_t *evt)
+{
+    (void)evt;
+    if (status == ERRCODE_SUCC || conn_id != g_connection || !same_address(addr, &g_peer_address)) {
+        return;
+    }
+    SLE_LOG("E528H SLE DAP: auth failed (0x%x), clearing bond\r\n", status);
+    if (g_active_role == E528H_ROLE_HOST) {
+        backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
+        (void)sle_remove_paired_remote_device(&g_peer_address);
+        (void)sle_disconnect_remote_device(&g_peer_address);
+    } else if (addr != NULL) {
+        (void)sle_remove_paired_remote_device(addr);
+        (void)sle_disconnect_remote_device(addr);
     }
 }
 
@@ -591,6 +908,7 @@ static void pair_complete(uint16_t conn_id, const sle_addr_t *addr, errcode_t st
         if (check_status("pair complete", status)) {
             exchange_mtu(conn_id);
         } else {
+            backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
             (void)sle_remove_paired_remote_device(&g_peer_address);
             (void)sle_disconnect_remote_device(&g_peer_address);
         }
@@ -622,6 +940,7 @@ static void mtu_changed(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_
         .end_hdl = UINT16_MAX,
     };
     if (!check_status("MTU result", status) || info == NULL || info->mtu_size < SLE_DAP_MIN_MTU) {
+        backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
         (void)sle_remove_paired_remote_device(&g_peer_address);
         (void)sle_disconnect_remote_device(&g_peer_address);
         return;
@@ -629,6 +948,7 @@ static void mtu_changed(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_
     g_mtu_size = (uint16_t)info->mtu_size;
     (void)check_status("host set data len", sle_set_data_len(conn_id, SLE_DAP_MTU));
     if (!check_status("discover DAP property", ssapc_find_structure(g_client, conn_id, &find))) {
+        backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
         (void)sle_remove_paired_remote_device(&g_peer_address);
         (void)sle_disconnect_remote_device(&g_peer_address);
     }
@@ -653,10 +973,14 @@ static void discovery_complete(uint8_t client_id, uint16_t conn_id, ssapc_find_s
         return;
     }
     if (check_status("discovery complete", status) && g_host_property != 0) {
+        unsigned int irq = osal_irq_lock();
         g_host_ready = true;
+        g_handshake_deadline_us = 0ULL;
+        osal_irq_restore(irq);
         SLE_LOG("E528H SLE DAP host link ready, handle=0x%x mtu=%u\r\n", g_host_property, (unsigned)g_mtu_size);
         request_fast_phy(conn_id, SLE_PHY_4M);
     } else {
+        backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
         (void)sle_remove_paired_remote_device(&g_peer_address);
         (void)sle_disconnect_remote_device(&g_peer_address);
     }
@@ -665,9 +989,27 @@ static void discovery_complete(uint8_t client_id, uint16_t conn_id, ssapc_find_s
 static void received_reply(uint8_t client_id, uint16_t conn_id, ssapc_handle_value_t *data, errcode_t status)
 {
     (void)client_id;
-    if (g_active_role == E528H_ROLE_HOST && status == ERRCODE_SUCC && g_host_ready && conn_id == g_connection &&
-        data != NULL && data->handle == g_host_property && data->data != NULL &&
-        data->data_len > sizeof(uint32_t) && data->data_len <= sizeof(sle_dap_frame_t)) {
+    if (g_active_role != E528H_ROLE_HOST || status != ERRCODE_SUCC || !g_host_ready || conn_id != g_connection ||
+        data == NULL || data->handle != g_host_property || data->data == NULL ||
+        data->data_len <= sizeof(uint32_t)) {
+        return;
+    }
+    uint32_t tag = 0U;
+    (void)memcpy(&tag, data->data, sizeof(tag));
+    if ((tag & SLE_TAG_MASK) == SLE_TAG_STREAM_DATA) {
+        uint16_t payload_len = (uint16_t)(data->data_len - sizeof(uint32_t));
+        if (payload_len <= E528H_STREAM_MAX_PAYLOAD) {
+            if (e528h_dap_bin_push_stream_data((uint16_t)(tag & 0xFFFFU), data->data + sizeof(uint32_t), payload_len)) {
+                e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
+            }
+        }
+        return;
+    }
+    if (data->data_len <= sizeof(sle_dap_frame_t)) {
+        if ((tag & SLE_TAG_MASK) != SLE_TAG_STREAM_CTRL) {
+            bool native = (tag & SLE_TAG_NATIVE_DAP) == SLE_TAG_NATIVE_DAP;
+            e528h_dap_led_note_command(E528H_STREAM_SINK_SLE, data->data[sizeof(uint32_t)], native);
+        }
         (void)osal_msg_queue_write_copy(g_host_replies, data->data, data->data_len, 0);
     }
 }
@@ -684,6 +1026,12 @@ static void received_request(uint8_t server_id, uint16_t conn_id, ssaps_req_writ
     g_rx_req_scratch.conn_id = conn_id;
     g_rx_req_scratch.packet_size = (uint16_t)(data->length - sizeof(uint32_t));
     (void)memcpy(&g_rx_req_scratch.frame, data->value, data->length);
+    if (g_rx_req_scratch.packet_size == 1U && g_rx_req_scratch.frame.packet[0] == ID_DAP_TransferAbort &&
+        (g_rx_req_scratch.frame.sequence & SLE_TAG_MASK) != SLE_TAG_STREAM_CTRL) {
+        const e528h_dap_session_t session = { E528H_STREAM_SINK_SLE, g_rx_req_scratch.connection_epoch };
+        e528h_dap_abort_transfer(session);
+        return;
+    }
     (void)osal_msg_queue_write_copy(g_target_requests, &g_rx_req_scratch, sizeof(g_rx_req_scratch), 0);
 }
 
@@ -703,7 +1051,9 @@ static int serve_requests_task(void *arg)
         e528h_active_role_t role = g_active_role;
         osal_irq_restore(irq);
         if (previous_epoch != epoch) {
-            e528h_dap_reset_local_port();
+            const e528h_dap_session_t old_session = { E528H_STREAM_SINK_SLE, previous_epoch };
+            (void)e528h_dap_stream_force_stop(old_session);
+            e528h_dap_release_session(old_session);
             previous_epoch = epoch;
             first_reply = true;
         }
@@ -713,7 +1063,18 @@ static int serve_requests_task(void *arg)
         }
 
         g_tgt_reply_buf.sequence = g_tgt_req_buf.frame.sequence;
-        uint16_t size = e528h_dap_execute(g_tgt_req_buf.frame.packet, g_tgt_req_buf.packet_size, g_tgt_reply_buf.packet);
+        const e528h_dap_session_t session = { E528H_STREAM_SINK_SLE, epoch };
+        uint16_t size;
+        if ((g_tgt_req_buf.frame.sequence & SLE_TAG_MASK) == SLE_TAG_STREAM_CTRL) {
+            size = e528h_dap_stream_handle_ctrl(g_tgt_req_buf.frame.packet,
+                                                g_tgt_req_buf.packet_size,
+                                                g_tgt_reply_buf.packet,
+                                                session);
+        } else {
+            bool native = (g_tgt_req_buf.frame.sequence & SLE_TAG_NATIVE_DAP) == SLE_TAG_NATIVE_DAP;
+            size = e528h_dap_execute(g_tgt_req_buf.frame.packet, g_tgt_req_buf.packet_size,
+                                     g_tgt_reply_buf.packet, session, native);
+        }
         if (size == 0 || size > sizeof(g_tgt_reply_buf.packet)) {
             continue;
         }
@@ -730,7 +1091,15 @@ static int serve_requests_task(void *arg)
                 .value = (uint8_t *)&g_tgt_reply_buf,
             };
             (void)wait_sle_tx_credit(50U);
-            if (check_status("send reply", ssaps_notify_indicate(g_server, conn_id, &notification)) && first_reply) {
+            if (g_target_tx_mutex_ready) {
+                (void)osal_mutex_lock(&g_target_tx_mutex);
+            }
+            still_connected = g_connection_epoch == epoch && g_connection == conn_id && !g_switching;
+            errcode_t ntf_ret = still_connected ? ssaps_notify_indicate(g_server, conn_id, &notification) : ERRCODE_FAIL;
+            if (g_target_tx_mutex_ready) {
+                osal_mutex_unlock(&g_target_tx_mutex);
+            }
+            if (still_connected && check_status("send reply", ntf_ret) && first_reply) {
                 SLE_LOG("E528H SLE DAP target sent its first reply\r\n");
                 first_reply = false;
             }
@@ -744,6 +1113,9 @@ static void teardown_active_radio_locked(void)
     g_switching = true;
     g_connecting = false;
     g_host_ready = false;
+    const e528h_dap_session_t session = { E528H_STREAM_SINK_SLE, g_connection_epoch };
+    e528h_dap_abort_transfer(session);
+    e528h_dap_stream_request_stop(session);
 
     if (g_scanning) {
         (void)sle_stop_seek();
@@ -769,11 +1141,17 @@ static void teardown_active_radio_locked(void)
     g_host_property = 0;
     g_host_ready = false;
     g_connecting = false;
+    g_connect_deadline_us = 0ULL;
+    g_handshake_deadline_us = 0ULL;
     g_advertising = false;
     g_scanning = false;
     g_connection_epoch++;
     (void)memset(&g_peer_address, 0, sizeof(g_peer_address));
     osal_irq_restore(irq);
+    e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
+    if (g_active_role == E528H_ROLE_HOST) {
+        e528h_dap_bin_sle_disconnected();
+    }
     notify_target_release();
 }
 
@@ -789,6 +1167,7 @@ static void apply_active_role_locked(e528h_active_role_t new_role, bool force_re
         return;
     }
     teardown_active_radio_locked();
+    backoff_clear_all();
     g_active_role = new_role;
     g_switching = false;
     if (new_role == E528H_ROLE_HOST) {
@@ -809,36 +1188,53 @@ static bool wait_for_sle_enabled(uint32_t timeout_ms)
     return g_sle_enabled;
 }
 
-void e528h_dap_sle_set_wifi_busy(bool busy)
+static void update_sle_pause_flag(uint8_t flag, bool busy, bool disconnect_target_on_pause)
 {
     if (g_role_mutex_ready) {
         (void)osal_mutex_lock(&g_role_mutex);
     }
-    if (g_wifi_radio_paused == busy) {
-        if (g_role_mutex_ready) {
-            osal_mutex_unlock(&g_role_mutex);
-        }
-        return;
+    bool prev_paused = is_sle_radio_paused_for_role(g_active_role);
+    unsigned int irq = osal_irq_lock();
+    if (busy) {
+        g_sle_pause_mask |= flag;
+    } else {
+        g_sle_pause_mask &= (uint8_t)(~flag);
     }
-    g_wifi_radio_paused = busy;
-    if (g_sle_enabled && !g_switching && g_connection == SLE_DAP_NO_CONNECTION) {
-        if (busy) {
-            if (g_advertising) {
-                (void)sle_stop_announce(SLE_DAP_ADV_HANDLE);
+    osal_irq_restore(irq);
+    bool now_paused = is_sle_radio_paused_for_role(g_active_role);
+
+    if (prev_paused != now_paused && g_sle_enabled && !g_switching) {
+        if (now_paused) {
+            if (disconnect_target_on_pause && g_active_role == E528H_ROLE_TARGET &&
+                g_connection != SLE_DAP_NO_CONNECTION) {
+                teardown_active_radio_locked();
+                g_switching = false;
+            } else if (g_connection == SLE_DAP_NO_CONNECTION) {
+                if (g_advertising) {
+                    (void)sle_stop_announce(SLE_DAP_ADV_HANDLE);
+                }
+                if (g_scanning) {
+                    (void)sle_stop_seek();
+                }
+                if (g_connecting) {
+                    (void)sle_create_connection_cancel();
+                    irq = osal_irq_lock();
+                    g_connecting = false;
+                    g_connect_deadline_us = 0ULL;
+                    (void)memset(&g_peer_address, 0, sizeof(g_peer_address));
+                    osal_irq_restore(irq);
+                }
+                uint64_t deadline = uapi_tcxo_get_us() + 150000ULL;
+                while ((g_advertising || g_scanning) && uapi_tcxo_get_us() < deadline) {
+                    osal_msleep(10);
+                }
             }
-            if (g_scanning) {
-                (void)sle_stop_seek();
-            }
-            uint64_t deadline = uapi_tcxo_get_us() + 150000ULL;
-            while ((g_advertising || g_scanning) && uapi_tcxo_get_us() < deadline) {
-                osal_msleep(10);
-            }
-        } else if (g_active_role == E528H_ROLE_HOST) {
-            if (!g_scanning && !g_connecting) {
-                start_scan();
-            }
-        } else {
-            if (!g_advertising) {
+        } else if (g_connection == SLE_DAP_NO_CONNECTION) {
+            if (g_active_role == E528H_ROLE_HOST) {
+                if (!g_scanning && !g_connecting) {
+                    start_scan();
+                }
+            } else if (!g_advertising) {
                 start_advertising();
             }
         }
@@ -846,6 +1242,16 @@ void e528h_dap_sle_set_wifi_busy(bool busy)
     if (g_role_mutex_ready) {
         osal_mutex_unlock(&g_role_mutex);
     }
+}
+
+void e528h_dap_sle_set_wired_busy(bool busy)
+{
+    update_sle_pause_flag(SLE_PAUSE_WIRED_STREAM, busy, false);
+}
+
+void e528h_dap_sle_set_wifi_busy(bool busy)
+{
+    update_sle_pause_flag(SLE_PAUSE_WIFI_TARGET, busy, true);
 }
 
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist)
@@ -869,10 +1275,19 @@ bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist)
 
 bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist)
 {
+    if (addr != NULL) {
+        if (!is_valid_unicast_mac(addr)) {
+            return false;
+        }
+        if (!is_zero_mac(g_local_address.addr) && memcmp(addr, g_local_address.addr, SLE_ADDR_LEN) == 0) {
+            return false;
+        }
+    }
     if (g_role_mutex_ready) {
         (void)osal_mutex_lock(&g_role_mutex);
     }
-    if (addr == NULL || is_zero_mac(addr)) {
+    unsigned int irq = osal_irq_lock();
+    if (addr == NULL) {
         g_peer_pinned = false;
         (void)memset(&g_pinned_address, 0, sizeof(g_pinned_address));
     } else {
@@ -880,12 +1295,14 @@ bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist)
         g_pinned_address.type = SLE_ADDRESS_TYPE_PUBLIC;
         (void)memcpy(g_pinned_address.addr, addr, SLE_ADDR_LEN);
     }
+    osal_irq_restore(irq);
+    backoff_clear_all();
     bool ok = true;
     if (persist) {
         ok = save_nv_config();
     }
-    if (g_active_role == E528H_ROLE_HOST && g_sle_enabled) {
-        apply_active_role_locked(E528H_ROLE_HOST, true);
+    if (g_sle_enabled) {
+        apply_active_role_locked(g_active_role, true);
     }
     if (g_role_mutex_ready) {
         osal_mutex_unlock(&g_role_mutex);
@@ -899,9 +1316,17 @@ bool e528h_dap_sle_unpair_all(void)
         (void)osal_mutex_lock(&g_role_mutex);
     }
     e528h_active_role_t role = g_active_role;
+    bool ok = false;
     if (g_sle_enabled) {
+        backoff_clear_all();
         teardown_active_radio_locked();
-        (void)check_status("remove all pairs", sle_remove_all_pairs());
+        ok = check_status("remove all pairs", sle_remove_all_pairs());
+        if (ok) {
+            /* Give the async SM worker time to free in-RAM security links before restarting radio.
+             * Do not gate on sle_get_paired_devices_num(), because WS63 retains disconnected
+             * boot-recovered conn_nodes until reboot even after NV keys and SM links are wiped. */
+            osal_msleep(30);
+        }
         g_switching = false;
         if (role == E528H_ROLE_HOST) {
             start_scan();
@@ -912,7 +1337,40 @@ bool e528h_dap_sle_unpair_all(void)
     if (g_role_mutex_ready) {
         osal_mutex_unlock(&g_role_mutex);
     }
-    return true;
+    return ok;
+}
+
+void e528h_dap_sle_restart_host_link(void)
+{
+    if (g_role_mutex_ready) {
+        (void)osal_mutex_lock(&g_role_mutex);
+    }
+    if (g_active_role == E528H_ROLE_HOST && (g_connection != SLE_DAP_NO_CONNECTION || g_connecting)) {
+        apply_active_role_locked(E528H_ROLE_HOST, true);
+    }
+    if (g_role_mutex_ready) {
+        osal_mutex_unlock(&g_role_mutex);
+    }
+}
+
+uint32_t e528h_dap_sle_link_generation(void)
+{
+    return g_connection_epoch;
+}
+
+bool e528h_dap_sle_link_ready(void)
+{
+    unsigned int irq = osal_irq_lock();
+    bool ready = !g_switching && (g_active_role == E528H_ROLE_HOST ? g_host_ready :
+                                 g_connection != SLE_DAP_NO_CONNECTION && g_mtu_size != 0U);
+    osal_irq_restore(irq);
+    return ready;
+}
+
+bool e528h_dap_sle_target_session_is_current(uint32_t generation)
+{
+    return !g_switching && g_active_role == E528H_ROLE_TARGET && g_connection != SLE_DAP_NO_CONNECTION &&
+           generation == g_connection_epoch;
 }
 
 void e528h_dap_sle_get_status(e528h_sle_status_t *status)
@@ -927,6 +1385,7 @@ void e528h_dap_sle_get_status(e528h_sle_status_t *status)
     status->sle_enabled = g_sle_enabled;
     status->advertising = g_advertising;
     status->scanning = g_scanning;
+    status->connecting = g_connecting;
     status->connected = (g_connection != SLE_DAP_NO_CONNECTION);
     status->host_ready = g_host_ready;
     status->peer_pinned = g_peer_pinned;
@@ -938,6 +1397,35 @@ void e528h_dap_sle_get_status(e528h_sle_status_t *status)
     (void)memcpy(status->peer_addr, g_peer_address.addr, SLE_ADDR_LEN);
     (void)memcpy(status->pinned_addr, g_pinned_address.addr, SLE_ADDR_LEN);
     osal_irq_restore(irq);
+}
+
+size_t e528h_dap_sle_get_scan_cache(e528h_scan_entry_t *out, size_t max_entries)
+{
+    if (out == NULL || max_entries == 0U) {
+        return 0U;
+    }
+    uint64_t now = uapi_tcxo_get_us();
+    uint64_t ttl_us = (uint64_t)SLE_DAP_SCAN_CACHE_TTL_MS * 1000ULL;
+    size_t count = 0U;
+    unsigned int irq = osal_irq_lock();
+    for (size_t i = 0; i < E528H_SCAN_CACHE_MAX && count < max_entries; i++) {
+        if (!g_scan_cache[i].valid) {
+            continue;
+        }
+        uint64_t age_us = (now >= g_scan_cache[i].seen_us) ? (now - g_scan_cache[i].seen_us) : 0ULL;
+        if (age_us > ttl_us) {
+            g_scan_cache[i].valid = false;
+            continue;
+        }
+        (void)memcpy(out[count].addr, g_scan_cache[i].addr, SLE_ADDR_LEN);
+        out[count].rssi = g_scan_cache[i].rssi;
+        out[count].peer_pinned = g_scan_cache[i].peer_pinned;
+        (void)memcpy(out[count].pinned_addr, g_scan_cache[i].pinned_addr, SLE_ADDR_LEN);
+        out[count].age_ms = (uint32_t)(age_us / 1000ULL);
+        count++;
+    }
+    osal_irq_restore(irq);
+    return count;
 }
 
 static void drain_host_replies_locked(void)
@@ -1004,6 +1492,28 @@ bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size)
     if (packet == NULL || size == 0U || size > DAP_PACKET_SIZE) {
         return false;
     }
+    if (size == 1U && packet[0] == ID_DAP_TransferAbort && (seq & SLE_TAG_MASK) != SLE_TAG_STREAM_CTRL) {
+        /* Abort must bypass the mutex held by a synchronous AT exchange awaiting its reply. */
+        unsigned int irq = osal_irq_lock();
+        bool ready = g_host_ready && g_active_role == E528H_ROLE_HOST;
+        uint16_t conn = g_connection;
+        uint16_t property = g_host_property;
+        uint32_t epoch = g_connection_epoch;
+        osal_irq_restore(irq);
+        if (!ready || !wait_sle_tx_credit(50U) || g_connection_epoch != epoch) {
+            return false;
+        }
+        uint8_t frame[sizeof(seq) + 1U];
+        (void)memcpy(frame, &seq, sizeof(seq));
+        frame[sizeof(seq)] = ID_DAP_TransferAbort;
+        ssapc_write_param_t write = {
+            .handle = property,
+            .type = SSAP_PROPERTY_TYPE_VALUE,
+            .data = frame,
+            .data_len = sizeof(frame),
+        };
+        return check_status("send transfer abort", ssapc_write_cmd(g_client, conn, &write));
+    }
     uint16_t conn_id = SLE_DAP_NO_CONNECTION;
     uint16_t handle = 0U;
     if (!ensure_host_ready(&conn_id, &handle)) {
@@ -1048,6 +1558,78 @@ bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], 
     *rsp_len = payload_len;
     (void)memcpy(response, g_async_rx_frame.packet, payload_len);
     return true;
+}
+
+bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+                               uint32_t *credit_waits_out, const volatile bool *abort_flag)
+{
+    if (payload == NULL || size == 0U || size > E528H_STREAM_MAX_PAYLOAD) {
+        return false;
+    }
+    unsigned int irq = osal_irq_lock();
+    bool ready = (g_active_role == E528H_ROLE_TARGET) && (g_connection != SLE_DAP_NO_CONNECTION) && !g_switching;
+    uint16_t conn_id = g_connection;
+    uint16_t handle = g_server_property;
+    uint32_t epoch = g_connection_epoch;
+    osal_irq_restore(irq);
+    if (!ready || handle == 0U || epoch != generation) {
+        return false;
+    }
+
+    uint32_t tag = SLE_TAG_STREAM_DATA | (uint32_t)seq;
+    (void)memcpy(g_tgt_stream_air_buf, &tag, sizeof(tag));
+    (void)memcpy(g_tgt_stream_air_buf + sizeof(tag), payload, size);
+
+    ssaps_ntf_ind_t notification = {
+        .handle = handle,
+        .type = SSAP_PROPERTY_TYPE_VALUE,
+        .value_len = (uint16_t)(sizeof(tag) + size),
+        .value = g_tgt_stream_air_buf,
+    };
+
+    uint64_t deadline = uapi_tcxo_get_us() + 80000ULL;
+    for (uint8_t attempt = 0U; attempt < 16U; attempt++) {
+        uint64_t spin_until = uapi_tcxo_get_us() + 2000ULL;
+        while (gle_tx_acb_data_num_get() == 0U) {
+            if ((abort_flag != NULL && *abort_flag) || g_connection_epoch != epoch ||
+                g_connection != conn_id || g_active_role != E528H_ROLE_TARGET) {
+                return false;
+            }
+            if (credit_waits_out != NULL) {
+                (*credit_waits_out)++;
+            }
+            uint64_t now = uapi_tcxo_get_us();
+            if (now >= deadline) {
+                return false;
+            }
+            if (now < spin_until) {
+                uapi_tcxo_delay_us(120U);
+            } else {
+                osal_msleep(1U);
+            }
+        }
+
+        if ((abort_flag != NULL && *abort_flag) || g_connection_epoch != epoch ||
+            g_connection != conn_id || g_active_role != E528H_ROLE_TARGET) {
+            return false;
+        }
+        if (g_target_tx_mutex_ready) {
+            (void)osal_mutex_lock(&g_target_tx_mutex);
+        }
+        ready = g_connection_epoch == generation && g_connection == conn_id && !g_switching;
+        errcode_t ret = ready ? ssaps_notify_indicate(g_server, conn_id, &notification) : ERRCODE_FAIL;
+        if (g_target_tx_mutex_ready) {
+            osal_mutex_unlock(&g_target_tx_mutex);
+        }
+        if (ret == ERRCODE_SUCC) {
+            return true;
+        }
+        if (uapi_tcxo_get_us() >= deadline) {
+            return false;
+        }
+        osal_msleep(1U);
+    }
+    return false;
 }
 
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots)
@@ -1098,7 +1680,7 @@ uint16_t e528h_dap_sle_exchange(const uint8_t *packet, size_t size, uint8_t resp
 
     drain_host_replies_locked();
 
-    uint32_t seq = ++g_sequence;
+    uint32_t seq = ++g_sequence & SLE_TAG_DAP_SEQUENCE_MASK;
     g_host_tx_frame.sequence = seq;
     (void)memcpy(g_host_tx_frame.packet, packet, size);
     ssapc_write_param_t write = {
@@ -1181,8 +1763,8 @@ static bool setup_ssap_client(void)
         .initiate_phys = 1,
         .min_interval = SLE_DAP_INTERVAL,
         .max_interval = SLE_DAP_INTERVAL,
-        .scan_interval = 400,
-        .scan_window = 20,
+        .scan_interval = SLE_DAP_INIT_SCAN_INTERVAL,
+        .scan_window = SLE_DAP_INIT_SCAN_WINDOW,
         .timeout = SLE_DAP_SUPERVISION_TIMEOUT,
     };
     return check_status("register client", ssapc_register_client(&client_uuid, &g_client)) &&
@@ -1195,8 +1777,9 @@ static void sle_enabled(errcode_t status)
         return;
     }
     if (is_zero_mac(g_local_address.addr)) {
-        init_local_address();
+        init_local_address(true);
     }
+    sanitize_pinned_peer_against_local();
     if (!check_status("set local address", sle_set_local_addr(&g_local_address)) ||
         !setup_ssap_server() || !setup_ssap_client()) {
         return;
@@ -1230,6 +1813,108 @@ static bool register_ssap_callbacks(void)
            check_status("register server callbacks", ssaps_register_callbacks(&server_callbacks));
 }
 
+static void sle_watchdog_tick(uint8_t *idle_polls)
+{
+    if (!g_sle_enabled || g_switching || is_sle_radio_paused_for_role(g_active_role)) {
+        *idle_polls = 0U;
+        return;
+    }
+    uint64_t now = uapi_tcxo_get_us();
+    unsigned int irq = osal_irq_lock();
+    e528h_active_role_t role = g_active_role;
+    bool connecting = g_connecting;
+    bool connected = (g_connection != SLE_DAP_NO_CONNECTION);
+    bool host_ready = g_host_ready;
+    bool scanning = g_scanning;
+    bool advertising = g_advertising;
+    uint64_t connect_deadline = g_connect_deadline_us;
+    uint64_t handshake_deadline = g_handshake_deadline_us;
+    osal_irq_restore(irq);
+
+    bool connect_timed_out = (role == E528H_ROLE_HOST) && connecting && !connected &&
+                             connect_deadline != 0ULL && now >= connect_deadline;
+    bool handshake_timed_out = (role == E528H_ROLE_HOST) && connected && !host_ready &&
+                               handshake_deadline != 0ULL && now >= handshake_deadline;
+    bool unexpectedly_idle = !connected &&
+                             ((role == E528H_ROLE_HOST && !scanning && !connecting) ||
+                              (role == E528H_ROLE_TARGET && !advertising));
+    if (unexpectedly_idle) {
+        if (*idle_polls < UINT8_MAX) {
+            (*idle_polls)++;
+        }
+    } else {
+        *idle_polls = 0U;
+    }
+    bool need_idle_recovery = (*idle_polls >= SLE_DAP_IDLE_RECOVERY_POLLS);
+    if (!connect_timed_out && !handshake_timed_out && !need_idle_recovery) {
+        return;
+    }
+
+    if (g_role_mutex_ready) {
+        (void)osal_mutex_lock(&g_role_mutex);
+    }
+    if (!g_sle_enabled || g_switching || is_sle_radio_paused_for_role(g_active_role)) {
+        *idle_polls = 0U;
+        if (g_role_mutex_ready) {
+            osal_mutex_unlock(&g_role_mutex);
+        }
+        return;
+    }
+
+    now = uapi_tcxo_get_us();
+    irq = osal_irq_lock();
+    role = g_active_role;
+    connecting = g_connecting;
+    connected = (g_connection != SLE_DAP_NO_CONNECTION);
+    host_ready = g_host_ready;
+    scanning = g_scanning;
+    advertising = g_advertising;
+    connect_deadline = g_connect_deadline_us;
+    handshake_deadline = g_handshake_deadline_us;
+    sle_addr_t peer = g_peer_address;
+
+    if (role == E528H_ROLE_HOST && connecting && !connected &&
+        connect_deadline != 0ULL && now >= connect_deadline) {
+        g_connecting = false;
+        g_connect_deadline_us = 0ULL;
+        (void)memset(&g_peer_address, 0, sizeof(g_peer_address));
+        osal_irq_restore(irq);
+        *idle_polls = 0U;
+        SLE_LOG("E528H SLE DAP: connect attempt timed out, resuming scan\r\n");
+        backoff_record_peer(&peer, SLE_DAP_PEER_BACKOFF_MS);
+        (void)sle_create_connection_cancel();
+        osal_msleep(20);
+        if (!g_switching && !is_sle_radio_paused_for_role(E528H_ROLE_HOST) &&
+            g_active_role == E528H_ROLE_HOST && g_connection == SLE_DAP_NO_CONNECTION &&
+            !g_scanning && !g_connecting) {
+            start_scan();
+        }
+    } else if (role == E528H_ROLE_HOST && connected && !host_ready &&
+               handshake_deadline != 0ULL && now >= handshake_deadline) {
+        g_handshake_deadline_us = 0ULL;
+        osal_irq_restore(irq);
+        *idle_polls = 0U;
+        SLE_LOG("E528H SLE DAP: host handshake timed out, disconnecting\r\n");
+        backoff_record_peer(&peer, SLE_DAP_PEER_BACKOFF_MS);
+        (void)sle_disconnect_remote_device(&peer);
+    } else if (!connected && *idle_polls >= SLE_DAP_IDLE_RECOVERY_POLLS) {
+        osal_irq_restore(irq);
+        *idle_polls = 0U;
+        if (role == E528H_ROLE_HOST && !scanning && !connecting) {
+            SLE_LOG("E528H SLE DAP: host idle watchdog reviving scan\r\n");
+            start_scan();
+        } else if (role == E528H_ROLE_TARGET && !advertising) {
+            SLE_LOG("E528H SLE DAP: target idle watchdog reviving advertising\r\n");
+            start_advertising();
+        }
+    } else {
+        osal_irq_restore(irq);
+    }
+    if (g_role_mutex_ready) {
+        osal_mutex_unlock(&g_role_mutex);
+    }
+}
+
 static int sle_init_task(void *arg)
 {
     (void)arg;
@@ -1248,6 +1933,7 @@ static int sle_init_task(void *arg)
     sle_connection_callbacks_t connection = {
         .connect_state_changed_cb = connection_changed,
         .connect_param_update_cb = conn_param_updated,
+        .auth_complete_cb = auth_complete,
         .pair_complete_cb = pair_complete,
         .set_phy_cb = phy_updated,
     };
@@ -1255,6 +1941,12 @@ static int sle_init_task(void *arg)
         !check_status("register connection callbacks", sle_connection_register_callbacks(&connection)) ||
         !register_ssap_callbacks() || !check_status("start SLE", enable_sle())) {
         return 0;
+    }
+
+    uint8_t idle_polls = 0U;
+    for (;;) {
+        osal_msleep(SLE_DAP_WATCHDOG_POLL_MS);
+        sle_watchdog_tick(&idle_polls);
     }
     return 0;
 }
@@ -1267,8 +1959,12 @@ void e528h_dap_sle_start(void)
     if (osal_mutex_init(&g_exchange_mutex) == OSAL_SUCCESS) {
         g_exchange_mutex_ready = true;
     }
+    if (osal_mutex_init(&g_target_tx_mutex) == OSAL_SUCCESS) {
+        g_target_tx_mutex_ready = true;
+    }
     load_nv_config();
-    init_local_address();
+    init_local_address(false);
+    sanitize_pinned_peer_against_local();
     if (osal_msg_queue_create("E528hHostQ", SLE_DAP_QUEUE_DEPTH, &g_host_replies, 0, sizeof(sle_dap_frame_t)) !=
         OSAL_SUCCESS) {
         osal_printk("E528H SLE DAP: could not create host reply queue\r\n");
@@ -1292,7 +1988,7 @@ void e528h_dap_sle_start(void)
 
     osal_task *target_task = osal_kthread_create(serve_requests_task, NULL, "E528hDapTgt", 0x2800);
     if (target_task != NULL) {
-        osal_kthread_set_priority(target_task, 18);
+        osal_kthread_set_priority(target_task, 14);
         osal_kfree(target_task);
     } else {
         osal_printk("E528H SLE DAP: could not start target worker\r\n");

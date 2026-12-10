@@ -18,7 +18,11 @@ param(
 
     [switch]$Wireless,
 
-    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair')]
+    [string]$Peer = '',
+
+    [switch]$PeerSave,
+
+    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair', 'PeerStatus', 'PeerSet', 'PeerAny', 'PeerAnySave', 'Scan')]
     [string]$RoleAction = ''
 )
 
@@ -30,6 +34,28 @@ $requestType = 1
 $responseType = 2
 $script:nextTag = 0
 $atCommand = if ($Wireless) { 'E5SLE' } else { 'E5DAP' }
+
+function Format-SlePeer([string]$Value) {
+    $trimmed = $Value.Trim()
+    if (-not $trimmed) {
+        throw 'SLE peer MAC must not be empty.'
+    }
+    if ($trimmed.ToUpperInvariant() -eq 'ANY') {
+        return 'ANY'
+    }
+    $clean = ($trimmed -replace '[:-]', '').ToUpperInvariant()
+    if ($clean -notmatch '^[0-9A-F]{12}$') {
+        throw "Invalid SLE peer MAC '$Value'. Expected 12 hex digits (optionally colon/hyphen separated) or ANY."
+    }
+    if ($clean -eq '000000000000') {
+        throw 'All-zero MAC is invalid; use ANY to clear peer pinning.'
+    }
+    $firstByte = [Convert]::ToByte($clean.Substring(0, 2), 16)
+    if (($firstByte -band 1) -ne 0) {
+        throw "Invalid SLE peer MAC '$Value'. Multicast/broadcast addresses are not allowed."
+    }
+    return $clean
+}
 
 function Invoke-RoleCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine, [int]$TimeoutMs = 1500) {
     $Serial.Write("$AtLine`r`n")
@@ -50,13 +76,65 @@ function Invoke-RoleCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine
             }
         }
         if ($line -eq 'ERROR') {
-            return $null
+            throw "$Port rejected $AtLine with ERROR."
         }
     }
     return $null
 }
 
-function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [int]$WaitMs = 6000) {
+function Invoke-PeerCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine, [int]$TimeoutMs = 2000) {
+    $Serial.Write("$AtLine`r`n")
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -match '^\+E5PEER:(ANY|[0-9A-F]{12})$') {
+            return $Matches[1]
+        }
+        if ($line -eq 'ERROR') {
+            throw "$Port rejected $AtLine with ERROR."
+        }
+    }
+    return $null
+}
+
+function Invoke-ScanCommand([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs = 1500) {
+    $Serial.Write("AT+E5SCAN?`r`n")
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    $entries = @()
+    $sawHeader = $false
+    while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -eq '+E5SCAN:NONE') {
+            $sawHeader = $true
+        } elseif ($line -match '^\+E5SCAN:([0-9A-F]{12}),(-?\d+),(ANY|[0-9A-F]{12}),(\d+)$') {
+            $sawHeader = $true
+            $entries += [PSCustomObject]@{
+                Mac       = $Matches[1]
+                Rssi      = [int]$Matches[2]
+                PinnedTo  = $Matches[3]
+                AgeMs     = [int]$Matches[4]
+            }
+        } elseif ($line -eq 'OK' -and $sawHeader) {
+            return ,$entries
+        } elseif ($line -eq 'ERROR') {
+            throw "$Port rejected AT+E5SCAN? with ERROR."
+        }
+    }
+    if ($sawHeader) {
+        return ,$entries
+    }
+    return $null
+}
+
+function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [string]$ExpectedPeer = '', [int]$WaitMs = 6000) {
     $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
     if ($null -eq $status) {
         return
@@ -71,6 +149,9 @@ function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [int]$WaitMs =
         $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
     }
     if ($null -ne $status) {
+        if ($ExpectedPeer -and $ExpectedPeer -ne 'ANY' -and $status.LinkState -eq 'READY' -and $status.PeerMac -ne $ExpectedPeer) {
+            throw "$Port connected to unexpected SLE target $($status.PeerMac) (expected $ExpectedPeer)."
+        }
         Write-Host "Unified Near-DAP [$($status.BootMode)/$($status.ActiveRole)] link=$($status.LinkState) local=$($status.LocalMac) peer=$($status.PeerMac)"
     }
 }
@@ -193,7 +274,55 @@ try {
     $serial.Open()
     $serial.DiscardInBuffer()
 
+    $normalizedPeer = ''
+    if ($Peer) {
+        $normalizedPeer = Format-SlePeer $Peer
+    } elseif ($PeerSave -and $RoleAction -notin @('PeerAny', 'PeerAnySave')) {
+        throw '-PeerSave requires -Peer.'
+    }
+
     if ($RoleAction) {
+        if ($RoleAction -eq 'Scan') {
+            $entries = Invoke-ScanCommand $serial 1500
+            if ($null -eq $entries) {
+                throw "$Port did not reply to AT+E5SCAN?. Make sure updated Near-DAP firmware is flashed."
+            }
+            if ($entries.Count -eq 0) {
+                Write-Host 'Nearby Near-DAP targets: NONE'
+            } else {
+                foreach ($entry in $entries) {
+                    Write-Host "Target: mac=$($entry.Mac) rssi=$($entry.Rssi)dBm pin=$($entry.PinnedTo) age=$($entry.AgeMs)ms"
+                }
+            }
+            return
+        }
+        if ($RoleAction -eq 'PeerStatus') {
+            $peerRes = Invoke-PeerCommand $serial 'AT+E5PEER?' 1500
+            if ($null -eq $peerRes) {
+                throw "$Port did not reply to AT+E5PEER?. Make sure the unified Near-DAP firmware is flashed."
+            }
+            Write-Host "Peer: $peerRes"
+            return
+        }
+        if ($RoleAction -in @('PeerSet', 'PeerAny', 'PeerAnySave')) {
+            if ($RoleAction -eq 'PeerSet') {
+                if (-not $normalizedPeer) {
+                    throw '-RoleAction PeerSet requires -Peer <12HEX|ANY>.'
+                }
+                $saveSuffix = if ($PeerSave) { ',SAVE' } else { '' }
+                $peerCmd = "AT+E5PEER=$normalizedPeer$saveSuffix"
+            } elseif ($RoleAction -eq 'PeerAnySave' -or $PeerSave) {
+                $peerCmd = 'AT+E5PEER=ANY,SAVE'
+            } else {
+                $peerCmd = 'AT+E5PEER=ANY'
+            }
+            $peerRes = Invoke-PeerCommand $serial $peerCmd 2000
+            if ($null -eq $peerRes) {
+                throw "$Port did not reply to $peerCmd. Make sure the unified Near-DAP firmware is flashed."
+            }
+            Write-Host "Peer: $peerRes"
+            return
+        }
         $cmdMap = @{
             Status     = 'AT+E5ROLE?'
             Auto       = 'AT+E5ROLE=AUTO'
@@ -204,16 +333,35 @@ try {
             TargetSave = 'AT+E5ROLE=TARGET,SAVE'
             Unpair     = 'AT+E5ROLE=UNPAIR'
         }
-        $res = Invoke-RoleCommand $serial $cmdMap[$RoleAction] 2000
+        $res = Invoke-RoleCommand $serial $cmdMap[$RoleAction] 2500
         if ($null -eq $res) {
             throw "$Port did not reply to $($cmdMap[$RoleAction]). Make sure the unified Near-DAP firmware is flashed."
         }
         Write-Host "Role: boot=$($res.BootMode) active=$($res.ActiveRole) link=$($res.LinkState) local=$($res.LocalMac) peer=$($res.PeerMac)"
+        if ($normalizedPeer) {
+            $saveSuffix = if ($PeerSave) { ',SAVE' } else { '' }
+            $peerCmd = "AT+E5PEER=$normalizedPeer$saveSuffix"
+            $peerRes = Invoke-PeerCommand $serial $peerCmd 2000
+            if ($null -eq $peerRes) {
+                throw "$Port did not reply to $peerCmd."
+            }
+            Write-Host "Peer: $peerRes"
+        }
         return
     }
 
+    if ($normalizedPeer) {
+        $saveSuffix = if ($PeerSave) { ',SAVE' } else { '' }
+        $peerCmd = "AT+E5PEER=$normalizedPeer$saveSuffix"
+        $peerRes = Invoke-PeerCommand $serial $peerCmd 2000
+        if ($null -eq $peerRes) {
+            throw "$Port did not reply to $peerCmd."
+        }
+        Write-Host "Peer: $peerRes"
+    }
+
     if ($Wireless) {
-        Ensure-WirelessHost $serial
+        Ensure-WirelessHost $serial $normalizedPeer
     }
 
     $id = Invoke-SerialDap $serial ([byte[]]@(0, 2))

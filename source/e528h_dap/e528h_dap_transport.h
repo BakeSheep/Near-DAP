@@ -13,9 +13,64 @@
 #include "DAP_config.h"
 
 #define DAP_AT_MAX_PACKET_SIZE 64U
+#define E528H_STREAM_MAX_PAYLOAD 1360U
+#define E528H_STREAM_DEFAULT_BATCH_BYTES 1200U
+#define E528H_STREAM_MAX_VARS 48U
+
+#define STREAM_SUBCMD_START 0x01U
+#define STREAM_SUBCMD_STOP 0x02U
+#define STREAM_SUBCMD_STATS 0x03U
+
+#define STREAM_STATUS_OK 0U
+#define STREAM_STATUS_PARAM_ERR 1U
+#define STREAM_STATUS_SWD_FAIL 2U
+#define STREAM_STATUS_BUSY 3U
+#define STREAM_STATUS_TIMER_FAIL 4U
+#define STREAM_STATUS_STOP_TIMEOUT 5U
+#define STREAM_STATUS_UNAVAILABLE 6U
+
+typedef enum {
+    E528H_DAP_NONE = -1,
+    /* Active transports are ordered from highest to lowest SWD priority. */
+    E528H_STREAM_SINK_UART = 0,
+    E528H_STREAM_SINK_SLE = 1,
+    E528H_STREAM_SINK_WIFI = 2,
+} e528h_stream_sink_t;
+
+typedef struct {
+    e528h_stream_sink_t sink;
+    uint32_t generation;
+} e528h_dap_session_t;
+
+static inline bool e528h_dap_same_session(e528h_dap_session_t a, e528h_dap_session_t b)
+{
+    return a.sink == b.sink && a.generation == b.generation;
+}
+
+static inline bool e528h_dap_higher_priority(e528h_stream_sink_t candidate, e528h_stream_sink_t current)
+{
+    return candidate != E528H_DAP_NONE && (current == E528H_DAP_NONE || candidate < current);
+}
+
+#define SLE_TAG_MASK 0xFFFF0000U
+#define SLE_TAG_STREAM_CTRL 0x53430000U /* "SC" */
+#define SLE_TAG_STREAM_DATA 0x53440000U /* "SD" */
+#define SLE_TAG_BINARY_DAP 0x80000000U
+#define SLE_TAG_NATIVE_DAP 0xC0000000U
+#define SLE_TAG_DAP_SEQUENCE_MASK 0x3FFFFFFFU
+
 #define E528H_WIFI_SSID_MAX 32U
 #define E528H_WIFI_KEY_MAX 64U
 #define E528H_WIFI_IPV4_MAX 15U
+#define E528H_SCAN_CACHE_MAX 8U
+
+typedef struct {
+    uint8_t addr[6];
+    int8_t rssi;
+    bool peer_pinned;
+    uint8_t pinned_addr[6];
+    uint32_t age_ms;
+} e528h_scan_entry_t;
 
 typedef enum {
     E528H_BOOT_AUTO = 0,
@@ -35,6 +90,7 @@ typedef struct {
     bool sle_enabled;
     bool advertising;
     bool scanning;
+    bool connecting;
     bool connected;
     bool host_ready;
     bool peer_pinned;
@@ -47,30 +103,69 @@ typedef struct {
     uint8_t pinned_addr[6];
 } e528h_sle_status_t;
 
-uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE]);
-void e528h_dap_reset_local_port(void);
-uint16_t e528h_dap_execute_wifi(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE]);
-void e528h_dap_release_wifi_port(void);
+uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
+                          e528h_dap_session_t session, bool native);
+void e528h_dap_abort_transfer(e528h_dap_session_t session);
+void e528h_dap_release_session(e528h_dap_session_t session);
+bool e528h_dap_session_is_current(e528h_dap_session_t session);
+e528h_stream_sink_t e528h_dap_port_owner(void);
+bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session);
+void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted);
+
+void e528h_dap_led_start(void);
+void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool native);
+void e528h_dap_led_note_stream(e528h_stream_sink_t sink);
+void e528h_dap_led_clear_activity(e528h_stream_sink_t sink);
+
 void e528h_dap_wifi_start(void);
 bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *peer_ipv4);
 void e528h_dap_wifi_stop(void);
 void e528h_dap_wifi_report(void);
+bool e528h_dap_wifi_ready(void);
+bool e528h_dap_wifi_session_is_current(uint32_t generation);
+bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+                               const volatile bool *abort_flag);
 
 void e528h_dap_sle_start(void);
+void e528h_dap_sle_set_wired_busy(bool busy);
 void e528h_dap_sle_set_wifi_busy(bool busy);
+bool e528h_dap_sle_link_ready(void);
+bool e528h_dap_sle_target_session_is_current(uint32_t generation);
 uint16_t e528h_dap_sle_exchange(const uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE]);
 void e528h_dap_sle_set_async_mode(bool enable);
+void e528h_dap_sle_restart_host_link(void);
+uint32_t e528h_dap_sle_link_generation(void);
 bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size);
 bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], uint16_t *rsp_len, uint32_t timeout_ms);
+bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+                               uint32_t *credit_waits_out, const volatile bool *abort_flag);
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots);
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist);
 bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist);
 bool e528h_dap_sle_unpair_all(void);
 void e528h_dap_sle_get_status(e528h_sle_status_t *status);
+size_t e528h_dap_sle_get_scan_cache(e528h_scan_entry_t *out, size_t max_entries);
 
 void e528h_dap_bin_start(void);
 bool e528h_dap_bin_schedule_enter(uint32_t baudrate);
 bool e528h_dap_bin_is_active(void);
+bool e528h_dap_bin_wired_session_is_current(uint32_t generation);
 uint32_t e528h_dap_bin_get_baudrate(void);
+bool e528h_dap_bin_push_stream_data(uint16_t seq, const uint8_t *payload, uint16_t len);
+bool e528h_dap_bin_send_stream(uint16_t seq, const uint8_t *payload, uint16_t len, const volatile bool *abort_flag);
+void e528h_dap_bin_reset_stream_tx(void);
+void e528h_dap_bin_abort_stream_tx(void);
+bool e528h_dap_bin_stream_tx_idle(void);
+bool e528h_dap_bin_stream_available(void);
+void e528h_dap_bin_sle_disconnected(void);
+
+void e528h_dap_stream_start_tasks(void);
+uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
+                                      uint8_t rsp[DAP_PACKET_SIZE], e528h_dap_session_t session);
+void e528h_dap_stream_request_stop(e528h_dap_session_t session);
+bool e528h_dap_stream_force_stop(e528h_dap_session_t session);
+bool e528h_dap_stream_is_ready(void);
+bool e528h_dap_stream_session_active(e528h_dap_session_t session);
+e528h_stream_sink_t e528h_dap_stream_running_sink(void);
 
 #endif

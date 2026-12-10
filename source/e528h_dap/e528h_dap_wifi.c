@@ -23,9 +23,13 @@
 #define WIFI_DAP_FRAME_SIZE (WIFI_DAP_HEADER_SIZE + DAP_PACKET_SIZE)
 #define WIFI_DAP_RX_BUF_SIZE (WIFI_DAP_FRAME_SIZE * DAP_PACKET_COUNT)
 #define WIFI_DAP_TX_BUF_SIZE (WIFI_DAP_FRAME_SIZE * DAP_PACKET_COUNT)
+#define WIFI_DAP_REQUEST_DEPTH 16U
 #define WIFI_DAP_TX_FLUSH_THRESHOLD 1000U
 #define WIFI_DAP_REQUEST 1U
 #define WIFI_DAP_RESPONSE 2U
+#define WIFI_DAP_STREAM_CTRL_REQ 3U
+#define WIFI_DAP_STREAM_CTRL_RSP 4U
+#define WIFI_DAP_STREAM_DATA 5U
 #define WIFI_DAP_POLL_MS 100U
 #define WIFI_DAP_ASSOC_POLLS 100U
 #define WIFI_DAP_DHCP_POLLS 150U
@@ -98,15 +102,28 @@ typedef struct {
     bool enabled;
 } wifi_dap_config_t;
 
+typedef struct {
+    uint16_t length;
+    uint8_t type;
+    uint8_t packet[DAP_PACKET_SIZE];
+} wifi_dap_request_t;
+
 static const uint8_t g_dap_signature[] = {'D', 'A', 'P', 0};
 static osal_mutex g_wifi_mutex;
+static osal_mutex g_wifi_tx_mutex;
 static osal_semaphore g_wifi_wake;
+static osal_semaphore g_wifi_requests_drained;
+static unsigned long g_wifi_requests;
 static bool g_wifi_ready;
+static volatile int g_wifi_client_fd = -1;
+static volatile uint32_t g_wifi_client_generation;
+static volatile bool g_wifi_client_closing;
 static wifi_dap_config_t g_config;
-static wifi_dap_state_t g_state;
+static volatile wifi_dap_state_t g_state;
 static ip4_addr_t g_address;
 static uint8_t g_wifi_rx_buf[WIFI_DAP_RX_BUF_SIZE];
 static uint8_t g_wifi_tx_buf[WIFI_DAP_TX_BUF_SIZE];
+static uint8_t g_wifi_stream_tx_frame[WIFI_DAP_HEADER_SIZE + E528H_STREAM_MAX_PAYLOAD];
 
 static uint32_t wifi_dap_tx_low_latency_hook(wifi_oal_netbuf_t **netbuf, void *hmac_vap)
 {
@@ -211,6 +228,165 @@ static bool send_frame(int fd, const uint8_t *frame, size_t length)
     return true;
 }
 
+/* The connection owner closes the descriptor. A send failure retires its byte stream
+ * immediately, so no sender can append another frame after a partial write. */
+static void fail_client_locked(int fd)
+{
+    g_wifi_client_closing = true;
+    (void)lwip_shutdown(fd, SHUT_RDWR);
+}
+
+static bool send_frame_locked(int fd, uint32_t generation, const uint8_t *frame, size_t length)
+{
+    (void)osal_mutex_lock(&g_wifi_tx_mutex);
+    bool ok = false;
+    if (!g_wifi_client_closing && g_wifi_client_fd == fd && g_wifi_client_generation == generation) {
+        ok = send_frame(fd, frame, length);
+        if (!ok) {
+            fail_client_locked(fd);
+        }
+    }
+    osal_mutex_unlock(&g_wifi_tx_mutex);
+    return ok;
+}
+
+static void put_frame_header(uint8_t *frame, uint16_t length, uint8_t type, uint8_t flags)
+{
+    (void)memcpy(frame, g_dap_signature, sizeof(g_dap_signature));
+    frame[4] = (uint8_t)length;
+    frame[5] = (uint8_t)(length >> 8U);
+    frame[6] = type;
+    frame[7] = flags;
+}
+
+bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t *payload, uint16_t size,
+                               const volatile bool *abort_flag)
+{
+    if (payload == NULL || size == 0U || size > E528H_STREAM_MAX_PAYLOAD ||
+        (abort_flag != NULL && *abort_flag)) {
+        return false;
+    }
+    int fd = g_wifi_client_fd;
+    if (fd < 0) {
+        return false;
+    }
+    put_frame_header(g_wifi_stream_tx_frame, size, WIFI_DAP_STREAM_DATA, (uint8_t)seq);
+    (void)memcpy(g_wifi_stream_tx_frame + WIFI_DAP_HEADER_SIZE, payload, size);
+    return send_frame_locked(fd, generation, g_wifi_stream_tx_frame, WIFI_DAP_HEADER_SIZE + size);
+}
+
+static int wifi_command_worker(void *arg)
+{
+    (void)arg;
+    wifi_dap_request_t req;
+    for (;;) {
+        uint32_t size = sizeof(req);
+        if (osal_msg_queue_read_copy(g_wifi_requests, &req, &size, OSAL_WAIT_FOREVER) != OSAL_SUCCESS) {
+            continue;
+        }
+        const e528h_dap_session_t session = { E528H_STREAM_SINK_WIFI, g_wifi_client_generation };
+        int fd = g_wifi_client_fd;
+        size_t tx_len = 0U;
+        do {
+            if (req.length == 0U) {  /* Connection owner is waiting for all old requests to retire. */
+                tx_len = 0U;
+                osal_sem_up(&g_wifi_requests_drained);
+                break;
+            }
+            if (!g_wifi_client_closing) {
+                bool control = req.type == WIFI_DAP_STREAM_CTRL_REQ;
+                if (tx_len > 0U && (control || sizeof(g_wifi_tx_buf) - tx_len < WIFI_DAP_FRAME_SIZE)) {
+                    (void)send_frame_locked(fd, session.generation, g_wifi_tx_buf, tx_len);
+                    tx_len = 0U;
+                    if (g_wifi_client_closing) {
+                        size = sizeof(req);
+                        continue;
+                    }
+                }
+                uint8_t *frame = g_wifi_tx_buf + tx_len;
+                uint8_t *rsp = frame + WIFI_DAP_HEADER_SIZE;
+                uint16_t len;
+                if (control) {
+                    len = e528h_dap_stream_handle_ctrl(req.packet, req.length, rsp, session);
+                } else {
+                    len = e528h_dap_execute(req.packet, req.length, rsp, session, false);
+                    /* OpenOCD direct TCP uses PacketCount=1. The host backend advertises its own window. */
+                    if (req.length == 2U && req.packet[0] == ID_DAP_Info &&
+                        req.packet[1] == DAP_ID_PACKET_COUNT && len == 3U) {
+                        rsp[2] = 1U;
+                    }
+                }
+                if (len != 0U) {
+                    put_frame_header(frame, len, control ? WIFI_DAP_STREAM_CTRL_RSP : WIFI_DAP_RESPONSE, 0U);
+                    tx_len += WIFI_DAP_HEADER_SIZE + len;
+                    if (control || tx_len >= WIFI_DAP_TX_FLUSH_THRESHOLD) {
+                        (void)send_frame_locked(fd, session.generation, g_wifi_tx_buf, tx_len);
+                        tx_len = 0U;
+                    }
+                }
+            }
+            size = sizeof(req);
+        } while (osal_msg_queue_read_copy(g_wifi_requests, &req, &size, 0) == OSAL_SUCCESS);
+        if (tx_len > 0U) {
+            (void)send_frame_locked(fd, session.generation, g_wifi_tx_buf, tx_len);
+        }
+    }
+    return 0;
+}
+
+static void receive_requests(int fd, struct netif *netif, ip4_addr_t address, uint32_t config_generation,
+                             e528h_dap_session_t session)
+{
+    size_t rx_len = 0U;
+    wifi_dap_request_t req;
+    while (!g_wifi_client_closing && config_is_current(config_generation)) {
+        ssize_t received = lwip_recv(fd, g_wifi_rx_buf + rx_len, sizeof(g_wifi_rx_buf) - rx_len, 0);
+        if (received <= 0) {
+            if (received == 0 || errno != EWOULDBLOCK || rx_len != 0U) {
+                break;
+            }
+            ip4_addr_t current = station_address(netif);
+            if (!ip4_addr_cmp(&address, &current)) {
+                break;
+            }
+            continue;
+        }
+        rx_len += (size_t)received;
+        size_t consumed = 0U;
+        while (rx_len - consumed >= WIFI_DAP_HEADER_SIZE && !g_wifi_client_closing) {
+            const uint8_t *header = g_wifi_rx_buf + consumed;
+            uint16_t length = (uint16_t)header[4] | (uint16_t)((uint16_t)header[5] << 8U);
+            uint8_t type = header[6];
+            if (memcmp(header, g_dap_signature, sizeof(g_dap_signature)) != 0 ||
+                (type != WIFI_DAP_REQUEST && type != WIFI_DAP_STREAM_CTRL_REQ) || header[7] != 0U ||
+                length == 0U || length > DAP_PACKET_SIZE) {
+                return;
+            }
+            size_t frame_len = WIFI_DAP_HEADER_SIZE + length;
+            if (rx_len - consumed < frame_len) {
+                break;
+            }
+            const uint8_t *packet = header + WIFI_DAP_HEADER_SIZE;
+            if (type == WIFI_DAP_REQUEST && length == 1U && packet[0] == ID_DAP_TransferAbort) {
+                e528h_dap_abort_transfer(session);
+            } else {
+                req.length = length;
+                req.type = type;
+                (void)memcpy(req.packet, packet, length);
+                if (osal_msg_queue_write_copy(g_wifi_requests, &req, offsetof(wifi_dap_request_t, packet) + length,
+                                              0) != OSAL_SUCCESS) {
+                    return;
+                }
+            }
+            consumed += frame_len;
+        }
+        if (consumed > 0U) {
+            rx_len -= consumed;
+            (void)memmove(g_wifi_rx_buf, g_wifi_rx_buf + consumed, rx_len);
+        }
+    }
+}
+
 static void serve_client(int fd, struct netif *netif, ip4_addr_t address, uint32_t generation)
 {
     int enabled = 1;
@@ -232,116 +408,26 @@ static void serve_client(int fd, struct netif *netif, ip4_addr_t address, uint32
     (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &keepalive_interval, sizeof(keepalive_interval));
     (void)lwip_setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &keepalive_probes, sizeof(keepalive_probes));
 
-    e528h_dap_sle_set_wifi_busy(true);
-    size_t rx_len = 0U;
-    bool peer_closed = false;
-    while (config_is_current(generation) && !peer_closed) {
-        ssize_t received = lwip_recv(fd, g_wifi_rx_buf + rx_len, sizeof(g_wifi_rx_buf) - rx_len, 0);
-        if (received <= 0) {
-            if (received == 0 || errno != EWOULDBLOCK || rx_len != 0U ||
-                !config_is_current(generation)) {
-                break;
-            }
-            ip4_addr_t current = station_address(netif);
-            if (!ip4_addr_cmp(&address, &current)) {
-                break;
-            }
-            continue;
-        }
-        rx_len += (size_t)received;
+    (void)osal_mutex_lock(&g_wifi_tx_mutex);
+    const e528h_dap_session_t session = { E528H_STREAM_SINK_WIFI, ++g_wifi_client_generation };
+    g_wifi_client_fd = fd;
+    g_wifi_client_closing = false;
+    osal_mutex_unlock(&g_wifi_tx_mutex);
 
-        size_t consumed = 0U;
-        size_t tx_len = 0U;
-        bool protocol_error = false;
-        for (;;) {
-            while (rx_len - consumed >= WIFI_DAP_HEADER_SIZE) {
-                const uint8_t *header = g_wifi_rx_buf + consumed;
-                size_t length = (size_t)header[4] | ((size_t)header[5] << 8U);
-                if (memcmp(header, g_dap_signature, sizeof(g_dap_signature)) != 0 ||
-                    header[6] != WIFI_DAP_REQUEST || header[7] != 0U ||
-                    length == 0U || length > DAP_PACKET_SIZE) {
-                    protocol_error = true;
-                    break;
-                }
-                size_t request_frame_len = WIFI_DAP_HEADER_SIZE + length;
-                if (rx_len - consumed < request_frame_len) {
-                    break;
-                }
-                if (!config_is_current(generation)) {
-                    protocol_error = true;
-                    break;
-                }
-                if (sizeof(g_wifi_tx_buf) - tx_len < WIFI_DAP_FRAME_SIZE) {
-                    if (!send_frame(fd, g_wifi_tx_buf, tx_len)) {
-                        protocol_error = true;
-                        break;
-                    }
-                    tx_len = 0U;
-                }
-                uint8_t *request = g_wifi_rx_buf + consumed + WIFI_DAP_HEADER_SIZE;
-                uint8_t *out_frame = g_wifi_tx_buf + tx_len;
-                uint8_t *response = out_frame + WIFI_DAP_HEADER_SIZE;
-                uint16_t response_size = e528h_dap_execute_wifi(request, length, response);
-                /* Keep direct TCP PacketCount=1 for openocd-esp32 peek_socket compatibility;
-                 * pipelined TCP clients and dap_usbip.py stream up to DAP_PACKET_COUNT frames natively. */
-                if (length == 2U && request[0] == ID_DAP_Info && request[1] == DAP_ID_PACKET_COUNT &&
-                    response_size == 3U) {
-                    response[2] = 1U;
-                }
-                (void)memcpy(out_frame, g_dap_signature, sizeof(g_dap_signature));
-                out_frame[4] = (uint8_t)response_size;
-                out_frame[5] = (uint8_t)(response_size >> 8U);
-                out_frame[6] = WIFI_DAP_RESPONSE;
-                out_frame[7] = 0U;
-                tx_len += WIFI_DAP_HEADER_SIZE + response_size;
-                consumed += request_frame_len;
-                /* Flush near one TCP MSS so bulk reads overlap SWD execution with Wi-Fi TX. */
-                if (tx_len >= WIFI_DAP_TX_FLUSH_THRESHOLD) {
-                    if (!send_frame(fd, g_wifi_tx_buf, tx_len)) {
-                        protocol_error = true;
-                        break;
-                    }
-                    tx_len = 0U;
-                }
-            }
-            if (protocol_error) {
-                break;
-            }
-            if (consumed > 0U) {
-                rx_len -= consumed;
-                if (rx_len > 0U) {
-                    (void)memmove(g_wifi_rx_buf, g_wifi_rx_buf + consumed, rx_len);
-                }
-                consumed = 0U;
-            }
-            /* Non-blocking drain: coalesce any pipelined requests that arrived during DAP execution,
-             * with zero added delay when single-request clients are idle. */
-            if (tx_len == 0U || rx_len >= sizeof(g_wifi_rx_buf)) {
-                break;
-            }
-            ssize_t extra = lwip_recv(fd, g_wifi_rx_buf + rx_len, sizeof(g_wifi_rx_buf) - rx_len, MSG_DONTWAIT);
-            if (extra > 0) {
-                rx_len += (size_t)extra;
-                continue;
-            }
-            if (extra == 0) {
-                peer_closed = true;
-            } else if (errno != EWOULDBLOCK) {
-                protocol_error = true;
-            }
-            break;
-        }
-        if (tx_len > 0U && !protocol_error) {
-            if (!send_frame(fd, g_wifi_tx_buf, tx_len)) {
-                break;
-            }
-        }
-        if (protocol_error) {
-            break;
-        }
-    }
-    e528h_dap_release_wifi_port();
-    e528h_dap_sle_set_wifi_busy(false);
+    receive_requests(fd, netif, address, generation, session);
+    g_wifi_client_closing = true;
+    e528h_dap_abort_transfer(session);
+    e528h_dap_stream_request_stop(session);
+    (void)osal_mutex_lock(&g_wifi_tx_mutex);
+    fail_client_locked(fd);
+    g_wifi_client_fd = -1;
+    osal_mutex_unlock(&g_wifi_tx_mutex);
+
+    wifi_dap_request_t end = {0};
+    (void)osal_msg_queue_write_copy(g_wifi_requests, &end, offsetof(wifi_dap_request_t, packet), OSAL_WAIT_FOREVER);
+    (void)osal_sem_down(&g_wifi_requests_drained);
+    (void)e528h_dap_stream_force_stop(session);
+    e528h_dap_release_session(session);
 }
 
 static void serve_station(const wifi_dap_config_t *config, struct netif *netif, ip4_addr_t address)
@@ -361,6 +447,7 @@ static void serve_station(const wifi_dap_config_t *config, struct netif *netif, 
         return;
     }
     publish_state(config->generation, WIFI_DAP_READY, address);
+    e528h_dap_sle_set_wifi_busy(true);
     while (config_is_current(config->generation)) {
         fd_set readable;
         FD_ZERO(&readable);
@@ -384,6 +471,7 @@ static void serve_station(const wifi_dap_config_t *config, struct netif *netif, 
             (void)lwip_close(client);
         }
     }
+    e528h_dap_sle_set_wifi_busy(false);
     (void)lwip_close(listener);
 }
 
@@ -447,25 +535,52 @@ static int wifi_worker(void *argument)
 
 void e528h_dap_wifi_start(void)
 {
+    osal_task *task;
+    osal_task *commands;
     if (osal_mutex_init(&g_wifi_mutex) != OSAL_SUCCESS) {
         return;
     }
+    if (osal_mutex_init(&g_wifi_tx_mutex) != OSAL_SUCCESS) {
+        goto destroy_wifi_mutex;
+    }
     if (osal_sem_init(&g_wifi_wake, 0) != OSAL_SUCCESS) {
-        osal_mutex_destroy(&g_wifi_mutex);
-        return;
+        goto destroy_tx_mutex;
+    }
+    if (osal_sem_init(&g_wifi_requests_drained, 0) != OSAL_SUCCESS) {
+        goto destroy_wake;
+    }
+    if (osal_msg_queue_create("wifi_dap", WIFI_DAP_REQUEST_DEPTH, &g_wifi_requests, 0,
+                              sizeof(wifi_dap_request_t)) != OSAL_SUCCESS) {
+        goto destroy_drained;
     }
     osal_kthread_lock();
-    osal_task *task = osal_kthread_create(wifi_worker, NULL, "E528hDapWifi", 0x2000);
-    if (task != NULL) {
-        osal_kthread_set_priority(task, 19);
+    task = osal_kthread_create(wifi_worker, NULL, "E528hDapWifi", 0x2000);
+    commands = osal_kthread_create(wifi_command_worker, NULL, "E528hWifiCmd", 0x1400);
+    if (task != NULL && commands != NULL) {
+        osal_kthread_set_priority(task, 15);
+        osal_kthread_set_priority(commands, 15);
         osal_kfree(task);
+        osal_kfree(commands);
         g_wifi_ready = true;
+        osal_kthread_unlock();
+        return;
+    }
+    if (task != NULL) {
+        osal_kthread_destroy(task, 0U);
+    }
+    if (commands != NULL) {
+        osal_kthread_destroy(commands, 0U);
     }
     osal_kthread_unlock();
-    if (task == NULL) {
-        osal_sem_destroy(&g_wifi_wake);
-        osal_mutex_destroy(&g_wifi_mutex);
-    }
+    osal_msg_queue_delete(g_wifi_requests);
+destroy_drained:
+    osal_sem_destroy(&g_wifi_requests_drained);
+destroy_wake:
+    osal_sem_destroy(&g_wifi_wake);
+destroy_tx_mutex:
+    osal_mutex_destroy(&g_wifi_tx_mutex);
+destroy_wifi_mutex:
+    osal_mutex_destroy(&g_wifi_mutex);
 }
 
 bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *peer_ipv4)
@@ -536,4 +651,14 @@ void e528h_dap_wifi_report(void)
     (void)ip4addr_ntoa_r(&address, address_string, sizeof(address_string));
     (void)snprintf(line, sizeof(line), "+E5WIFI:%s,%s,%u\r\n", names[state], address_string, WIFI_DAP_PORT);
     uapi_at_report(line);
+}
+
+bool e528h_dap_wifi_ready(void)
+{
+    return g_state == WIFI_DAP_READY;
+}
+
+bool e528h_dap_wifi_session_is_current(uint32_t generation)
+{
+    return !g_wifi_client_closing && g_wifi_client_fd >= 0 && generation == g_wifi_client_generation;
 }

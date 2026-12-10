@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; base-uri 'none'; object-src 'none'; form-action 'none'; img-src 'self' data:">
+    <meta name="description" content="在浏览器中为 E528H-WS63 安装 Near-DAP 星闪 / Wi-Fi / 有线 CMSIS-DAP 统一固件。">
+    <title>Near-DAP · E528H-WS63 网页烧录台</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121418'/%3E%3Cpath d='M9 23V9h3.2l7.6 9.8V9H23v14h-3.2L12.2 13.2V23H9z' fill='%23F3F1EC'/%3E%3Ccircle cx='24.5' cy='7.5' r='2.5' fill='%231456F0'/%3E%3C/svg%3E">
+    <link rel="stylesheet" href="./style.css?v=6">
+    <script type="module" src="./app.mjs?v=6"></script>
+</head>
+<body>
+    <header class="top-rail">
+        <div class="rail-inner">
+            <div class="brand-lockup">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 28 28" width="28" height="28" fill="none">
+                        <rect width="28" height="28" rx="6" fill="currentColor"/>
+                        <path d="M8 20V8h2.8l6.4 8.3V8H20v12h-2.8l-6.4-8.3V20H8z" fill="#F4F2EC"/>
+                        <circle cx="21.5" cy="6.5" r="2.2" fill="#2A6BFF"/>
+                    </svg>
+                </span>
+                <span class="brand-text">
+                    <strong>Near-DAP</strong>
+                    <span class="brand-tag">E528H-WS63 · SLE / Wi-Fi / SWD</span>
+                </span>
+            </div>
+
+            <div class="rail-meta">
+                <span id="transport-pill" class="transport-pill" data-mode="checking">
+                    <span class="pill-dot" aria-hidden="true"></span>
+                    <span id="transport-text">检测串口能力</span>
+                </span>
+                <a id="repository-link" class="rail-link" hidden target="_blank" rel="noopener noreferrer">
+                    <span>GitHub</span>
+                    <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M5 11 11 5M6.5 5H11v4.5"/>
+                    </svg>
+                </a>
+            </div>
+        </div>
+    </header>
+
+    <main class="page-frame">
+        <noscript><p class="browser-note">此页面需要启用 JavaScript 才能校验并烧录固件。</p></noscript>
+        <p id="browser-note" class="browser-note" role="alert" hidden></p>
+
+        <div class="workbench" id="workbench">
+            <!-- LEFT: Interactive 3D Cycles Hardware Stage -->
+            <section class="stage-pane" id="board-guide" tabindex="-1" aria-label="E528H-WS63 硬件交互视图">
+                <div class="stage-topbar">
+                    <div class="stage-id">
+                        <span class="spec-code">P-E528H-WS63</span>
+                        <span class="spec-dim" id="stage-readout">25.4 × 45.1 mm · WS63</span>
+                    </div>
+                    <div class="view-tabs" role="tablist" aria-label="开发板视角切换">
+                        <button type="button" class="view-tab" role="tab" id="tab-hero" data-view="hero" aria-selected="true">立体</button>
+                        <button type="button" class="view-tab" role="tab" id="tab-front" data-view="front" aria-selected="false">引脚</button>
+                        <button type="button" class="view-tab" role="tab" id="tab-back" data-view="back" aria-selected="false">背面</button>
+                        <button type="button" class="view-tab" role="tab" id="tab-spin" data-view="spin" aria-selected="false">360°</button>
+                    </div>
+                </div>
+
+                <div class="stage-canvas" id="stage-canvas" data-view="hero" data-led="sle" data-rhythm="steady" data-reset="false">
+                    <!-- Drafting calibration marks -->
+                    <span class="cal-corner tl" aria-hidden="true"></span>
+                    <span class="cal-corner tr" aria-hidden="true"></span>
+                    <span class="cal-corner bl" aria-hidden="true"></span>
+                    <span class="cal-corner br" aria-hidden="true"></span>
+                    <span class="stage-axis-x" aria-hidden="true"></span>
+                    <span class="stage-axis-y" aria-hidden="true"></span>
+
+                    <!-- 1. HERO 3/4 STUDIO VIEW -->
+                    <div class="board-layer layer-hero" id="layer-hero">
+                        <div class="hero-rig" id="hero-rig">
+                            <div class="hero-shadow" aria-hidden="true"></div>
+                            <div class="hero-stack">
+                                <img class="board-img" src="./images/board-hero.webp" width="1080" height="1080" alt="E528H-WS63 开发板 3D 立体图，USB-C 接口位于左下方，RST 按键位于 USB-C 左侧，WS2812B 指示灯居中。">
+                                <img class="led-img" data-led-layer="sle" src="./images/led-hero-sle.webp" width="1080" height="1080" alt="" aria-hidden="true">
+                                <img class="led-img" data-led-layer="uart" src="./images/led-hero-uart.webp" width="1080" height="1080" alt="" aria-hidden="true">
+                                <img class="led-img" data-led-layer="wifi" src="./images/led-hero-wifi.webp" width="1080" height="1080" alt="" aria-hidden="true">
+                                <span class="led-aura hero-led-aura" aria-hidden="true"></span>
+
+                                <!-- Blender-projected exact coordinates on 1000x1000 Hero view -->
+                                <svg class="stage-overlay hero-overlay" viewBox="0 0 1000 1000" aria-hidden="true">
+                                    <!-- Subtle hardware annotations in Hero view -->
+                                    <g class="hero-callout callout-usbc">
+                                        <circle cx="327.1" cy="742.4" r="5" class="pin-dot muted-dot"/>
+                                        <polyline points="327.1,742.4 248,864 176,864" class="leader-line subtle"/>
+                                        <text x="166" y="870" text-anchor="end" class="svg-tag subtle-tag">USB-C · CH330N</text>
+                                    </g>
+                                    <g class="hero-callout callout-shield">
+                                        <circle cx="567.3" cy="378.7" r="5" class="pin-dot muted-dot"/>
+                                        <polyline points="567.3,378.7 724,186 782,186" class="leader-line subtle"/>
+                                        <text x="790" y="192" text-anchor="start" class="svg-tag subtle-tag">WS63 · SLE 4M</text>
+                                    </g>
+                                    <!-- Precision RST Reticle (lights up vividly during reset prompt or preview) -->
+                                    <g class="rst-group" id="hero-rst-group">
+                                        <circle cx="167.9" cy="682.1" r="26" class="rst-pulse"/>
+                                        <circle cx="167.9" cy="682.1" r="15" class="rst-ring"/>
+                                        <circle cx="167.9" cy="682.1" r="5" class="rst-core"/>
+                                        <polyline points="154,672 104,626 52,626" class="rst-leader"/>
+                                        <rect x="14" y="580" width="136" height="38" rx="8" class="rst-badge-bg"/>
+                                        <text x="82" y="605" text-anchor="middle" class="rst-badge-text">按一下 RST</text>
+                                    </g>
+                                </svg>
+                            </div>
+                        </div>
+                        <button type="button" class="drag-hint" id="enter-spin-hint" title="进入 360° 立体自由旋转视图">
+                            <svg viewBox="0 0 18 18" width="14" height="14" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M3.5 9c0-2.2 2.5-4 5.5-4s5.5 1.8 5.5 4c0 1.7-1.5 3.1-3.6 3.7"/>
+                                <path d="M12.2 10.6 10.6 12.8l2.5 1.1"/>
+                            </svg>
+                            <span>拖拽可 360° 自由旋转</span>
+                        </button>
+                    </div>
+
+                    <!-- 2. FRONT ORTHOGRAPHIC + INTERACTIVE SWD PINOUT -->
+                    <div class="board-layer layer-front" id="layer-front" hidden>
+                        <div class="front-frame">
+                            <div class="front-board-wrap">
+                                <img class="board-img" src="./images/board-front.webp" width="840" height="1120" loading="lazy" alt="E528H-WS63 正面俯视图与 SWD 接线引脚定义：右侧第 5 至 7 孔依次为 GND、SWCLK(IO12)、SWDIO(RX1)。">
+                                <img class="led-img" data-led-layer="sle" src="./images/led-front-sle.webp" width="840" height="1120" loading="lazy" alt="" aria-hidden="true">
+                                <img class="led-img" data-led-layer="uart" src="./images/led-front-uart.webp" width="840" height="1120" loading="lazy" alt="" aria-hidden="true">
+                                <img class="led-img" data-led-layer="wifi" src="./images/led-front-wifi.webp" width="840" height="1120" loading="lazy" alt="" aria-hidden="true">
+                            </div>
+
+                            <!-- Exact Blender orthographic projection onto 1120x1000 canvas (board at x=110..860) -->
+                            <svg class="stage-overlay front-overlay" viewBox="0 0 1120 1000" aria-hidden="true">
+                                <!-- GND (R05) -->
+                                <g class="pin-callout" data-pin="gnd">
+                                    <circle cx="706.9" cy="393.6" r="15" class="pin-ring pin-gnd"/>
+                                    <polyline points="722,393.6 774,393.6 802,340 830,340" class="pin-leader pin-gnd"/>
+                                    <rect x="830" y="308" width="272" height="64" rx="10" class="pin-card"/>
+                                    <text x="850" y="336" class="pin-title">GND</text>
+                                    <text x="850" y="360" class="pin-sub">右侧第 5 孔 · 共地</text>
+                                </g>
+                                <!-- SWCLK / IO12 (R06) -->
+                                <g class="pin-callout" data-pin="swclk">
+                                    <circle cx="706.9" cy="442.9" r="15" class="pin-ring pin-swclk"/>
+                                    <polyline points="722,442.9 830,442.9" class="pin-leader pin-swclk"/>
+                                    <rect x="830" y="410" width="272" height="64" rx="10" class="pin-card"/>
+                                    <text x="850" y="438" class="pin-title pin-title-swclk">SWCLK</text>
+                                    <text x="850" y="462" class="pin-sub">IO12 / GPIO12 · 时钟</text>
+                                </g>
+                                <!-- SWDIO / RX1 (R07) -->
+                                <g class="pin-callout" data-pin="swdio">
+                                    <circle cx="706.9" cy="492.2" r="15" class="pin-ring pin-swdio"/>
+                                    <polyline points="722,492.2 774,492.2 802,544 830,544" class="pin-leader pin-swdio"/>
+                                    <rect x="830" y="512" width="272" height="64" rx="10" class="pin-card"/>
+                                    <text x="850" y="540" class="pin-title pin-title-swdio">SWDIO</text>
+                                    <text x="850" y="564" class="pin-sub">RX1 / GPIO16 · 数据</text>
+                                </g>
+                                <!-- RST tactile button (S1) -->
+                                <g class="rst-group front-rst-group" id="front-rst-group" data-pin="rst">
+                                    <circle cx="326.4" cy="848.9" r="30" class="rst-pulse"/>
+                                    <circle cx="326.4" cy="848.9" r="18" class="rst-ring"/>
+                                    <circle cx="326.4" cy="848.9" r="5.5" class="rst-core"/>
+                                    <polyline points="308,848.9 224,848.9 204,820 192,820" class="rst-leader"/>
+                                    <rect x="14" y="788" width="178" height="64" rx="10" class="rst-card"/>
+                                    <text x="32" y="816" class="rst-card-title">RST 复位键</text>
+                                    <text x="32" y="840" class="rst-card-sub">USB-C 接口左侧</text>
+                                </g>
+                            </svg>
+                        </div>
+                    </div>
+
+                    <!-- 3. BACK ORTHOGRAPHIC SILKSCREEN -->
+                    <div class="board-layer layer-back" id="layer-back" hidden>
+                        <div class="back-frame">
+                            <img class="board-img" src="./images/board-back.webp" width="840" height="1120" loading="lazy" alt="E528H-WS63 开发板背面丝印，标明 TX0=USB_RX0、RX0=USB_TX0、RFIN 及 P-E528H-WS63。">
+                            <div class="back-caption">
+                                <span>背面丝印</span>
+                                <code>TX0=USB_RX0 · RX0=USB_TX0 · RFIN</code>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 4. INTERACTIVE 360° x PITCH 3D ORBIT STAGE -->
+                    <div class="board-layer layer-spin" id="layer-spin" hidden>
+                        <div class="turntable-stage" id="turntable-stage" tabindex="0" role="application" aria-label="360 度上下左右自由旋转检视开发板">
+                            <div class="turntable-viewport" id="turntable-viewport">
+                                <canvas id="orbit-canvas" class="orbit-canvas" width="380" height="380" aria-hidden="true"></canvas>
+                            </div>
+                            <div class="turntable-hud">
+                                <span class="angle-chip" id="turntable-angle">030° · -24°</span>
+                                <span class="spin-guide">自由拖拽上下左右旋转 · 方向键微调</span>
+                                <button type="button" class="orbit-btn" id="reset-orbit-btn">回正</button>
+                                <button type="button" class="auto-spin-btn" id="auto-spin-btn" aria-pressed="false">自动旋转</button>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- Bottom Dock: Live Raytraced WS2812B LED Mode Inspector -->
+                <div class="led-dock">
+                    <div class="led-dock-head">
+                        <span class="dock-label">板载 WS2812B 状态灯</span>
+                        <span class="dock-sub" id="led-status-caption">星闪 SLE · 4M PHY · 柔光缓呼吸</span>
+                    </div>
+                    <div class="led-controls">
+                        <div class="led-mode-group" role="group" aria-label="指示灯模式预览">
+                            <button type="button" class="led-pill" data-led-mode="sle" aria-pressed="true">
+                                <span class="led-swatch swatch-sle" aria-hidden="true"></span>
+                                <span>星闪</span>
+                            </button>
+                            <button type="button" class="led-pill" data-led-mode="uart" aria-pressed="false">
+                                <span class="led-swatch swatch-uart" aria-hidden="true"></span>
+                                <span>有线</span>
+                            </button>
+                            <button type="button" class="led-pill" data-led-mode="wifi" aria-pressed="false">
+                                <span class="led-swatch swatch-wifi" aria-hidden="true"></span>
+                                <span>Wi-Fi</span>
+                            </button>
+                        </div>
+                        <div class="led-rhythm-group" role="group" aria-label="指示灯呼吸节奏">
+                            <button type="button" class="rhythm-btn" data-led-rhythm="steady" aria-pressed="true">柔呼吸</button>
+                            <button type="button" class="rhythm-btn" data-led-rhythm="slow" aria-pressed="false">1 Hz</button>
+                            <button type="button" class="rhythm-btn" data-led-rhythm="fast" aria-pressed="false">4 Hz</button>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
+            <!-- RIGHT: Precision Firmware Flashing Console -->
+            <section class="console-pane" aria-label="固件烧录控制台">
+                <header class="console-hero">
+                    <p class="eyebrow">UNIFIED FIRMWARE · WEB FLASHER</p>
+                    <h1>安装 Near-DAP</h1>
+                    <p class="lead">单份统一固件自动区分主机与目标角色。用 USB-C 连接 E528H-WS63，选择固件即可直接在浏览器中烧录。</p>
+                </header>
+
+                <!-- Step 01: Firmware Source -->
+                <section class="console-block" aria-labelledby="firmware-heading">
+                    <div class="block-head">
+                        <div class="block-title">
+                            <span class="step-num">01</span>
+                            <h2 id="firmware-heading">选择固件</h2>
+                        </div>
+                        <a id="releases-link" class="inline-link" hidden target="_blank" rel="noopener noreferrer">
+                            查看发布版本
+                            <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M5 11 11 5M6.5 5H11v4.5"/>
+                            </svg>
+                        </a>
+                    </div>
+
+                    <div class="sources" id="drop-zone">
+                        <button type="button" id="release-button" class="source" aria-pressed="false" hidden disabled>
+                            <span class="source-icon" aria-hidden="true">
+                                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M10 3.5v8.5m0 0-3.2-3.2M10 12l3.2-3.2M4 15.5h12"/>
+                                </svg>
+                            </span>
+                            <span class="source-copy">
+                                <strong>使用发布版</strong>
+                                <small id="release-description">SHA-256 校验</small>
+                            </span>
+                        </button>
+
+                        <button type="button" id="local-button" class="source" aria-pressed="false" disabled>
+                            <span class="source-icon" aria-hidden="true">
+                                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                    <path d="M6 3.5h5.2L15 7.3v9.2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/>
+                                    <path d="M11 3.5V7.5h4"/>
+                                </svg>
+                            </span>
+                            <span class="source-copy">
+                                <strong>选择本地文件</strong>
+                                <small>点击或拖入 .fwpkg</small>
+                            </span>
+                        </button>
+                        <input type="file" id="local-file" accept=".fwpkg" hidden>
+                    </div>
+
+                    <div id="firmware-manifest" class="manifest" role="status" hidden>
+                        <div class="manifest-top">
+                            <span id="selected-name" class="manifest-name"></span>
+                            <span id="manifest-badge" class="manifest-badge">CRC-16 ✓</span>
+                        </div>
+                        <dl class="manifest-specs">
+                            <div>
+                                <dt>LoaderBoot</dt>
+                                <dd id="manifest-loader">—</dd>
+                            </div>
+                            <div>
+                                <dt>App 镜像</dt>
+                                <dd id="manifest-app">—</dd>
+                            </div>
+                            <div>
+                                <dt>目标地址</dt>
+                                <dd id="manifest-addr">0x230000</dd>
+                            </div>
+                        </dl>
+                    </div>
+                </section>
+
+                <!-- Step 02: Connect & Flash -->
+                <section class="console-block console-block-grow" aria-labelledby="flash-heading">
+                    <div class="block-head">
+                        <div class="block-title">
+                            <span class="step-num">02</span>
+                            <h2 id="flash-heading">烧录开发板</h2>
+                        </div>
+                        <span id="baud-pill" class="baud-pill" hidden>115.2 kbps</span>
+                    </div>
+
+                    <label class="local-port" id="local-port-label" hidden>
+                        <span>本机串口</span>
+                        <select id="local-port"></select>
+                    </label>
+
+                    <!-- 5-stage live protocol pipeline -->
+                    <ol class="pipeline" id="pipeline" aria-label="烧录流程阶段">
+                        <li class="pipe-step" data-step="connect"><span class="pipe-dot"></span><span>连接</span></li>
+                        <li class="pipe-step" data-step="loader"><span class="pipe-dot"></span><span>引导</span></li>
+                        <li class="pipe-step" data-step="baud"><span class="pipe-dot"></span><span>提速</span></li>
+                        <li class="pipe-step" data-step="app"><span class="pipe-dot"></span><span>写入</span></li>
+                        <li class="pipe-step" data-step="verify"><span class="pipe-dot"></span><span>校验</span></li>
+                    </ol>
+
+                    <!-- Compact Readiness Checklist (hidden once live status or progress is shown) -->
+                    <ul class="idle-guide" id="idle-guide">
+                        <li><span>1</span>使用 USB-C 数据线接入开发板，一次连接一块以确认串口。</li>
+                        <li><span>2</span>关闭占用串口的终端或 BurnTool，旧版固件会自动尝试软件复位。</li>
+                        <li><span>3</span>若提示等待下载模式，请保持此页在前台并轻按板载 <button type="button" class="kbd-rst" id="preview-rst-btn">RST</button> 键。</li>
+                    </ul>
+
+                    <!-- Live Status Readout -->
+                    <div class="status" id="status" role="status" aria-atomic="true" hidden>
+                        <div class="status-head">
+                            <span class="status-indicator" aria-hidden="true"></span>
+                            <strong id="status-title"></strong>
+                        </div>
+                        <p id="status-detail" hidden></p>
+                        <a id="reset-link" class="reset-link" href="#board-guide" hidden>定位板载 RST 按键 ↑</a>
+                    </div>
+
+                    <!-- High-precision instrument progress readout -->
+                    <div class="progress-group" id="progress-group" hidden>
+                        <div class="progress-meta">
+                            <span id="progress-label">烧录进度</span>
+                            <strong id="progress-value" class="progress-num" aria-hidden="true">0%</strong>
+                        </div>
+                        <progress id="progress" aria-labelledby="progress-label" max="100" value="0"></progress>
+                    </div>
+
+                    <div class="actions">
+                        <button type="button" class="primary" id="flash-button" disabled>
+                            <svg viewBox="0 0 20 20" width="17" height="17" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M11 2.5 4.8 11h5l-.8 6.5L15.2 9h-5L11 2.5z"/>
+                            </svg>
+                            <span id="flash-button-label">选择串口并烧录</span>
+                        </button>
+                        <button type="button" class="cancel" id="cancel-button" hidden>取消</button>
+                    </div>
+                </section>
+            </section>
+        </div>
+
+        <!-- Compact Engineering Reference Strip -->
+        <footer class="spec-strip" aria-label="硬件接线与烧录参考">
+            <div class="spec-card">
+                <div class="spec-card-head">
+                    <h3>SWD 三线接线（目标端）</h3>
+                    <button type="button" class="text-action" id="jump-pinout">在开发板上高亮查看 →</button>
+                </div>
+                <div class="pin-chip-row">
+                    <button type="button" class="pin-chip" data-inspect-pin="gnd">
+                        <span class="chip-dot dot-gnd"></span>
+                        <strong>GND</strong>
+                        <small>右 5 孔</small>
+                    </button>
+                    <button type="button" class="pin-chip" data-inspect-pin="swclk">
+                        <span class="chip-dot dot-swclk"></span>
+                        <strong>SWCLK</strong>
+                        <small>IO12</small>
+                    </button>
+                    <button type="button" class="pin-chip" data-inspect-pin="swdio">
+                        <span class="chip-dot dot-swdio"></span>
+                        <strong>SWDIO</strong>
+                        <small>RX1</small>
+                    </button>
+                </div>
+            </div>
+
+            <div class="spec-card spec-notes">
+                <div class="spec-card-head">
+                    <h3>协议与环境说明</h3>
+                    <span class="spec-badge">本地离线处理</span>
+                </div>
+                <p>115200 握手加载 LoaderBoot 后自动探测最高 <code>2 Mbps</code> 写入，所有串口与固件数据均在本地完成。仅适用于已有兼容启动分区的 E528H-WS63，空片或整片擦除需先用官方 BurnTool 恢复完整包。</p>
+            </div>
+        </footer>
+    </main>
+
+    <!-- Full-page drag overlay -->
+    <div class="drop-overlay" id="drop-overlay" aria-hidden="true" hidden>
+        <div class="drop-box">
+            <strong>松开以载入固件包</strong>
+            <span>支持 Near-DAP 的 WS63 <code>.fwpkg</code> 固件</span>
+        </div>
+    </div>
+</body>
+</html>

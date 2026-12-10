@@ -54,11 +54,24 @@ $package = Join-Path $buildRoot 'output\ws63\fwpkg\ws63-liteos-app\ws63-liteos-a
 $namedPackage = Join-Path $buildRoot 'e528h-near-dap.fwpkg'
 $sdkStamp = Join-Path $buildRoot 'sdk-path.txt'
 
+# SDK Kconfig uses UART index 3 to disable serial logging.
+$baseKconfig = $env:FBB_KCONFIG_CONFIG
+if (-not $baseKconfig) {
+    $baseKconfig = Join-Path $SdkDir 'build\config\target_config\ws63\menuconfig\acore\ws63_liteos_app.config'
+}
+$appKconfig = Join-Path $buildRoot 'ws63-liteos-app.config'
+$config = [IO.File]::ReadAllText((Resolve-Path -LiteralPath $baseKconfig).ProviderPath)
+$config = ($config -replace '(?m)^CONFIG_LOG_UART=[^\r\n]*\r?\n?', '').TrimEnd() + "`nCONFIG_LOG_UART=3`n"
+if (-not (Test-Path -LiteralPath $appKconfig) -or [IO.File]::ReadAllText($appKconfig) -cne $config) {
+    [IO.File]::WriteAllText($appKconfig, $config)
+}
+
 $buildEnvironment = @{
     FBB_SDK_DIR         = $SdkDir
     FBB_PROJECT_DIR     = $PSScriptRoot
     FBB_PROJECT_TARGET  = 'ws63-liteos-app'
     FBB_BUILD_ROOT_PATH = $buildRoot
+    FBB_KCONFIG_CONFIG  = $appKconfig
 }
 if ($hiSparkToolPath) {
     $windowsTools = Join-Path $hiSparkToolPath 'tools\Windows'

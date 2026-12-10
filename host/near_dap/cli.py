@@ -21,6 +21,7 @@ from .constants import (
     DEFAULT_WIRED_HIGH_BAUD,
 )
 from .descriptors import VirtualCmsisDapDescriptors
+from .protocol import normalize_sle_mac
 from .tcp_bridge import OpenOcdTcpBridge
 from .usbip_server import UsbipServer
 
@@ -101,6 +102,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             f"(e.g. 0x0C=1.50ms, 0x10=2.00ms, 0=keep peer default; default: 0x{DEFAULT_SLE_INTERVAL:02X})"
         ),
     )
+    parser.add_argument(
+        "--peer",
+        help="Pin SLE link to a specific peer MAC (12 hex chars or colon-separated) or ANY to unpin",
+    )
+    parser.add_argument(
+        "--peer-save",
+        action="store_true",
+        help="Persist --peer setting into board NV flash",
+    )
+    parser.add_argument(
+        "--unpair",
+        action="store_true",
+        help="Clear all stored SLE pairing keys on the board before connecting",
+    )
     parser.add_argument("--verbose", action="store_true", help="Log control transfers and diagnostics")
     args = parser.parse_args(argv)
 
@@ -108,6 +123,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         parser.error("Specify --port COMx, --wifi-host HOST (or --mock for offline testing).")
     if args.port and args.wifi_host:
         parser.error("Specify either --port or --wifi-host, not both.")
+    if args.peer_save and not args.peer:
+        parser.error("--peer-save requires --peer.")
+    if (args.peer or args.unpair) and not args.port:
+        parser.error("--peer and --unpair require --port.")
+    if args.peer:
+        try:
+            normalize_sle_mac(args.peer)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     if args.usbip_host.lower() not in _LOOPBACK_HOSTS:
         print(
@@ -140,6 +164,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             sle_interval=args.sle_interval,
             link_wait_s=args.link_wait,
             verbose=args.verbose,
+            peer=args.peer,
+            peer_save=args.peer_save,
+            unpair=args.unpair,
         )
 
     desc = VirtualCmsisDapDescriptors(
@@ -167,7 +194,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         threads.append(threading.Thread(target=tcp_bridge.serve_forever, name="tcp-bridge", daemon=True))
         print(
             f"[TCP] OpenOCD CMSIS-DAP TCP bridge listening on 127.0.0.1:{tcp_bridge.bound_port} "
-            f"(max_pkt={backend.packet_size}B, pipe={backend.packet_count})"
+            f"(max_pkt={backend.packet_size}B, pipe={backend.packet_count}, "
+            f"stream={'yes' if backend.supports_stream else 'no'})"
         )
 
     for t in threads:

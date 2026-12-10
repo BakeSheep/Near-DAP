@@ -26,6 +26,10 @@ if os.name == "nt":
     MAXDWORD = 0xFFFFFFFF
     ERROR_IO_PENDING = 997
     ERROR_OPERATION_ABORTED = 995
+    SETRTS = 3
+    CLRRTS = 4
+    SETDTR = 5
+    CLRDTR = 6
 
     class DCB(ctypes.Structure):
         _fields_ = [
@@ -107,6 +111,8 @@ if os.name == "nt":
     _k32.GetCommState.restype = wintypes.BOOL
     _k32.SetCommState.argtypes = [wintypes.HANDLE, ctypes.POINTER(DCB)]
     _k32.SetCommState.restype = wintypes.BOOL
+    _k32.EscapeCommFunction.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.EscapeCommFunction.restype = wintypes.BOOL
     _k32.SetCommTimeouts.argtypes = [wintypes.HANDLE, ctypes.POINTER(COMMTIMEOUTS)]
     _k32.SetCommTimeouts.restype = wintypes.BOOL
     _k32.SetupComm.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
@@ -158,7 +164,7 @@ class Win32SerialPort:
         self._rx_ov = OVERLAPPED() if os.name == "nt" else None
         self._tx_ov = OVERLAPPED() if os.name == "nt" else None
         self._rx_buf = bytearray()
-        self._read_buf = ctypes.create_string_buffer(4096)
+        self._read_buf = ctypes.create_string_buffer(16384)
         self._read_lock = threading.Lock()
         self._write_lock = threading.Lock()
         self._timer_1ms = False
@@ -209,7 +215,7 @@ class Win32SerialPort:
             if not self._rx_event or not self._tx_event:
                 raise OSError(f"CreateEventW failed (Win32 error {ctypes.get_last_error()})")
 
-            _k32.SetupComm(handle, 32768, 32768)
+            _k32.SetupComm(handle, 65536, 32768)
             self._configure_dcb(handle, self.baudrate)
 
             # Return immediately once any byte arrives; wake after 20 ms if idle.
@@ -232,13 +238,21 @@ class Win32SerialPort:
             raise
 
     def set_baudrate(self, baudrate: int) -> None:
-        if self._handle is None:
-            raise OSError("Serial port is closed")
         with self._write_lock, self._read_lock:
+            if self._handle is None:
+                raise OSError("Serial port is closed")
             if baudrate != self.baudrate:
                 self._configure_dcb(self._handle, baudrate)
                 self.baudrate = baudrate
             self.flush_input()
+
+    def set_signals(self, dtr: bool, rts: bool) -> None:
+        with self._write_lock:
+            if self._handle is None:
+                raise OSError("Serial port is closed")
+            for signal in (SETRTS if rts else CLRRTS, SETDTR if dtr else CLRDTR):
+                if not _k32.EscapeCommFunction(self._handle, signal):
+                    raise ctypes.WinError(ctypes.get_last_error())
 
     def flush_input(self) -> None:
         self._rx_buf.clear()

@@ -8,18 +8,21 @@ This document summarizes the control and transport protocols implemented by the 
 
 | Command | Description |
 | --- | --- |
-| `AT+E5ROLE?` | Query role & SLE link state: `+E5ROLE:<BOOT>,<ACTIVE>,<LINK>,<LOCAL_MAC>,<PEER_MAC>` |
+| `AT+E5ROLE?` | Query role & SLE link state: `+E5ROLE:<BOOT>,<ACTIVE>,<LINK>,<LOCAL_MAC>,<PEER_MAC>` (`<LINK>` is `INIT`, `IDLE`, `ADV`, `SCAN`, `CONNECTING`, `CONN`, or `READY`) |
 | `AT+E5ROLE=AUTO\|HOST\|TARGET[,SAVE]` | Switch runtime role; append `,SAVE` to persist to WS63 NV Key `0x5280` |
-| `AT+E5ROLE=UNPAIR` | Clear all SLE bonding keys and restart the active role |
+| `AT+E5ROLE=UNPAIR` | Clear all SLE bonding keys and restart the active role. Returns `ERROR` when SLE is unavailable or the SDK fails to remove the records. |
 | `AT+E5PEER?` | Query peer MAC filter (`+E5PEER:ANY` or `+E5PEER:<12HEX>`) |
-| `AT+E5PEER=ANY\|<12HEX>[,SAVE]` | Restrict `HOST` auto-connect to a specific target MAC; optional `,SAVE` persists to NV |
+| `AT+E5PEER=ANY\|<12HEX>[,SAVE]` | Pin SLE peer MAC in both roles: `HOST` only connects to `<12HEX>`, while `TARGET` advertises the pinned-peer hint and rejects incoming connections from other hosts. Rejects all-zero, multicast/broadcast, and local self-MAC values; optional `,SAVE` persists to NV. |
+| `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
 | `AT+E5BIN[=<BAUD>]` | Upgrade UART0 to echo-free binary framing (`115200`, `460800`, `921600`, `1500000`, `2000000`; default `2000000` if omitted) |
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
 | `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>` (RAM-only) |
 | `AT+E5WIFI?` | Query Wi-Fi DAP state: `+E5WIFI:<OFF\|JOINING\|DHCP\|READY\|RETRY\|UNAVAILABLE>,<IPV4>,<PORT>` |
-| `AT+E5WIFI` | Stop Wi-Fi DAP server, disconnect STA, and zero credentials in RAM |
+| `AT+E5WIFI` | Stop the Wi-Fi DAP server, disconnect STA, and clear Near-DAP's configured key. See [SECURITY.md](../SECURITY.md) for SDK and worker copies. |
 | `AT+E5DAP=<TAG4><HEX>` | Execute a legacy 64B CMSIS-DAP command over local wired SWD |
 | `AT+E5SLE=<TAG4><HEX>` | Forward a legacy 64B CMSIS-DAP command over SLE (`AUTO` mode promotes to `HOST`) |
+
+For `DAP_Transfer` and `DAP_TransferBlock`, the tagged `+E5DAP:<TAG4><HEX>` line carries the result. The AT command can acknowledge submission with `OK` before that line arrives. A tagged request carrying `07` cancels an active transfer and produces no `+E5DAP` line of its own.
 
 ---
 
@@ -36,34 +39,42 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 ```
 
 - **CRC**: `CRC-16/CCITT-FALSE` (poly `0x1021`, init `0xFFFF`), computed over `Type..Payload` (excluding `Magic` and `CRC`).
+- Request flag bit 0 on `DAP_WIRED` and `DAP_SLE` identifies the native Near-DAP backend for the fast activity indicator. Use zero for standard CMSIS-DAP clients. Older firmware ignores request flags. For replies this byte encodes the response status.
 - **Command Types (`Type`)**:
-  - `0x01` `PING` — returns 29-byte status payload.
+  - `0x01` `PING` — returns 35-byte status payload (29-byte v2 base + 6-byte pinned peer MAC; older 29-byte firmware remains compatible).
   - `0x02` `DAP_WIRED` — executes local SWD CMSIS-DAP command (up to 512 B).
   - `0x03` `DAP_SLE` — executes SLE-forwarded CMSIS-DAP command (up to 512 B, up to 6 in-flight).
   - `0x04` `SET_ROLE` — `[mode (0=AUTO,1=HOST,2=TARGET,3=UNPAIR), persist]`.
   - `0x05` `EXIT_BIN` — replies OK, drains TX, and restores UART0 to 115200 AT mode.
   - `0x06` `SET_PEER` — `[pinned (0/1), persist (0/1), optional 6-byte MAC]`.
   - `0x07` `SET_INTV` — `[interval_slots (u16le)]` in `0.125 ms` units (`2..0x0C80`).
-- **Response Status (`Flags/Status`)**: `0x00` OK, `0x01` SLE link unavailable, `0x02` param error, `0x03` CRC/ordering NACK, `0x04` unknown command.
-- **Ordering & Reliability**: Strict in-order Go-Back-N sequence tracking (`1..65535`, skipping `0`) with an 8-slot `(type, seq)` idempotent reply cache and 25 ms truncated-frame timeout resync.
+  - `0x08` `STREAM_CTRL_SLE` — forwards an autonomous sampling control sub-command over SLE (`0x5343xxxx`) to Target.
+  - `0x09` `STREAM_CTRL_WIRED` — executes an autonomous sampling control sub-command locally on the USB-attached WS63.
+  - `0x0A` `STREAM_DATA` — asynchronous unidirectional stream batch pushed from WS63 to PC (payload `24..1360 B`, default `~1200 B`).
+  - `0x0B` `STREAM_HOST_CTRL` — queries/resets Host WS63 SLE RX + UART TX stream counters (`op=0/2`) or toggles Host-only SLE sink benchmark mode (`op=1, sink_only=0/1`).
+  - `0x0C` `NEW_SESSION` — sends and echoes an 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
+  - `0x0D` `TRANSFER_ABORT` — sends a one-byte route (`0x02` wired or `0x03` SLE) with sequence `0`. The original transfer carries the result.
+- **Response status** is `0x00` OK, `0x01` SLE link unavailable, `0x02` parameter error or failed management action, `0x03` CRC/ordering NACK, `0x04` unknown command, or `0x05` busy.
+- **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 25 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
 
-### 29-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC)
+### 35-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC)
 
 | Offset | Type | Field |
 | --- | --- | --- |
-| 0 | `u8` | Protocol version (`1`) |
-| 1 | `u8` | Flags: bit0 `sle_enabled`, bit1 `connected`, bit2 `host_ready`, bit3 `peer_pinned`, bit4 `advertising`, bit5 `scanning`, bit6 `pipelined` |
+| 0 | `u8` | Protocol version (`2` with `NEW_SESSION` and `TRANSFER_ABORT`) |
+| 1 | `u8` | Flags: bit0 `sle_enabled`, bit1 `connected`, bit2 `host_ready`, bit3 `peer_pinned`, bit4 `advertising`, bit5 `scanning`, bit6 `pipelined`, bit7 `stream_supported` |
 | 2 | `u16le` | `DAP_PACKET_SIZE` (`512`) |
 | 4 | `u32le` | Current UART baud rate |
 | 8 | `u8` | Saved boot mode (`0=AUTO`, `1=HOST`, `2=TARGET`) |
 | 9 | `u8` | Active role (`0=TARGET`, `1=HOST`) |
-| 10 | `u8` | Link state (`0=INIT`, `1=IDLE`, `2=ADV`, `3=SCAN`, `4=CONN`, `5=READY`) |
+| 10 | `u8` | Link state (`0=INIT`, `1=IDLE`, `2=ADV`, `3=SCAN`, `4=CONN`, `5=READY`, `6=CONNECTING`) |
 | 11 | `u8` | TX PHY (`0=1M`, `1=2M`, `2=4M`) |
 | 12 | `u8` | MCS index |
 | 13 | `u16le` | SLE connection interval (`× 0.125 ms`) |
 | 15 | `u16le` | Negotiated SSAP MTU |
 | 17 | `6B` | Local SLE MAC address |
 | 23 | `6B` | Connected peer SLE MAC address |
+| 29 | `6B` | Optional (present in 35-byte payload): pinned peer SLE MAC address (`000000000000` when unpinned) |
 
 ---
 
@@ -71,26 +82,68 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 
 - **Service UUID**: `D72538B1-0EEF-4CC1-B43F-BD52E5280001`
 - **Property UUID**: `D72538B1-0EEF-4CC1-B43F-BD52E5280002` (`WRITE_NO_RSP | NOTIFY`, `ENCRYPTION_NEED`)
-- **Board Address**: Deterministic locally-administered unicast address (`E2:xx:xx:xx:xx:xx`) derived via FNV-1a 64-bit hash of the WS63 eFuse Die-ID.
+- **Board Address & Identity**: Deterministic locally-administered unicast address (`E2:xx:xx:xx:xx:xx`) derived via FNV-1a 64-bit hash of the WS63 eFuse Die-ID. Also exposed as `NEARDAP-<12HEX>` via CMSIS-DAP `DAP_Info(ID_SER_NUM)`.
+- **Mutual Peer Pinning & Multi-Board Resilience**:
+  - When a `TARGET` is pinned (`AT+E5PEER=<HOST_MAC>[,SAVE]`), it appends an optional manufacturer-specific AD TLV (`0xFF`, length `8`: `0xE5, 0x28, <6B HOST_MAC>`) to its SLE advertisement so other hosts skip it at scan time, and also rejects any unauthorized incoming host connection in `connection_changed()`.
+  - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`2.5 s` connect / `3.5 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
+  - Restored NV bonds (`SLE_PAIR_PAIRED`) explicitly trigger `sle_pair_remote_device()` to re-enable link encryption before MTU exchange, and `auth_complete_cb` clears stale/mismatched keys automatically.
+  - While single-board Wi-Fi DAP is `READY`, idle/target SLE advertising is paused so nearby unpinned SLE hosts cannot hijack the target board.
 - **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, and zero slave latency.
-- **Air Frame**: `[seq (u32le), dap_payload (1..512 B)]` in a single SSAP write-command / notification.
+- **Air Frame**:
+  - `[tag (u32le), dap_payload (1..512 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
+    The two high bits of binary DAP tags are `10` for standard clients and `11` for the native backend. SLE targets echo the tag.
+  - `[0x53430000 | seq16, ctrl_payload]` — autonomous stream control request / reply.
+  - `[0x53440000 | frame_seq16, stream_batch_payload (24..1360 B)]` — unidirectional Target → Host stream batch notification (`~1200 B` default, zero per-frame ACK).
 
 ---
 
-## 4. Wi-Fi CMSIS-DAP TCP Framing
+## 3.1 Onboard Autonomous Timed Sampling & Unidirectional Streaming
 
-Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`:
+Instead of issuing per-sample round-trips from PC, the host sends one `STREAM_START` control packet (`subcmd=0x01`) specifying the target variable address list (`1..48` entries of `addr`, `size` 1/2/4 B, MEM-AP or DP register), sample rate (`1..50000 Hz`), SWD clock, and batch parameters (`max_batch_bytes` default `1200`, max `1360`, `max_flush_ms` default `20`):
+
+- **Unified Across SLE, Wi-Fi, and Wired UART**: The exact same hardware-timer SWD sampler runs on the Target WS63 for all three transports:
+  - **SLE wireless**: `BIN_CMD_STREAM_CTRL_SLE` (`0x08`) -> SLE `0x5343xxxx` / `0x5344xxxx` -> Host WS63 16-slot SPSC ring -> 2 Mbps binary UART `BIN_CMD_STREAM_DATA` (`0x0A`).
+  - **Wired USB-UART**: `BIN_CMD_STREAM_CTRL_WIRED` (`0x09`) -> local Target WS63 `E528H_STREAM_SINK_UART` with 80 ms backpressure waiting across 16+16 ring slots -> 2 Mbps binary UART `BIN_CMD_STREAM_DATA` (`0x0A`). While wired streaming runs, idle SLE advertising/scanning is paused to eliminate radio IRQ jitter, and `STREAM_STOP` drains pending UART stream frames (including `FINAL`) before replying so subsequent OpenOCD commands see a clean, idle UART and SWD bus.
+  - **Wi-Fi TCP & Host TCP Bridge**: `TCP_STREAM_CTRL_REQ` (`3`) / `TCP_STREAM_CTRL_RSP` (`4`) / `TCP_STREAM_DATA` (`5`) over TCP port `4441` (directly on the Wi-Fi board or through `near-dap`'s `OpenOcdTcpBridge` on `127.0.0.1:4441` for wired, SLE, or Wi-Fi backends).
+- **Hardware Timer**: Target WS63 drives dedicated `TIMER_2` in hardware periodic mode from the board TCXO (`24 MHz` or `40 MHz`, dynamically queried via `timer_porting_clock_value_get()`), eliminating LiteOS 10 ms tick jitter and cumulative drift.
+- **Direct SRAM SWD Plan**: Single-variable MEM-AP sampling writes `AP_CSW` (`AddrInc=Off`) and `AP_TAR` once at start, then takes each sample with only 2 SWD transactions (`AP_DRW` + `DP_RDBUFF`, ~15–25 µs). Contiguous runs within a 1 KiB page use `AddrInc=Single` pipelined `AP_DRW` reads (`L + 2` transactions for `L` variables).
+- **Stream Batch Header (24 bytes, `<BBHIIQHBB`)**:
+  - `version (u8=1)`, `flags (u8: bit0=delta16_ts, bit1=final, bit2=overrun, bit3=swd_err)`, `session_id (u16le)`, `frame_seq (u32le)`, `first_sample_idx (u32le)`, `base_ts_us (u64le)`, `sample_count (u16le)`, `record_bytes (u8)`, `var_count (u8)`.
+  - Followed by `sample_count` packed records: `[ts_us_lo32 (u32le) | dt_us (u16le)]` + `[var_0 .. var_{K-1}]`.
+- SWD ownership follows wired, SLE, then Wi-Fi priority. A higher-priority session can take over after the current SWD command completes or the sampler and its sender release the port. A real `STREAM_START` on the same or a lower-priority transport returns `BUSY` (`3`) while another debugger owns the port. `DAP_Info` remains available. A preempted client reestablishes its context with `DAP_Connect` or starts a new stream. After a normal `STREAM_STOP`, `KEEP_CONNECTED` retains SWD ownership for the starting session until it disconnects, sends `DAP_Disconnect`, or is preempted.
+- **Stop and readiness** are reported in the stream status byte. `STOP_TIMEOUT` (`5`) means sampling was asked to stop and the workers are still draining. A subsequent `STREAM_STOP` or `STREAM_STATS` can query the result. `UNAVAILABLE` (`6`) means that required sampler resources or worker tasks failed to initialize.
+- **Benchmark throughput** uses the PC monotonic interval from the `STREAM_START` request to delivery of the last counted batch. Target sample rates and sample-spacing statistics use board timestamps.
+
+---
+
+## 4. CMSIS-DAP TCP Framing (Wi-Fi Board & Host `OpenOcdTcpBridge`, Port `4441`)
+
+Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended with non-conflicting packet types `3/4/5` for autonomous high-speed streaming:
 
 ```text
 +-----------+-------+------+----------+--------------------+
-| Signature |  Len  | Type | Reserved |    DAP Payload     |
-|  "DAP\0"  | u16le |  u8  |    0     |    1..512 bytes    |
+| Signature |  Len  | Type | Reserved |      Payload       |
+|  "DAP\0"  | u16le |  u8  | / SeqLo8 |   1..1360 bytes    |
 +-----------+-------+------+----------+--------------------+
      4 B       2 B     1 B      1 B           Len B
 ```
 
-- `Type`: `1` = Request, `2` = Response.
-- **Low-Latency Firmware Optimizations**:
+- `Type`:
+  - `1` = CMSIS-DAP Request (`Len <= 512`, `Reserved = 0`)
+  - `2` = CMSIS-DAP Response (`Len <= 512`, `Reserved = 0`)
+  - `3` = Autonomous Stream Control Request (`Len <= 512`, `Reserved = 0`)
+  - `4` = Autonomous Stream Control Response (`Len <= 512`, `Reserved = 0`)
+  - `5` = Unsolicited Autonomous Stream Data Batch (`Len <= 1360`, byte 7 = `frame_seq & 0xFF`)
+- **OpenOCD Compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. Both the Wi-Fi firmware and host `OpenOcdTcpBridge` report `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility (`near_dap`'s `WifiTcpDapBackend` / `TcpDapBackend` restores pipeline depth `6` for USB/IP v2 clients).
+- A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host checks `DAP_Info(Product Firmware Version) = Near-DAP 2` before using this behavior with a remote endpoint.
+- The host retires the TCP connection when a stream control reply times out or carries the wrong subcommand. The same connection carries all bytes of a frame. The probe closes the connection when a send fails.
+- **Low-Latency Wi-Fi Firmware Optimizations**:
   - Disables small-packet TX A-MSDU while Wi-Fi DAP is active (`hwifi_set_amsdu_tx_active(0)`).
   - Registers a lightweight HMAC TX netbuf hook (`WIFI_HMAC_HOOK_TX_BRIDGE_IN`) tagging TCP `sport == 4441` frames to bypass 8-MPDU aggregation holds.
-  - Coalesces pipelined TCP requests/responses up to `DAP_PACKET_COUNT` (`6`), while reporting `DAP_Info(PacketCount) = 1` directly on TCP for OpenOCD `peek_socket` compatibility (`near_dap`'s `WifiTcpDapBackend` restores pipeline depth `6` for USB/IP v2 clients).
+  - Coalesces pipelined TCP requests/responses up to `DAP_PACKET_COUNT` (`6`).
+
+## 5. USB/IP and TCP Access to a Shared Backend
+
+USB/IP enumeration and `DAP_Info` queries can run alongside another client's session. The first client to submit a stateful DAP command or start streaming holds the shared backend until its frontend connection closes. To switch from USB/IP to the OpenOCD TCP bridge, close the USB/IP session first.
+
+Each USB/IP session can hold 64 pending IN transfers and reserves up to 32 KiB for outstanding DAP replies at the endpoint packet size. Submissions beyond either limit receive `ENOSPC`. Unlinking an IN transfer returns its queue entry. Control IN replies respect both `wLength` and the URB's buffer capacity.

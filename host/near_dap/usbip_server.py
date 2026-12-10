@@ -13,10 +13,11 @@ import sys
 import threading
 from typing import Deque, Optional, Tuple
 
-from .backends import DapBackend, PipelinedOp, _CompletedOp
+from .backends import DapBackend, DapSession, PipelinedOp, _CompletedOp
 from .constants import (
     DAP_HID_PACKET_SIZE,
     ERR_ECONNRESET,
+    ERR_ENOSPC,
     ERR_EPIPE,
     MAX_USBIP_TRANSFER_LEN,
     MS_OS_VENDOR_CODE,
@@ -35,6 +36,9 @@ from .constants import (
 from .descriptors import HID_REPORT_DESC, VirtualCmsisDapDescriptors
 from .protocol import recv_exact
 
+_MAX_PENDING_IN = 64
+_MAX_REPLY_BYTES = 32 * 1024
+
 
 class UsbipSession:
     """Handles one attached USB/IP client connection with full in-order pipelining."""
@@ -48,16 +52,16 @@ class UsbipSession:
     ) -> None:
         self.conn = conn
         self.desc = desc
-        self.backend = backend
+        self._target = DapSession(backend)
         self.verbose = verbose
         self.configuration = 1
         self._send_lock = threading.Lock()
         self._in_lock = threading.Lock()
         self._pending_in: Deque[Tuple[int, int]] = collections.deque()
         self._pending_rsp: Deque[bytes] = collections.deque()
+        self._reply_bytes_reserved = 0
         self._inflight_queue: "queue.Queue[Optional[Tuple[bytes, PipelinedOp]]]" = queue.Queue()
         self._closed = threading.Event()
-        self._dap_used = False
         self._worker = threading.Thread(target=self._dap_worker, name="near-dap-urb", daemon=True)
         self._worker.start()
 
@@ -96,12 +100,14 @@ class UsbipSession:
                 self.conn.sendall(header)
 
     def _deliver_in_payload(self, payload: bytes) -> None:
+        payload = payload[:self.desc.max_packet_size]
         if self.desc.protocol == "hid":
             payload = payload[:DAP_HID_PACKET_SIZE].ljust(DAP_HID_PACKET_SIZE, b"\x00")
         target: Optional[Tuple[int, int]] = None
         with self._in_lock:
             if self._pending_in:
                 target = self._pending_in.popleft()
+                self._reply_bytes_reserved -= self.desc.max_packet_size
             else:
                 self._pending_rsp.append(payload)
         if target is not None:
@@ -109,22 +115,45 @@ class UsbipSession:
             data = payload[:max_len]
             self._send_ret_submit(in_seq, 0, len(data), data)
 
-    def _enqueue_dap_out(self, out_data: bytes) -> None:
-        self._dap_used = True
+    def _handle_dap_out(self, seqnum: int, out_data: bytes) -> None:
+        if not out_data:
+            self._send_ret_submit(seqnum, 0, 0)
+            return
+        expects_reply = out_data[0] != 0x07  # DAP_TransferAbort has no IN reply.
+        status = 0
+        if expects_reply:
+            with self._in_lock:
+                if self._reply_bytes_reserved + self.desc.max_packet_size > _MAX_REPLY_BYTES:
+                    status = ERR_ENOSPC
+                else:
+                    self._reply_bytes_reserved += self.desc.max_packet_size
+        self._send_ret_submit(seqnum, status, 0 if status else len(out_data))
+        if status:
+            return
         try:
-            op = self.backend.submit_async(out_data)
+            op = self._target.submit(out_data)
         except Exception as exc:
             if self.verbose:
                 print(f"[USB/IP] DAP submit error: {exc}", file=sys.stderr)
             op = _CompletedOp(bytes([0xFF]))
-        self._inflight_queue.put((out_data, op))
+        if expects_reply:
+            self._inflight_queue.put((out_data[:2], op))
+
+    def _clear_pending_replies(self) -> None:
+        with self._in_lock:
+            self._reply_bytes_reserved -= len(self._pending_rsp) * self.desc.max_packet_size
+            self._pending_rsp.clear()
+
+    def _stop_io(self) -> None:
+        self._closed.set()
+        try:
+            self.conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
 
     def _dap_worker(self) -> None:
-        while not self._closed.is_set():
-            try:
-                item = self._inflight_queue.get(timeout=0.2)
-            except queue.Empty:
-                continue
+        while True:
+            item = self._inflight_queue.get()
             if item is None:
                 break
             req, op = item
@@ -139,14 +168,15 @@ class UsbipSession:
                 if self.verbose:
                     print(f"[USB/IP] DAP exchange error: {exc}", file=sys.stderr)
                 rsp = bytes([0xFF])
-            try:
-                self._deliver_in_payload(rsp)
-            except OSError:
-                self._closed.set()
-                break
+            if not self._closed.is_set():
+                try:
+                    self._deliver_in_payload(rsp)
+                except OSError:
+                    self._stop_io()
 
-    def _handle_control(self, seqnum: int, direction: int, setup: bytes, out_data: bytes) -> None:
+    def _handle_control(self, seqnum: int, direction: int, setup: bytes, out_data: bytes, buf_len: int) -> None:
         bm_req_type, b_request, w_value, w_index, w_length = struct.unpack("<BBHHH", setup)
+        w_length = min(w_length, buf_len)
         req_type = (bm_req_type >> 5) & 0x03
 
         if self.verbose:
@@ -185,8 +215,7 @@ class UsbipSession:
 
             if b_request == 0x09:
                 self.configuration = w_value & 0xFF
-                with self._in_lock:
-                    self._pending_rsp.clear()
+                self._clear_pending_replies()
                 self._send_ret_submit(seqnum, 0, 0)
                 return
 
@@ -211,8 +240,7 @@ class UsbipSession:
 
             if b_request in (0x01, 0x03):
                 if b_request == 0x01 and w_value == 0x0000 and (w_index & 0x7F) == 1:
-                    with self._in_lock:
-                        self._pending_rsp.clear()
+                    self._clear_pending_replies()
                 self._send_ret_submit(seqnum, 0, 0)
                 return
 
@@ -229,9 +257,7 @@ class UsbipSession:
                 self._send_ret_submit(seqnum, 0, len(data), data)
                 return
             if b_request == 0x09:
-                if out_data:
-                    self._enqueue_dap_out(out_data)
-                self._send_ret_submit(seqnum, 0, len(out_data))
+                self._handle_dap_out(seqnum, out_data[:w_length])
                 return
             if b_request == 0x01 and direction == USBIP_DIR_IN:
                 data = (b"\x00" * DAP_HID_PACKET_SIZE)[:w_length]
@@ -282,23 +308,30 @@ class UsbipSession:
                         break
                     out_data = b""
                     if direction == USBIP_DIR_OUT and buf_len > 0:
-                        out_data = recv_exact(self.conn, buf_len) or b""
+                        data = recv_exact(self.conn, buf_len)
+                        if data is None:
+                            break
+                        out_data = data
                     if ep == 0:
-                        self._handle_control(seqnum, direction, setup, out_data)
+                        self._handle_control(seqnum, direction, setup, out_data, buf_len)
                     elif ep == 1 and direction == USBIP_DIR_OUT:
-                        self._send_ret_submit(seqnum, 0, len(out_data))
-                        if out_data:
-                            self._enqueue_dap_out(out_data)
+                        self._handle_dap_out(seqnum, out_data)
                     elif ep == 1 and direction == USBIP_DIR_IN:
                         immediate: Optional[bytes] = None
+                        status = 0
                         with self._in_lock:
-                            if self._pending_rsp:
+                            if buf_len == 0:
+                                immediate = b""
+                            elif self._pending_rsp:
                                 immediate = self._pending_rsp.popleft()
+                                self._reply_bytes_reserved -= self.desc.max_packet_size
+                            elif len(self._pending_in) >= _MAX_PENDING_IN:
+                                status = ERR_ENOSPC
                             else:
                                 self._pending_in.append((seqnum, buf_len))
-                        if immediate is not None:
-                            data = immediate[:buf_len]
-                            self._send_ret_submit(seqnum, 0, len(data), data)
+                        if immediate is not None or status:
+                            data = (immediate or b"")[:buf_len]
+                            self._send_ret_submit(seqnum, status, len(data), data)
                     else:
                         self._send_ret_submit(seqnum, ERR_EPIPE, 0)
                 elif cmd == USBIP_CMD_UNLINK:
@@ -311,11 +344,14 @@ class UsbipSession:
         except (OSError, EOFError):
             pass
         finally:
-            self._closed.set()
+            self._stop_io()
             self._inflight_queue.put(None)
-            self._worker.join(timeout=1.0)
-            if self._dap_used:
-                self.backend.disconnect_target()
+            self._worker.join()
+            with self._in_lock:
+                self._pending_in.clear()
+                self._pending_rsp.clear()
+                self._reply_bytes_reserved = 0
+            self._target.close()
 
 
 class UsbipServer:

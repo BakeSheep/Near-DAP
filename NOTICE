@@ -17,6 +17,9 @@ Third-Party Components and Notices
 
    Local modifications applied by Near-DAP Contributors (2026) in compliance
    with Apache-2.0 Section 4(b):
+   - source/e528h_dap/cmsis_dap/DAP.c:
+     Check the asynchronous abort flag between SWD transfers and preserve the
+     completed transfer count in the original command response.
    - source/e528h_dap/cmsis_dap/DAP.h:
      Extended DELAY_FAST_CYCLES macro and PIN_DELAY_FAST() from 0..3 up to
      0..8 NOP cycles for 160 MHz WS63 SWD timing calibration.

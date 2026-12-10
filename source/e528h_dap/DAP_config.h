@@ -137,12 +137,19 @@ static inline uint8_t e528h_dap_no_string(char *str)
     return 0;
 }
 
+uint8_t e528h_dap_get_serial_string(char *str);
+
 #define DAP_GetVendorString(str) e528h_dap_no_string(str)
-#define DAP_GetSerNumString(str) e528h_dap_no_string(str)
+#define DAP_GetSerNumString(str) e528h_dap_get_serial_string(str)
 #define DAP_GetTargetDeviceVendorString(str) e528h_dap_no_string(str)
 #define DAP_GetTargetDeviceNameString(str) e528h_dap_no_string(str)
 #define DAP_GetTargetBoardVendorString(str) e528h_dap_no_string(str)
 #define DAP_GetTargetBoardNameString(str) e528h_dap_no_string(str)
-#define DAP_GetProductFirmwareVersionString(str) e528h_dap_no_string(str)
+static inline uint8_t DAP_GetProductFirmwareVersionString(char *str)
+{
+    static const char version[] = "Near-DAP 2";
+    memcpy(str, version, sizeof(version));
+    return sizeof(version);
+}
 
 #endif

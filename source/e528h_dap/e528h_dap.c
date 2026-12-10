@@ -23,6 +23,9 @@
 #define DAP_PEER_AT_COMMAND_ID 0x7DEDU
 #define DAP_BIN_AT_COMMAND_ID 0x7DEEU
 #define DAP_WIFI_AT_COMMAND_ID 0x7DEFU
+#define DAP_SCAN_AT_COMMAND_ID 0x7DF0U
+
+extern uint16_t at_proc_get_current_channel_id(void);
 
 typedef struct {
     uint32_t args_map;
@@ -42,10 +45,29 @@ typedef struct {
     const char *peer_ipv4;
 } e528h_wifi_args_t;
 
+typedef struct {
+    uint16_t size;
+    at_channel_id_t channel;
+    bool wireless;
+    uint8_t tag[2];
+    uint8_t packet[DAP_AT_MAX_PACKET_SIZE];
+} at_dap_request_t;
+
 static osal_mutex g_dap_mutex;
 static bool g_dap_mutex_ready;
-static bool g_wifi_owns_port;
-static uint8_t g_at_packet[DAP_PACKET_SIZE];
+static e528h_dap_session_t g_dap_owner = { .sink = E528H_DAP_NONE };
+static e528h_dap_session_t g_preempted[] = {
+    [E528H_STREAM_SINK_UART] = { .sink = E528H_DAP_NONE },
+    [E528H_STREAM_SINK_SLE] = { .sink = E528H_DAP_NONE },
+    [E528H_STREAM_SINK_WIFI] = { .sink = E528H_DAP_NONE },
+};
+static bool g_stream_owns_port;
+static bool g_dap_takeover_pending;
+static e528h_dap_session_t g_active_transfer = { .sink = E528H_DAP_NONE };
+static osal_semaphore g_at_transfer_sem;
+static bool g_at_transfer_ready;
+static volatile bool g_at_transfer_pending;
+static at_dap_request_t g_at_transfer;
 static uint8_t g_at_response[DAP_PACKET_SIZE];
 static char g_at_line[sizeof("+E5DAP:") - 1U + DAP_MAX_HEX_SIZE + sizeof("\r\n")];
 
@@ -150,64 +172,178 @@ static void cap_retry_count(uint8_t *value)
     }
 }
 
-void e528h_dap_reset_local_port(void)
+void e528h_dap_abort_transfer(e528h_dap_session_t session)
 {
-    if (g_dap_mutex_ready) {
-        (void)osal_mutex_lock(&g_dap_mutex);
+    unsigned int irq = osal_irq_lock();
+    if (e528h_dap_same_session(session, g_active_transfer)) {
+        DAP_TransferAbort = 1U;
     }
-    if (!g_wifi_owns_port) {
-        DAP_Setup();
-    }
-    if (g_dap_mutex_ready) {
-        osal_mutex_unlock(&g_dap_mutex);
-    }
+    osal_irq_restore(irq);
 }
 
-void e528h_dap_release_wifi_port(void)
+void e528h_dap_release_session(e528h_dap_session_t session)
 {
+    if (!g_dap_mutex_ready) {
+        return;
+    }
     (void)osal_mutex_lock(&g_dap_mutex);
-    if (g_wifi_owns_port) {
+    if (!g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
         DAP_Setup();
-        g_wifi_owns_port = false;
+        e528h_dap_led_clear_activity(session.sink);
+        g_dap_owner.sink = E528H_DAP_NONE;
     }
     osal_mutex_unlock(&g_dap_mutex);
 }
 
-static uint16_t execute_packet(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE], bool wifi)
+e528h_stream_sink_t e528h_dap_port_owner(void)
+{
+    unsigned int irq = osal_irq_lock();
+    e528h_stream_sink_t owner = g_dap_owner.sink;
+    osal_irq_restore(irq);
+    return owner;
+}
+
+bool e528h_dap_session_is_current(e528h_dap_session_t session)
+{
+    switch (session.sink) {
+        case E528H_STREAM_SINK_UART:
+            return e528h_dap_bin_wired_session_is_current(session.generation);
+        case E528H_STREAM_SINK_SLE:
+            return e528h_dap_sle_target_session_is_current(session.generation);
+        case E528H_STREAM_SINK_WIFI:
+            return e528h_dap_wifi_session_is_current(session.generation);
+        default:
+            return false;
+    }
+}
+
+static void claim_port_locked(e528h_dap_session_t session)
+{
+    if (g_dap_owner.sink != E528H_DAP_NONE && !e528h_dap_same_session(session, g_dap_owner)) {
+        g_preempted[g_dap_owner.sink] = g_dap_owner;
+        e528h_dap_led_clear_activity(g_dap_owner.sink);
+        DAP_Setup();
+    }
+    g_dap_owner = session;
+}
+
+bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
+{
+    if (!g_dap_mutex_ready) {
+        return false;
+    }
+    (void)osal_mutex_lock(&g_dap_mutex);
+    /* A client can start streaming on the SWD port it already opened with DAP_Connect. */
+    bool available = e528h_dap_session_is_current(session) && !g_dap_takeover_pending && !g_stream_owns_port &&
+                     (e528h_dap_same_session(session, g_dap_owner) ||
+                      e528h_dap_higher_priority(session.sink, g_dap_owner.sink));
+    if (available) {
+        claim_port_locked(session);
+        g_stream_owns_port = true;
+    }
+    osal_mutex_unlock(&g_dap_mutex);
+    return available;
+}
+
+void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted)
+{
+    (void)osal_mutex_lock(&g_dap_mutex);
+    if (g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
+        g_stream_owns_port = false;
+        if (aborted) {
+            g_preempted[session.sink] = session;
+        }
+        if (keep_connected) {
+            g_preempted[session.sink].sink = E528H_DAP_NONE;
+        } else {
+            DAP_Setup();
+            g_dap_owner.sink = E528H_DAP_NONE;
+        }
+    }
+    osal_mutex_unlock(&g_dap_mutex);
+}
+
+uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
+                          e528h_dap_session_t session, bool native)
 {
     response[0] = ID_DAP_Invalid;
-    if (size == 0 || size > DAP_PACKET_SIZE || !validate_command(packet, size)) {
+    if (size == 1U && packet[0] == ID_DAP_TransferAbort) {
+        e528h_dap_abort_transfer(session);
+        return 0U;
+    }
+    if (!g_dap_mutex_ready || size == 0 || size > DAP_PACKET_SIZE || !validate_command(packet, size) ||
+        !e528h_dap_session_is_current(session)) {
         return 1U;
     }
     if (packet[0] == ID_DAP_TransferConfigure) {
         cap_retry_count(packet + 2);
         cap_retry_count(packet + 4);
     }
-    if (g_dap_mutex_ready) {
-        (void)osal_mutex_lock(&g_dap_mutex);
-    }
+    (void)osal_mutex_lock(&g_dap_mutex);
     uint16_t response_size = 1U;
-    bool port_in_use = wifi ? (!g_wifi_owns_port && DAP_Data.debug_port != DAP_PORT_DISABLED) : g_wifi_owns_port;
-    if (packet[0] == ID_DAP_Info || !port_in_use) {
-        if (wifi && packet[0] != ID_DAP_Info) {
-            g_wifi_owns_port = true;
+    uint8_t command = packet[0];
+    if (command == ID_DAP_Info || command == ID_DAP_HostStatus) {
+        response_size = (uint16_t)DAP_ProcessCommand(packet, response);
+        osal_mutex_unlock(&g_dap_mutex);
+        return response_size;
+    }
+    if (command == ID_DAP_Disconnect && !e528h_dap_same_session(session, g_dap_owner)) {
+        response[0] = command;
+        response[1] = DAP_OK;
+        osal_mutex_unlock(&g_dap_mutex);
+        return 2U;
+    }
+    if (command == ID_DAP_Connect && packet[1] != DAP_PORT_AUTODETECT && packet[1] != DAP_PORT_SWD) {
+        response[0] = command;
+        response[1] = DAP_PORT_DISABLED;
+        osal_mutex_unlock(&g_dap_mutex);
+        return 2U;
+    }
+    if (command != ID_DAP_Connect && e528h_dap_same_session(session, g_preempted[session.sink])) {
+        osal_mutex_unlock(&g_dap_mutex);
+        return response_size;
+    }
+    if (e528h_dap_session_is_current(session) && !g_dap_takeover_pending && g_stream_owns_port &&
+        e528h_dap_higher_priority(session.sink, g_dap_owner.sink)) {
+        e528h_dap_session_t previous = g_dap_owner;
+        g_dap_takeover_pending = true;
+        /* Stopping a stream takes the stream control mutex and releases the port itself. */
+        osal_mutex_unlock(&g_dap_mutex);
+        (void)e528h_dap_stream_force_stop(previous);
+        (void)osal_mutex_lock(&g_dap_mutex);
+        g_dap_takeover_pending = false;
+    }
+    if (!g_dap_takeover_pending && !g_stream_owns_port &&
+        (e528h_dap_same_session(session, g_dap_owner) || e528h_dap_higher_priority(session.sink, g_dap_owner.sink))) {
+        unsigned int irq = osal_irq_lock();
+        if (!e528h_dap_session_is_current(session)) {
+            osal_irq_restore(irq);
+            osal_mutex_unlock(&g_dap_mutex);
+            return response_size;
+        }
+        DAP_TransferAbort = 0U;
+        if (command == ID_DAP_Transfer || command == ID_DAP_TransferBlock) {
+            g_active_transfer = session;
+        }
+        osal_irq_restore(irq);
+        claim_port_locked(session);
+        if (command != ID_DAP_Disconnect) {
+            e528h_dap_led_note_command(session.sink, command, native);
         }
         response_size = (uint16_t)DAP_ProcessCommand(packet, response);
+        irq = osal_irq_lock();
+        g_active_transfer.sink = E528H_DAP_NONE;
+        osal_irq_restore(irq);
+        if (command == ID_DAP_Disconnect) {
+            DAP_Setup();
+            e528h_dap_led_clear_activity(session.sink);
+            g_dap_owner.sink = E528H_DAP_NONE;
+        } else if (command == ID_DAP_Connect && response[1] == DAP_PORT_SWD) {
+            g_preempted[session.sink].sink = E528H_DAP_NONE;
+        }
     }
-    if (g_dap_mutex_ready) {
-        osal_mutex_unlock(&g_dap_mutex);
-    }
+    osal_mutex_unlock(&g_dap_mutex);
     return response_size;
-}
-
-uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE])
-{
-    return execute_packet(packet, size, response, false);
-}
-
-uint16_t e528h_dap_execute_wifi(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE])
-{
-    return execute_packet(packet, size, response, true);
 }
 
 static uint8_t hex_digit(char ch)
@@ -310,6 +446,9 @@ static const char *link_state_name(const e528h_sle_status_t *status)
         if (status->connected) {
             return "CONN";
         }
+        if (status->connecting) {
+            return "CONNECTING";
+        }
         if (status->scanning) {
             return "SCAN";
         }
@@ -358,6 +497,105 @@ static void report_peer_status(void)
     uapi_at_report(line);
 }
 
+uint8_t e528h_dap_get_serial_string(char *str)
+{
+    if (str == NULL) {
+        return 0U;
+    }
+    e528h_sle_status_t status;
+    e528h_dap_sle_get_status(&status);
+    bool nonzero = false;
+    for (size_t i = 0; i < sizeof(status.local_addr); i++) {
+        if (status.local_addr[i] != 0U) {
+            nonzero = true;
+            break;
+        }
+    }
+    if (!nonzero) {
+        return 0U;
+    }
+    static const char prefix[] = "NEARDAP-";
+    (void)memcpy(str, prefix, sizeof(prefix) - 1U);
+    format_hex_upper(status.local_addr, sizeof(status.local_addr), str + (sizeof(prefix) - 1U));
+    return (uint8_t)(sizeof(prefix) - 1U + 2U * sizeof(status.local_addr) + 1U);
+}
+
+static at_ret_t scan_read_command(void)
+{
+    e528h_scan_entry_t entries[E528H_SCAN_CACHE_MAX];
+    size_t count = e528h_dap_sle_get_scan_cache(entries, E528H_SCAN_CACHE_MAX);
+    if (count == 0U) {
+        uapi_at_report("+E5SCAN:NONE\r\n");
+        return AT_RET_OK;
+    }
+    for (size_t i = 0; i < count; i++) {
+        char addr_hex[13];
+        char pin_hex[13];
+        format_hex_upper(entries[i].addr, sizeof(entries[i].addr), addr_hex);
+        const char *pin_str = "ANY";
+        if (entries[i].peer_pinned) {
+            format_hex_upper(entries[i].pinned_addr, sizeof(entries[i].pinned_addr), pin_hex);
+            pin_str = pin_hex;
+        }
+        char line[64];
+        (void)snprintf(line, sizeof(line), "+E5SCAN:%s,%d,%s,%u\r\n",
+                       addr_hex, (int)entries[i].rssi, pin_str, (unsigned)entries[i].age_ms);
+        uapi_at_report(line);
+    }
+    return AT_RET_OK;
+}
+
+static at_ret_t execute_at_dap(at_dap_request_t *request)
+{
+    uint16_t size = request->size;
+    uint8_t *packet = request->packet;
+    const e528h_dap_session_t session = { E528H_STREAM_SINK_UART, 0U };
+    uint16_t response_size = request->wireless
+                            ? e528h_dap_sle_exchange(packet, size, g_at_response)
+                            : e528h_dap_execute(packet, size, g_at_response, session, false);
+    char tag_hex[DAP_TAG_HEX_SIZE + 1U];
+    format_hex_upper(request->tag, sizeof(request->tag), tag_hex);
+    if (response_size == 0U) {
+        char error[sizeof("+E5DAPERR:0000,SLE_LINK\r\n")];
+        (void)snprintf(error, sizeof(error), "+E5DAPERR:%s,SLE_LINK\r\n", tag_hex);
+        uapi_at_report_to_single_channel(request->channel, error);
+        return AT_RET_OK;
+    }
+    /* Cap DAP_Info(PacketSize/PacketCount) over legacy ASCII AT so AT clients stay within AT limits. */
+    if (packet[0] == ID_DAP_Info && size == 2U && g_at_response[0] == ID_DAP_Info) {
+        if (packet[1] == DAP_ID_PACKET_SIZE && response_size == 4U && g_at_response[1] == 2U) {
+            g_at_response[2] = (uint8_t)(DAP_AT_MAX_PACKET_SIZE & 0xFFU);
+            g_at_response[3] = (uint8_t)((DAP_AT_MAX_PACKET_SIZE >> 8U) & 0xFFU);
+        } else if (packet[1] == DAP_ID_PACKET_COUNT && response_size == 3U && g_at_response[1] == 1U) {
+            g_at_response[2] = 1U;
+        }
+    }
+    if (response_size > DAP_AT_MAX_PACKET_SIZE) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    size_t prefix_len = sizeof("+E5DAP:") - 1U;
+    (void)memcpy(g_at_line, "+E5DAP:", prefix_len);
+    (void)memcpy(g_at_line + prefix_len, tag_hex, DAP_TAG_HEX_SIZE);
+    size_t offset = prefix_len + DAP_TAG_HEX_SIZE;
+    format_hex_upper(g_at_response, response_size, g_at_line + offset);
+    (void)memcpy(g_at_line + offset + 2U * response_size, "\r\n", sizeof("\r\n"));
+    uapi_at_report_to_single_channel(request->channel, g_at_line);
+    return AT_RET_OK;
+}
+
+static int at_dap_transfer_task(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)osal_sem_down(&g_at_transfer_sem);
+        if (execute_at_dap(&g_at_transfer) != AT_RET_OK) {
+            uapi_at_report_to_single_channel(g_at_transfer.channel, "ERROR\r\n");
+        }
+        g_at_transfer_pending = false;
+    }
+    return 0;
+}
+
 static at_ret_t e528h_dap_command(const void *arg, bool wireless)
 {
     const e528h_dap_args_t *args = arg;
@@ -368,52 +606,34 @@ static at_ret_t e528h_dap_command(const void *arg, bool wireless)
     if (hex_size <= DAP_TAG_HEX_SIZE || hex_size > DAP_MAX_HEX_SIZE || (hex_size & 1U) != 0U) {
         return AT_RET_CMD_PARA_ERROR;
     }
-    uint8_t tag[2];
-    size_t size = (hex_size - DAP_TAG_HEX_SIZE) / 2U;
-    if (!read_hex(args->hex, tag, sizeof(tag)) || !read_hex(args->hex + DAP_TAG_HEX_SIZE, g_at_packet, size)) {
+    at_dap_request_t req = {
+        .size = (uint16_t)((hex_size - DAP_TAG_HEX_SIZE) / 2U),
+        .wireless = wireless,
+        .channel = at_proc_get_current_channel_id(),
+    };
+    if (!read_hex(args->hex, req.tag, sizeof(req.tag)) ||
+        !read_hex(args->hex + DAP_TAG_HEX_SIZE, req.packet, req.size)) {
         return AT_RET_CMD_PARA_ERROR;
     }
-
-    uint16_t response_size;
-    if (wireless) {
-        response_size = e528h_dap_sle_exchange(g_at_packet, size, g_at_response);
-    } else {
-        response_size = e528h_dap_execute(g_at_packet, size, g_at_response);
-    }
-    if (response_size == 0) {
-        char error[] = "+E5DAPERR:0000,SLE_LINK\r\n";
-        for (size_t i = 0; i < DAP_TAG_HEX_SIZE; i++) {
-            error[sizeof("+E5DAPERR:") - 1U + i] = ascii_upper(args->hex[i]);
+    if (req.size == 1U && req.packet[0] == ID_DAP_TransferAbort) {
+        if (wireless) {
+            (void)e528h_dap_sle_send_async(0U, req.packet, req.size);
+        } else {
+            const e528h_dap_session_t session = { E528H_STREAM_SINK_UART, 0U };
+            e528h_dap_abort_transfer(session);
         }
-        uapi_at_report(error);
         return AT_RET_OK;
     }
-    /* Cap DAP_Info(PacketSize/PacketCount) over legacy ASCII AT so AT clients stay within AT limits. */
-    if (g_at_packet[0] == ID_DAP_Info && size == 2U && g_at_response[0] == ID_DAP_Info) {
-        if (g_at_packet[1] == DAP_ID_PACKET_SIZE && response_size == 4U && g_at_response[1] == 2U) {
-            g_at_response[2] = (uint8_t)(DAP_AT_MAX_PACKET_SIZE & 0xFFU);
-            g_at_response[3] = (uint8_t)((DAP_AT_MAX_PACKET_SIZE >> 8U) & 0xFFU);
-        } else if (g_at_packet[1] == DAP_ID_PACKET_COUNT && response_size == 3U && g_at_response[1] == 1U) {
-            g_at_response[2] = 1U;
-        }
-    }
-    if (response_size > DAP_AT_MAX_PACKET_SIZE) {
+    if (g_at_transfer_pending) {
         return AT_RET_CMD_PARA_ERROR;
     }
-
-    static const char alphabet[] = "0123456789ABCDEF";
-    size_t offset = sizeof("+E5DAP:") - 1U;
-    (void)memcpy(g_at_line, "+E5DAP:", offset);
-    for (size_t i = 0; i < DAP_TAG_HEX_SIZE; i++) {
-        g_at_line[offset++] = ascii_upper(args->hex[i]);
+    if (g_at_transfer_ready && (req.packet[0] == ID_DAP_Transfer || req.packet[0] == ID_DAP_TransferBlock)) {
+        g_at_transfer = req;
+        g_at_transfer_pending = true;
+        osal_sem_up(&g_at_transfer_sem);
+        return AT_RET_OK;
     }
-    for (uint16_t i = 0; i < response_size; i++) {
-        g_at_line[offset++] = alphabet[g_at_response[i] >> 4U];
-        g_at_line[offset++] = alphabet[g_at_response[i] & 15U];
-    }
-    (void)memcpy(g_at_line + offset, "\r\n", sizeof("\r\n"));
-    uapi_at_report(g_at_line);
-    return AT_RET_OK;
+    return execute_at_dap(&req);
 }
 
 static at_ret_t wired_command(const void *arg)
@@ -564,7 +784,7 @@ static at_ret_t bin_read_command(void)
 
 static at_ret_t bin_enter_with_baud(uint32_t baudrate)
 {
-    if (!e528h_dap_bin_schedule_enter(baudrate)) {
+    if (g_at_transfer_pending || !e528h_dap_bin_schedule_enter(baudrate)) {
         return AT_RET_CMD_PARA_ERROR;
     }
     char line[48];
@@ -707,6 +927,11 @@ static const at_cmd_entry_t g_dap_commands[] = {
         .set = wifi_set_command,
         .read = wifi_read_command,
     },
+    {
+        .name = "E5SCAN",
+        .cmd_id = DAP_SCAN_AT_COMMAND_ID,
+        .read = scan_read_command,
+    },
 };
 
 static void e528h_dap_entry(void)
@@ -714,7 +939,19 @@ static void e528h_dap_entry(void)
     if (osal_mutex_init(&g_dap_mutex) == OSAL_SUCCESS) {
         g_dap_mutex_ready = true;
     }
-    e528h_dap_reset_local_port();
+    DAP_Setup();
+    if (osal_sem_init(&g_at_transfer_sem, 0) == OSAL_SUCCESS) {
+        osal_kthread_lock();
+        osal_task *task = osal_kthread_create(at_dap_transfer_task, NULL, "E528hDapAt", 0x1000);
+        if (task != NULL) {
+            osal_kthread_set_priority(task, 19);
+            osal_kfree(task);
+            g_at_transfer_ready = true;
+        } else {
+            osal_sem_destroy(&g_at_transfer_sem);
+        }
+        osal_kthread_unlock();
+    }
     if (g_dap_mutex_ready) {
         e528h_dap_wifi_start();
     }
@@ -722,8 +959,10 @@ static void e528h_dap_entry(void)
                                   sizeof(e528h_wifi_args_t)) == 0) {
         osal_printk("E528H Near-DAP unified ready: SWDIO RX1, SWCLK IO12, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);
     }
+    e528h_dap_stream_start_tasks();
     e528h_dap_bin_start();
     e528h_dap_sle_start();
+    e528h_dap_led_start();
 }
 
 app_run(e528h_dap_entry);

@@ -1,33 +1,63 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (c) 2026 Near-DAP Contributors
 
-"""Pipelined OpenOCD CMSIS-DAP TCP bridge with single-client mutual exclusion."""
+"""Pipelined OpenOCD CMSIS-DAP TCP bridge with autonomous high-speed streaming support."""
 
 from __future__ import annotations
 
+import collections
 import queue
 import socket
 import struct
 import sys
 import threading
-from typing import Optional, Tuple
+import time
+from typing import Deque, Optional, Tuple
 
-from .backends import DapBackend, PipelinedOp
-from .constants import TCP_REQ_TYPE, TCP_RSP_TYPE, TCP_SIGNATURE
+from .backends import DapBackend, DapSession, PipelinedOp, _CompletedOp
+from .constants import (
+    DAP_PRODUCT_FW_VERSION,
+    STREAM_START_RSP_SIZE,
+    STREAM_STATS_RSP_SIZE,
+    STREAM_STATUS_OK,
+    STREAM_STATUS_BUSY,
+    STREAM_STATUS_PARAM_ERR,
+    STREAM_STATUS_STOP_TIMEOUT,
+    STREAM_SUBCMD_START,
+    STREAM_SUBCMD_STATS,
+    STREAM_SUBCMD_STOP,
+    TCP_REQ_TYPE,
+    TCP_RSP_TYPE,
+    TCP_SIGNATURE,
+    TCP_STREAM_CTRL_REQ_TYPE,
+    TCP_STREAM_CTRL_RSP_TYPE,
+    TCP_STREAM_DATA_TYPE,
+)
 from .protocol import recv_exact
 
 
+def _stream_error_rsp(subcmd: int, status: int = STREAM_STATUS_PARAM_ERR) -> bytes:
+    if subcmd == STREAM_SUBCMD_START:
+        return bytes([subcmd & 0xFF, status & 0xFF]) + b"\x00" * (STREAM_START_RSP_SIZE - 2)
+    if subcmd in (STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS):
+        return bytes([subcmd & 0xFF, status & 0xFF]) + b"\x00" * (STREAM_STATS_RSP_SIZE - 2)
+    return bytes([subcmd & 0xFF, status & 0xFF])
+
+
 class OpenOcdTcpBridge:
-    """Serves OpenOCD's CMSIS-DAP TCP backend protocol with in-order async pipelining.
+    """Serves OpenOCD CMSIS-DAP TCP (types 1/2) and Near-DAP autonomous streaming (types 3/4/5).
 
     Only one TCP debug client is served at a time so stateful SWD sequences
-    cannot be interleaved by a concurrent connection.
+    cannot be interleaved by a concurrent connection. Standard OpenOCD clients
+    using only ``TCP_REQ_TYPE`` (1) receive ``TCP_RSP_TYPE`` (2) with
+    ``DAP_Info(PacketCount)`` capped to 1 and never see unsolicited stream frames.
     """
 
     def __init__(self, host: str, port: int, backend: DapBackend, verbose: bool = False) -> None:
         self.backend = backend
         self.verbose = verbose
-        self._client_lock = threading.Lock()
+        self._state_cond = threading.Condition()
+        self._client_state = "idle"  # "idle" | "active" | "closing"
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -37,36 +67,128 @@ class OpenOcdTcpBridge:
         self.bound_port = self._sock.getsockname()[1]
 
     def _handle_client(self, conn: socket.socket) -> None:
-        if not self._client_lock.acquire(blocking=False):
-            if self.verbose:
-                print("[TCP] Rejecting concurrent OpenOCD TCP client while a session is active.", file=sys.stderr)
-            try:
-                conn.close()
-            except OSError:
-                pass
-            return
+        with self._state_cond:
+            if self._client_state == "closing":
+                deadline = time.monotonic() + 1.0
+                while self._client_state == "closing" and not self._stop.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    self._state_cond.wait(timeout=remaining)
+            if self._client_state != "idle":
+                if self.verbose:
+                    print("[TCP] Rejecting concurrent OpenOCD TCP client while a session is active.", file=sys.stderr)
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+                return
+            self._client_state = "active"
 
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         max_len = self.backend.packet_size
-        out_q: "queue.Queue[Optional[Tuple[PipelinedOp, bool]]]" = queue.Queue()
+        send_lock = threading.Lock()
+        out_q: "queue.Queue[Optional[Tuple[PipelinedOp, bool]]]" = queue.Queue(maxsize=2 * self.backend.packet_count)
         client_closed = threading.Event()
-        handled_any = False
+        target = DapSession(self.backend)
 
-        def writer_loop() -> None:
+        stream_cond = threading.Condition()
+        stream_q: Deque[Tuple[int, bytes]] = collections.deque()
+        stream_max_queue = 512
+        stream_gate = False
+        stream_stop_flag = False
+        stream_in_flight = False
+        stream_writer: Optional[threading.Thread] = None
+        stream_callback_attached = False
+        stream_active = False
+        stream_start_requested = False
+        stream_session_id: Optional[int] = None
+
+        def stop_io() -> None:
+            client_closed.set()
+            try:
+                conn.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+        def send_tcp_frame(pkt_type: int, payload: bytes, flags: int = 0) -> None:
+            out = struct.pack("<IHBB", TCP_SIGNATURE, len(payload), pkt_type, flags & 0xFF) + payload
+            with send_lock:
+                conn.sendall(out)
+
+        def on_stream_data(seq: int, payload: bytes, _rx_ns: int) -> None:
+            with stream_cond:
+                if stream_stop_flag or len(payload) < 4:
+                    return
+                if stream_session_id is not None and struct.unpack_from("<H", payload, 2)[0] != stream_session_id:
+                    return
+                if len(stream_q) >= stream_max_queue:
+                    stream_q.popleft()
+                stream_q.append((seq & 0xFF, payload))
+                if stream_gate:
+                    stream_cond.notify()
+
+        def stream_writer_loop() -> None:
+            nonlocal stream_in_flight
             try:
                 while True:
-                    item = out_q.get()
+                    with stream_cond:
+                        while not stream_stop_flag and (not stream_gate or not stream_q):
+                            stream_cond.wait(timeout=0.1)
+                        if stream_stop_flag:
+                            break
+                        seq_byte, payload = stream_q.popleft()
+                        stream_in_flight = True
+                    try:
+                        send_tcp_frame(TCP_STREAM_DATA_TYPE, payload, flags=seq_byte)
+                    finally:
+                        with stream_cond:
+                            stream_in_flight = False
+                            if not stream_q:
+                                stream_cond.notify_all()
+            except OSError:
+                stop_io()
+                with stream_cond:
+                    stream_in_flight = False
+                    stream_cond.notify_all()
+
+        def ensure_stream_writer() -> None:
+            nonlocal stream_writer
+            if stream_writer is None:
+                stream_writer = threading.Thread(target=stream_writer_loop, name="near-dap-tcp-stream-tx", daemon=True)
+                stream_writer.start()
+
+        def detach_stream_callback() -> None:
+            nonlocal stream_callback_attached, stream_gate, stream_session_id
+            if stream_callback_attached:
+                self.backend.set_stream_callback(None)
+                stream_callback_attached = False
+            with stream_cond:
+                stream_gate = False
+                stream_session_id = None
+                stream_q.clear()
+                stream_cond.notify_all()
+
+        def writer_loop() -> None:
+            while True:
+                item = out_q.get()
+                try:
                     if item is None:
                         break
                     op, is_pkt_count_query = item
                     rsp = op.result()
+                    if client_closed.is_set():
+                        continue
                     # OpenOCD's cmsis_dap_tcp backend breaks on non-blocking peek_socket when packet_count > 1.
                     if is_pkt_count_query and len(rsp) >= 3 and rsp[0] == 0x00 and rsp[1] == 0x01 and rsp[2] > 1:
                         rsp = bytes([0x00, 0x01, 1]) + rsp[3:]
-                    out = struct.pack("<IHBB", TCP_SIGNATURE, len(rsp), TCP_RSP_TYPE, 0) + rsp
-                    conn.sendall(out)
-            except OSError:
-                client_closed.set()
+                    send_tcp_frame(TCP_RSP_TYPE, rsp)
+                except Exception as exc:
+                    if self.verbose:
+                        print(f"[TCP] DAP exchange failed: {exc}", file=sys.stderr)
+                    stop_io()
+                finally:
+                    out_q.task_done()
 
         writer = threading.Thread(target=writer_loop, name="near-dap-tcp-tx", daemon=True)
         writer.start()
@@ -75,28 +197,129 @@ class OpenOcdTcpBridge:
                 hdr = recv_exact(conn, 8)
                 if hdr is None:
                     break
-                sig, length, pkt_type, _rsv = struct.unpack("<IHBB", hdr)
-                if sig != TCP_SIGNATURE or pkt_type != TCP_REQ_TYPE or length < 1 or length > max_len:
+                sig, length, pkt_type, rsv = struct.unpack("<IHBB", hdr)
+                if (
+                    sig != TCP_SIGNATURE
+                    or pkt_type not in (TCP_REQ_TYPE, TCP_STREAM_CTRL_REQ_TYPE)
+                    or rsv != 0
+                    or length < 1
+                    or length > max_len
+                ):
                     break
                 req = recv_exact(conn, length)
                 if req is None:
                     break
-                handled_any = True
+                if pkt_type == TCP_STREAM_CTRL_REQ_TYPE:
+                    out_q.join()
+                    if client_closed.is_set():
+                        break
+                    subcmd = req[0]
+                    if not self.backend.supports_stream:
+                        send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, _stream_error_rsp(subcmd, STREAM_STATUS_PARAM_ERR))
+                        continue
+                    if subcmd == STREAM_SUBCMD_START:
+                        if stream_active or not target.claim_target():
+                            send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, _stream_error_rsp(subcmd, STREAM_STATUS_BUSY))
+                            continue
+                        ensure_stream_writer()
+                        with stream_cond:
+                            stream_gate = False
+                            stream_q.clear()
+                        self.backend.set_stream_callback(on_stream_data)
+                        stream_callback_attached = True
+                        stream_start_requested = True
+                        try:
+                            rsp = self.backend.stream_ctrl_raw(req, timeout_s=3.0)
+                        except Exception as exc:
+                            if self.verbose:
+                                print(f"[TCP] Stream start error: {exc}", file=sys.stderr)
+                            detach_stream_callback()
+                            send_tcp_frame(
+                                TCP_STREAM_CTRL_RSP_TYPE, _stream_error_rsp(subcmd, STREAM_STATUS_PARAM_ERR)
+                            )
+                            continue
+                        if len(rsp) >= STREAM_START_RSP_SIZE and rsp[1] == STREAM_STATUS_OK:
+                            stream_active = True
+                        send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, rsp)
+                        if stream_active:
+                            with stream_cond:
+                                stream_session_id = struct.unpack_from("<H", rsp, 8)[0]
+                                stream_q = collections.deque(
+                                    item for item in stream_q if struct.unpack_from("<H", item[1], 2)[0] == stream_session_id
+                                )
+                                stream_gate = True
+                                stream_cond.notify_all()
+                        else:
+                            detach_stream_callback()
+                    elif subcmd == STREAM_SUBCMD_STOP:
+                        if not target.claim_target():
+                            send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, _stream_error_rsp(subcmd, STREAM_STATUS_BUSY))
+                            continue
+                        try:
+                            rsp = self.backend.stream_ctrl_raw(req, timeout_s=3.0)
+                        except Exception as exc:
+                            if self.verbose:
+                                print(f"[TCP] Stream stop error: {exc}", file=sys.stderr)
+                            rsp = _stream_error_rsp(subcmd, STREAM_STATUS_PARAM_ERR)
+                        # Wait briefly for any batches queued before STOP reply (including FINAL) to flush.
+                        drain_deadline = time.monotonic() + 0.8
+                        with stream_cond:
+                            while (stream_q or stream_in_flight) and not client_closed.is_set():
+                                remaining = drain_deadline - time.monotonic()
+                                if remaining <= 0:
+                                    break
+                                stream_cond.wait(timeout=remaining)
+                            drained = not stream_q and not stream_in_flight
+                        if not drained and len(rsp) >= 2 and rsp[1] == STREAM_STATUS_OK:
+                            rsp = rsp[:1] + bytes([STREAM_STATUS_STOP_TIMEOUT]) + rsp[2:]
+                        send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, rsp)
+                        if len(rsp) >= 2 and rsp[1] == STREAM_STATUS_OK:
+                            stream_active = False
+                            detach_stream_callback()
+                    else:
+                        try:
+                            rsp = self.backend.stream_ctrl_raw(req, timeout_s=2.0)
+                        except Exception as exc:
+                            if self.verbose:
+                                print(f"[TCP] Stream ctrl error: {exc}", file=sys.stderr)
+                            rsp = _stream_error_rsp(subcmd, STREAM_STATUS_PARAM_ERR)
+                        send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, rsp)
+                    continue
+
+                if stream_callback_attached and not stream_active:
+                    detach_stream_callback()
                 is_pkt_count_query = len(req) >= 2 and req[0] == 0x00 and req[1] == 0xFE
-                op = self.backend.submit_async(req)
-                out_q.put((op, is_pkt_count_query))
+                if req[:2] == b"\x00\x09":
+                    op = _CompletedOp(bytes([0x00, len(DAP_PRODUCT_FW_VERSION)]) + DAP_PRODUCT_FW_VERSION)
+                else:
+                    op = target.submit(req)
+                if req[0] != 0x07:  # DAP_TransferAbort has no response.
+                    out_q.put((op, is_pkt_count_query))
         except (OSError, EOFError):
             pass
         finally:
+            with self._state_cond:
+                self._client_state = "closing"
+            stop_io()
+            if stream_callback_attached:
+                detach_stream_callback()
+            with stream_cond:
+                stream_stop_flag = True
+                stream_cond.notify_all()
+            if stream_writer is not None:
+                stream_writer.join()
             out_q.put(None)
-            writer.join(timeout=1.5)
+            writer.join()
             try:
                 conn.close()
             except OSError:
                 pass
-            if handled_any:
-                self.backend.disconnect_target()
-            self._client_lock.release()
+            try:
+                target.close(stop_stream=stream_start_requested)
+            finally:
+                with self._state_cond:
+                    self._client_state = "idle"
+                    self._state_cond.notify_all()
 
     def serve_forever(self) -> None:
         while not self._stop.is_set():

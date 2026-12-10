@@ -9,11 +9,11 @@ Near-DAP is a **hardware debugging probe** intended for use on **local loopback 
    - The USB/IP protocol carries **no authentication or encryption**. **Do not** pass `--usbip-host 0.0.0.0` on an untrusted network — any host that can reach port `3240` can attach the virtual CMSIS-DAP probe and gain full SWD read/write/halt control over the connected target MCU.
 2. **Wi-Fi CMSIS-DAP TCP Mode (`AT+E5WIFI=...`)**
    - Uses **plaintext TCP** on port `4441` protected by a single-client IPv4 allowlist (`-ClientIPv4`) over a 2.4 GHz WPA2-PSK LAN.
-   - Wi-Fi credentials are stored **only in volatile RAM** (never persisted to flash) and are cleared on disconnect/stop (`AT+E5WIFI`) or power cycle.
+   - Near-DAP keeps its Wi-Fi credentials in RAM. `AT+E5WIFI` clears the application's saved key immediately, and its worker clears its temporary copy when the active configuration finishes. The vendor SDK retains an association configuration in RAM after station shutdown. Power-cycle the probe to clear volatile copies, including the SDK's.
    - Use only on a trusted LAN, or tunnel through an authenticated SSH jump host.
 3. **SLE (NearLink) Wireless Mode**
-   - The SSAP transport property requires link-layer encryption (`SSAP_PERMISSION_ENCRYPTION_NEED`), using SLE Just Works pairing by default.
-   - By default (`AT+E5PEER=ANY`), a `HOST` board automatically connects to the first nearby Near-DAP `TARGET` advertising the service UUID. In shared labs or offices with multiple probes, pin the exact target MAC with `AT+E5PEER=<12HEX>,SAVE` and rotate pairings via `AT+E5ROLE=UNPAIR` when reassigning boards.
+   - The SSAP transport property requires link-layer encryption (`SSAP_PERMISSION_ENCRYPTION_NEED`), using SLE Just Works pairing by default; restored bonds explicitly re-enable link encryption before accepting DAP traffic.
+   - By default (`AT+E5PEER=ANY`), a `HOST` board automatically connects to the first available unpinned Near-DAP `TARGET` advertising the service UUID. In shared labs or offices with three or more probes, configure **mutual pinning** on both boards (`AT+E5PEER=<TARGET_MAC>,SAVE` on `HOST` and `AT+E5PEER=<HOST_MAC>,SAVE` on `TARGET`, or `--peer` / `-Peer` with `-PeerSave`), and rotate pairings via `AT+E5ROLE=UNPAIR` (or `--unpair`) when reassigning boards.
 
 ## Reporting a Vulnerability
 

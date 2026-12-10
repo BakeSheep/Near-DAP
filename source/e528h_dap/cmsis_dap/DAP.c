@@ -22,6 +22,7 @@
  *
  * Project:      CMSIS-DAP Source
  * Title:        DAP.c CMSIS-DAP Commands
+ * Modified in 2026 by Near-DAP Contributors to support asynchronous SWD aborts.
  *
  *---------------------------------------------------------------------------*/
 
@@ -704,8 +705,6 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
   response_head  = response;
   response      += 2;
 
-  DAP_TransferAbort = 0U;
-
   post_read   = 0U;
   check_write = 0U;
 
@@ -713,7 +712,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
 
   request_count = *request++;
 
-  while (request_count != 0) {
+  while ((request_count != 0U) && !DAP_TransferAbort) {
     request_count--;
     request_value = *request++;
     if ((request_value & DAP_TRANSFER_RnW) != 0U) {
@@ -919,6 +918,9 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
         response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
       } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
       if (response_value != DAP_TRANSFER_OK) {
+        if (DAP_TransferAbort) {
+          response_count--;
+        }
         goto end;
       }
       // Store previous data
@@ -1307,14 +1309,12 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
   response_head  = response;
   response      += 3;
 
-  DAP_TransferAbort = 0U;
-
   request++;            // Ignore DAP index
 
   request_count = (uint32_t)(*(request+0) << 0) |
                   (uint32_t)(*(request+1) << 8);
   request += 2;
-  if (request_count == 0U) {
+  if ((request_count == 0U) || DAP_TransferAbort) {
     goto end;
   }
 
@@ -1331,7 +1331,8 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
         goto end;
       }
     }
-    while (request_count--) {
+    while ((request_count != 0U) && !DAP_TransferAbort) {
+      request_count--;
       // Read DP/AP register
       if ((request_count == 0U) && ((request_value & DAP_TRANSFER_APnDP) != 0U)) {
         // Last AP read
@@ -1353,7 +1354,8 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
     }
   } else {
     // Write register block
-    while (request_count--) {
+    while ((request_count != 0U) && !DAP_TransferAbort) {
+      request_count--;
       // Load data
       data = (uint32_t)(*(request+0) <<  0) |
              (uint32_t)(*(request+1) <<  8) |
@@ -1370,11 +1372,13 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
       }
       response_count++;
     }
-    // Check last write
-    retry = DAP_Data.transfer.retry_count;
-    do {
-      response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
-    } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+    if (response_count != 0U) {
+      // Check last write
+      retry = DAP_Data.transfer.retry_count;
+      do {
+        response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
+      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+    }
   }
 
 end:

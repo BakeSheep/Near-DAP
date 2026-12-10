@@ -29,6 +29,15 @@ param(
     [string]$SleInterval = '',
 
     [Parameter(ParameterSetName = 'Serial')]
+    [string]$Peer = '',
+
+    [Parameter(ParameterSetName = 'Serial')]
+    [switch]$PeerSave,
+
+    [Parameter(ParameterSetName = 'Serial')]
+    [switch]$Unpair,
+
+    [Parameter(ParameterSetName = 'Serial')]
     [switch]$Wired,
 
     [ValidateRange(1, 65535)]
@@ -50,24 +59,32 @@ $ErrorActionPreference = 'Stop'
 
 function Resolve-PythonPath([string]$Explicit) {
     if ($Explicit) {
-        return (Get-Command $Explicit -CommandType Application).Source
+        return (Get-Command $Explicit -CommandType Application | Select-Object -First 1).Source
     }
-    $cmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue
+    $cmd = Get-Command python -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return $cmd.Source }
-    foreach ($candidate in @(
-        (if ($env:HISPARK_TOOL_PATH) { Join-Path $env:HISPARK_TOOL_PATH 'tools\python\python.exe' }),
+    $candidates = @(
         (Join-Path $env:ProgramFiles 'HiSparkStudioTools\tools\python\python.exe'),
         (Join-Path $env:LOCALAPPDATA 'HiSparkStudioTools\tools\python\python.exe')
-    )) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+    )
+    if ($env:HISPARK_TOOL_PATH) {
+        $candidates = @(Join-Path $env:HISPARK_TOOL_PATH 'tools\python\python.exe') + $candidates
+    }
+    foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return $candidate
         }
     }
     throw 'Python 3 was not found in PATH or HiSparkStudioTools.'
 }
 
+function ConvertTo-WindowsProcessArgument([string]$Value) {
+    # Python uses the Windows C runtime argv rules. Double backslashes before quotes and the closing quote.
+    '"' + (($Value -replace '(\\*)"', '$1$1\"') -replace '(\\+)$', '$1$1') + '"'
+}
+
 function Resolve-UsbipExe {
-    $cmd = Get-Command usbip.exe -CommandType Application -ErrorAction SilentlyContinue
+    $cmd = Get-Command usbip.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($cmd) { return $cmd.Source }
     foreach ($candidate in @(
         'C:\Program Files\USBip\usbip.exe',
@@ -98,6 +115,9 @@ if ($PSCmdlet.ParameterSetName -eq 'Wifi') {
     $effectiveHighBaud = if ($Wired -and -not $PSBoundParameters.ContainsKey('HighBaud')) { 2000000 } else { $HighBaud }
     $pyArgs += @('--port', $Port, '--high-baud', "$effectiveHighBaud")
     if ($SleInterval) { $pyArgs += @('--sle-interval', $SleInterval) }
+    if ($Peer) { $pyArgs += @('--peer', $Peer) }
+    if ($PeerSave) { $pyArgs += '--peer-save' }
+    if ($Unpair) { $pyArgs += '--unpair' }
     if ($Wired) { $pyArgs += '--wired' }
 }
 if ($VerboseLog) { $pyArgs += '--verbose' }
@@ -112,7 +132,11 @@ if ($NoAttach -or -not $usbipExe) {
     exit $LASTEXITCODE
 }
 
-$serverProc = Start-Process -FilePath $pythonPath -ArgumentList $pyArgs -NoNewWindow -PassThru
+$startInfo = New-Object System.Diagnostics.ProcessStartInfo
+$startInfo.FileName = $pythonPath
+$startInfo.UseShellExecute = $false
+$startInfo.Arguments = ($pyArgs | ForEach-Object { ConvertTo-WindowsProcessArgument $_ }) -join ' '
+$serverProc = [System.Diagnostics.Process]::Start($startInfo)
 $attachedPort = $null
 try {
     # Wait until USB/IP TCP listener is accepting connections

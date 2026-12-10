@@ -34,9 +34,10 @@ flowchart LR
 
 - **单一固件，自动识别角色**：两块 E528H-WS63 烧录同一份 `e528h-near-dap.fwpkg`。上电默认作为 `TARGET` 广播等待连接；电脑端工具连接后自动将电脑侧板卡切换为 `HOST` 扫描配对。也支持通过 AT 命令将角色或指定对端 MAC 持久化写入 WS63 NV（`0x5280`）。
 - **极致无线吞吐与采样性能**：
-  - 电脑端采用 Win32 `FILE_FLAG_OVERLAPPED` 全双工异步串口 I/O，自动经 `AT+E5BIN=921600` 升级为无回显二进制帧协议（`CRC-16/CCITT`、25 ms 截断重同步、8 槽 `(type, seq)` 幂等缓存、Go-Back-N 严格保序，退出自动恢复 115200 AT，并兼容旧版 115200 AT 64B 模式）。
+  - 电脑端采用 Win32 `FILE_FLAG_OVERLAPPED` 全双工异步串口 I/O，自动经 `AT+E5BIN=921600`（推流基准默认 `2000000`）升级为无回显二进制帧协议（`CRC-16/CCITT`、25 ms 截断重同步、8 槽 `(type, seq)` 幂等缓存、Go-Back-N 严格保序，退出自动恢复 115200 AT，并兼容旧版 115200 AT 64B 模式）。
   - 星闪侧自动协商 `MTU 1500`、`DLE 1500`、`4M PHY / MCS 10`、`1.50 ms`（`0x0C`）零休眠间隔及硬件 TX Credit 流控。
-  - CMSIS-DAP 扩展至 **`512 B × 6` 流水线**，在 STM32H750 上无线实测变量采样最高 **`627 Hz`**（USB/IP v2 **`618 Hz`**），508 B 连续块读 **`81.99 KiB/s`**，504 B 连续块写 **`78.41 KiB/s`**。
+  - CMSIS-DAP 扩展至 **`512 B × 6` 流水线**，在 STM32H750 上无线实测变量轮询最高 **`627 Hz`**（USB/IP v2 **`618 Hz`**），508 B 连续块读 **`81.99 KiB/s`**，504 B 连续块写 **`78.41 KiB/s`**。
+  - **板端自主定时采样 + 批量单向推流（SLE 无线 / Wi-Fi / 有线统一后端）**：PC 仅需下发一次变量地址列表（最多 **32** 个变量）与采样率，目标端 WS63 通过独立硬件定时器 `TIMER_2`（自动读取 24/40 MHz TCXO 时钟）在 SRAM 中直接高速本地 SWD 采样（单变量仅 **13–17 µs**，零往返开销），攒满带微秒时间戳的 `1200–1360 B` 批量大帧后经 **SLE 4M + 2M UART**、**Wi-Fi TCP (`:4441`)** 或 **有线直连 2M UART（`BIN_CMD_STREAM_CTRL_WIRED` / 本地双模 TCP 桥 `127.0.0.1:4441`）** 单向连续推流；同时保持标准 OpenOCD（USB/IP v2/v1、TCP `:4441` 与传统 115200 AT）完全兼容（可使用 `python .\tools\benchmark_stream.py --port COMx [--wired]` 或 `--tcp-host 127.0.0.1 --tcp-port 4441` 复现基准）。
 - **无硬件 USB 外设也能枚举为标准 USB CMSIS-DAP**：WS63 芯片本身不含 USB 控制器，E528H 的 Type-C 仅连接 CH330N 串口芯片。`near-dap` 通过纯 Python 标准库实现本地 USB/IP 服务端，暴露 **CMSIS-DAP v2 High-Speed 512 B WinUSB**（含 Microsoft OS 2.0/1.0 描述符，Windows 免驱加载 WinUSB）或 **CMSIS-DAP v1 64 B HID**，让 Keil MDK、标准 OpenOCD、pyOCD、probe-rs、EmberProbe 等直接枚举。
 - **单板 Wi-Fi DAP 模式**：单块目标端 E528H-WS63 可通过 2.4 GHz WPA2-PSK 接入可信局域网（凭据仅存 RAM、单 IPv4 白名单、板端 HMAC/DMAC 低延迟发包优化），既可由 OpenOCD TCP 直连，也可经 `start_virtual_dap.ps1 -WifiHost` 映射为本机虚拟 USB CMSIS-DAP v2 设备。
 
@@ -75,6 +76,12 @@ flowchart LR
 | `RX1`（`GPIO16`） | `SWDIO` |
 | `GND` | `GND` |
 
+USB-C 接口朝下时，图中标注的是右侧从上往下第 5 至第 7 个孔，`GND` 紧邻 `IO12` 上方。
+
+![E528H-WS63 正面俯视图，右侧标出了 GND、SWCLK（IO12）和 SWDIO（RX1）](docs/images/e528h-ws63-swd-pinout.png)
+
+`RX1` 下方的 `TX1` 请留空。Near-DAP 应用固件将 `TX1` 设为高阻输入，并关闭经排针输出的 UART1 日志。板卡断电时，外部电压仍可能经 `TX1` 倒灌。
+
 > 目标端 E528H 与目标 MCU 分别独立供电，SWD 为 3.3 V 电平。此三线接法不含 `NRST`（OpenOCD 配置为 `reset_config none`）。每块板根据 WS63 eFuse Die-ID 自动生成唯一 SLE 地址。
 
 ---
@@ -89,9 +96,31 @@ flowchart LR
 3. 点击 `Connect` 后按一下板载 `RST` 键，等待出现 `All images burn successfully`；
 4. 烧录完成后关闭 BurnTool 释放串口。
 
+### 网页烧录（GitHub Pages）
+
+在桌面版 Chrome 或 Edge 打开本仓库的 GitHub Pages 网站。选择发布版或本地的 `e528h-near-dap.fwpkg`，点击「选择串口并烧录」，选中开发板的 USB-SERIAL 串口。页面识别到正在运行的 Near-DAP 时会尝试软件复位。页面提示等待下载模式时，保持页面在前台并按一下板载 `RST`。网页烧录适用于已有兼容启动分区的 E528H-WS63。空片或整片擦除后的板子需先用官方工具恢复匹配的完整固件。
+
+网页以 `115200` 完成握手并加载 LoaderBoot，再从 `2000000` 开始探测应用固件的烧录速率。验证失败时会降档。重开串口若使开发板复位，页面会重新加载 LoaderBoot，以 `115200` 完成烧录。进度区会显示实际使用的波特率。
+
+维护者可在 GitHub 仓库的 **Settings → Pages** 将发布来源设为 **GitHub Actions**，然后从默认分支运行 **Deploy Near-DAP Web Flasher**。工作流会从最新的正式 Release 取 `e528h-near-dap.fwpkg`，用同一 Release 的 `SHA256SUMS.txt` 校验后随网页部署。正式 Release 发布时会触发刷新。没有齐全的发布附件时，页面仍支持本地文件。
+
+Windows 上可通过本机烧录页在串口保持打开时切换波特率，避免部分 USB 串口在浏览器重开串口时触发板载复位。请在仓库根目录运行以下命令，把 `COM17` 换成开发板对应的串口，然后打开 [本机烧录页](http://127.0.0.1:8000/)。
+
+```powershell
+python .\tools\serve_web_flasher.py --serial-port COM17
+```
+
 ---
 
 ## 使用方式
+
+同一块板的 SWD 会话按**有线 > 星闪 > Wi-Fi**分配。高优先级会话接管时，固件等当前 SWD 命令结束，或先停止低优先级推流，再重新配置 SWD。原会话恢复使用时需要重新连接或启动采样。AT 查询、串口 `PING` 和 `DAP_Info` 可用于查看状态。有线模式以串口上的本地 SWD 请求为准，Type-C 供电本身不占用 SWD。
+
+| 板载 WS2812 | 绿色 | 蓝色 | 琥珀色 |
+| --- | --- | --- | --- |
+| 当前模式 | 有线 | 星闪 | Wi-Fi |
+
+空闲时常亮，无可用会话或无线链路时熄灭。普通 CMSIS-DAP 读写约 1 Hz 慢闪，支持后端标记的 EmberProbe 或板端自主采样约 4 Hz 快闪。
 
 ### 方式一：Windows 端枚举为标准 USB CMSIS-DAP（推荐）
 
@@ -126,10 +155,11 @@ openocd -f .\tools\e528h-cmsis-dap-usb.cfg -f target/stm32h7x.cfg
 
 常用参数：
 - 旧版工具仅支持 CMSIS-DAP v1（HID 64B）：`.\tools\start_virtual_dap.ps1 -Port COMx -Protocol hid`
-- 单板有线 SWD 模式（默认 2 Mbps）：`.\tools\start_virtual_dap.ps1 -Port COMx -Wired`
-- 自定义高速波特率与星闪连接间隔（`0x0C` = `1.50 ms`，`0x10` = `2.00 ms`，`-HighBaud 0` 回退 115200 AT）：
+- 单板有线 SWD 模式（默认 2 Mbps，同时支持 OpenOCD USB/IP + TCP 采样与本地 `127.0.0.1:4441` 高速自主流采样）：`.\tools\start_virtual_dap.ps1 -Port COMx -Wired`
+- 有线直连高速自主流基准测试：`python .\tools\benchmark_stream.py --port COMx --wired`（或通过已启动的本地桥接：`python .\tools\benchmark_stream.py --tcp-host 127.0.0.1 --tcp-port 4441`）
+- 自定义高速波特率、星闪连接间隔与固定对端 MAC（`0x0C` = `1.50 ms`，`0x10` = `2.00 ms`，`-HighBaud 0` 回退 115200 AT）：
   ```powershell
-  .\tools\start_virtual_dap.ps1 -Port COMx -HighBaud 921600 -SleInterval 0x0C
+  .\tools\start_virtual_dap.ps1 -Port COMx -HighBaud 921600 -SleInterval 0x0C -Peer <目标板MAC> -PeerSave
   ```
 - 按 `Ctrl+C` 退出时会自动 `usbip detach`、恢复板端 115200 AT 模式并释放目标 SWD 引脚。
 
@@ -157,7 +187,7 @@ $probe
   openocd -f .\tools\e528h-cmsis-dap-tcp.cfg -c "cmsis-dap tcp host $($probe.IPv4)" -f target/stm32h7x.cfg
   ```
 
-查询状态或停止 Wi-Fi DAP（同时清空内存中的 Wi-Fi 凭据）：
+可查询 Wi-Fi DAP 状态或停止服务。停止命令会清除 Near-DAP 的已配置密钥，其他内存副本的保留时间见 [SECURITY.md](SECURITY.md)。
 
 ```powershell
 .\tools\configure_wifi_dap.ps1 -Port COMx -Action Status
@@ -177,6 +207,8 @@ python .\tools\benchmark_dap.py --host $probe.IPv4 --swd-khz 1000 --samples 200 
 
 ### 方式三：角色管理与传统 OpenOCD TCP 桥接
 
+三块及以上板卡共用星闪环境时，先分别用 `-RoleAction Status`（`AT+E5ROLE?`）读取主机板与目标板的 `LOCAL_MAC`，再在**两端双向固定对端 MAC**：主机板绑定目标板 MAC，目标板绑定主机板 MAC。已绑定的目标板会在广播中携带允许的主机提示并拒绝其他主机连入；同时主机端支持 `-RoleAction Scan`（`AT+E5SCAN?`）查看附近可见目标板。
+
 ```powershell
 # 查看当前启动模式、运行角色、星闪状态与本机/对端 MAC
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Status
@@ -185,6 +217,15 @@ python .\tools\benchmark_dap.py --host $probe.IPv4 --swd-khz 1000 --samples 200 
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction HostSave
 .\tools\dap_bridge.ps1 -Port COMy -RoleAction TargetSave
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction AutoSave
+
+# 多板环境双向绑定（HOST <-> TARGET）
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerSet -Peer <目标板MAC> -PeerSave
+.\tools\dap_bridge.ps1 -Port COMy -RoleAction PeerSet -Peer <主机板MAC> -PeerSave
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerStatus
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerAnySave
+
+# 查看主机板最近扫描到的附近 Near-DAP 目标板
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction Scan
 
 # 清除配对密钥重新配对
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Unpair

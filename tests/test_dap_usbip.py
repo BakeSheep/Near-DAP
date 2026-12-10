@@ -7,19 +7,28 @@
 from __future__ import annotations
 
 import ctypes
+import io
+import json
 import os
 import pathlib
 import socket
 import struct
 import sys
 import threading
+import time
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest.mock import Mock, patch
 
 _HOST_DIR = str(pathlib.Path(__file__).resolve().parent.parent / "host")
 if _HOST_DIR not in sys.path:
     sys.path.insert(0, _HOST_DIR)
 
 import near_dap  # noqa: E402
+from near_dap import stream_benchmark  # noqa: E402
+from near_dap.backends import PipelinedOp  # noqa: E402
+from near_dap.constants import BIN_CMD_NEW_SESSION, BIN_CMD_TRANSFER_ABORT, ERR_ENOSPC  # noqa: E402
+from near_dap.usbip_server import UsbipSession  # noqa: E402
 
 
 def usbip_submit(
@@ -234,6 +243,47 @@ class TestNearDapUsbip(unittest.TestCase):
         finally:
             server.stop()
 
+    def test_usbip_control_capacity_and_pending_urb_limits(self) -> None:
+        desc = near_dap.VirtualCmsisDapDescriptors("v2", near_dap.DEFAULT_VID, near_dap.DEFAULT_PID, "MOCK")
+        client, server = socket.socketpair()
+        session = UsbipSession(server, desc, near_dap.MockDapBackend())
+        worker = threading.Thread(target=session.run, daemon=True)
+        worker.start()
+
+        def unlink(seq: int, target: int) -> int:
+            client.sendall(struct.pack(">IIIIII24s", near_dap.USBIP_CMD_UNLINK, seq, 0, 0, 0, target, b""))
+            rsp = near_dap.recv_exact(client, 48)
+            return struct.unpack_from(">i", rsp, 20)[0]
+
+        try:
+            client.settimeout(2)
+            device_setup = struct.pack("<BBHHH", 0x80, 6, 0x0100, 0, 255)
+            vendor_setup = struct.pack("<BBHHH", 0xC0, near_dap.MS_OS_VENDOR_CODE, 0, 7, 255)
+            self.assertEqual(usbip_submit(client, 1, 1, 0, 7, setup=device_setup), (0, 7, desc.device_desc[:7]))
+            self.assertEqual(usbip_submit(client, 2, 1, 0, 0, setup=device_setup), (0, 0, b""))
+            self.assertEqual(usbip_submit(client, 3, 1, 0, 5, setup=vendor_setup), (0, 5, desc.ms_os_20[:5]))
+
+            for seq in range(10, 74):
+                client.sendall(struct.pack(">IIIIIIIiii8s", near_dap.USBIP_CMD_SUBMIT, seq, 0, 1, 1, 0, 512, 0, 0, 0, b""))
+            self.assertEqual(usbip_submit(client, 74, 1, 1, 512), (ERR_ENOSPC, 0, b""))
+            self.assertEqual(unlink(75, 10), -104)
+            client.sendall(struct.pack(">IIIIIIIiii8s", near_dap.USBIP_CMD_SUBMIT, 76, 0, 1, 1, 0, 512, 0, 0, 0, b""))
+            for seq in (*range(11, 74), 76):
+                self.assertEqual(unlink(100 + seq, seq), -104)
+
+            for seq in range(200, 264):
+                self.assertEqual(usbip_submit(client, seq, 0, 1, 2, out_data=b"\x00\x04"), (0, 2, b""))
+            self.assertEqual(usbip_submit(client, 264, 0, 1, 2, out_data=b"\x00\x04"), (ERR_ENOSPC, 0, b""))
+            self.assertEqual(usbip_submit(client, 265, 1, 1, 512)[2], b"\x00\x062.1.2\x00")
+            self.assertEqual(usbip_submit(client, 266, 0, 1, 2, out_data=b"\x00\x04"), (0, 2, b""))
+        finally:
+            client.close()
+            worker.join(timeout=2)
+            server.close()
+        self.assertFalse(worker.is_alive())
+        self.assertFalse(session._pending_in or session._pending_rsp)
+        self.assertEqual(session._reply_bytes_reserved, 0)
+
     def test_usbip_hid_v1_and_tcp_bridge(self) -> None:
         backend = near_dap.MockDapBackend("NEARDAP-HID01")
         desc = near_dap.VirtualCmsisDapDescriptors(
@@ -347,6 +397,75 @@ class TestNearDapUsbip(unittest.TestCase):
                 self.assertEqual(near_dap.recv_exact(s1, ln2), b"\x00\x062.1.2\x00")
         finally:
             tcp_srv.stop()
+
+    def test_shared_target_keeps_select_and_tar_when_other_frontend_closes(self) -> None:
+        class StatefulProbe(near_dap.MockDapBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.connected = False
+                self.select = 0
+                self.tar = 0
+
+            def exchange(self, req: bytes) -> bytes:
+                reply = super().exchange(req)
+                if req[0] == 0x02:
+                    self.connected = True
+                elif req[0] == 0x03:
+                    self.connected = False
+                    self.select = self.tar = 0
+                elif req[0] == 0x05 and self.connected:
+                    if req[3] == 0x08:
+                        self.select = struct.unpack_from("<I", req, 4)[0]
+                    elif req[3] == 0x05:
+                        self.tar = struct.unpack_from("<I", req, 4)[0]
+                    elif req[3] == 0x0F:
+                        data = {(0x02000000, 0x20000200): 0xC0DEC0DE}.get((self.select, self.tar), 0)
+                        return struct.pack("<BBBI", 5, 1, 1, data)
+                return reply
+
+        backend = StatefulProbe()
+        desc = near_dap.VirtualCmsisDapDescriptors("v2", near_dap.DEFAULT_VID, near_dap.DEFAULT_PID, "MOCK")
+        usbip = near_dap.UsbipServer("127.0.0.1", 0, desc, backend)
+        tcp = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, backend)
+        for server in (usbip, tcp):
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+
+        select_ap = b"\x05\x00\x01\x08" + struct.pack("<I", 0x02000000)
+        select_tar = b"\x05\x00\x01\x05" + struct.pack("<I", 0x20000200)
+        read_drw = b"\x05\x00\x01\x0f"
+        try:
+            with socket.create_connection(("127.0.0.1", usbip.bound_port), timeout=2) as usb:
+                usb.sendall(struct.pack(">HHI32s", near_dap.USBIP_VERSION, near_dap.OP_REQ_IMPORT, 0, b"1-1"))
+                self.assertIsNotNone(near_dap.recv_exact(usb, 320))
+                for index, req in enumerate((b"\x02\x01", select_ap, select_tar)):
+                    usbip_submit(usb, index * 2 + 1, 0, 1, len(req), out_data=req)
+                    self.assertEqual(usbip_submit(usb, index * 2 + 2, 1, 1, 512)[2][0], req[0])
+
+                peer = near_dap.WifiTcpDapBackend("127.0.0.1", tcp.bound_port)
+                try:
+                    self.assertEqual(peer.exchange(b"\x00\x04"), b"\x00\x062.1.2\x00")
+                    self.assertEqual(peer.exchange(b"\x02\x01"), b"\x02\x00")
+                    self.assertEqual(peer.exchange(b"\x05\x00\x01\x05" + b"\x00" * 4), b"\x05\x00\x07")
+                    self.assertEqual(peer.exchange(b"\x06\x00\x01\x00\x02"), b"\x06\x00\x00\x07")
+                    self.assertEqual(peer.exchange(b"\x03"), b"\x03\x00")
+                finally:
+                    peer.close()
+
+                deadline = time.monotonic() + 2
+                while tcp._client_state != "idle" and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                self.assertTrue(backend.connected)
+                self.assertNotIn(b"\x03", backend.commands_seen)
+                usbip_submit(usb, 7, 0, 1, len(read_drw), out_data=read_drw)
+                self.assertEqual(usbip_submit(usb, 8, 1, 1, 512)[2], struct.pack("<BBBI", 5, 1, 1, 0xC0DEC0DE))
+            deadline = time.monotonic() + 2
+            while backend._target_owner is not None and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertFalse(backend.connected)
+            self.assertIn(b"\x03", backend.commands_seen)
+        finally:
+            usbip.stop()
+            tcp.stop()
 
     def test_win32_dcb_and_ms_os_10_descriptors(self) -> None:
         if os.name == "nt":
@@ -478,6 +597,11 @@ class TestNearDapUsbip(unittest.TestCase):
                 self.expected_seq: int | None = None
                 self.seen_seqs: list[int] = []
                 self.executed_seqs: list[int] = []
+                self.version = 1
+                self.nonce: bytes | None = None
+                self.reply_cache: dict[int, bytes] = {}
+                self.drop_reply_once = False
+                self.abort_received = threading.Event()
 
             def set_baudrate(self, baud: int) -> None:
                 self.baud = baud
@@ -499,7 +623,8 @@ class TestNearDapUsbip(unittest.TestCase):
 
             def _status_payload(self) -> bytes:
                 return (
-                    struct.pack("<BBHIBBBBBHH", 1, 0x47, 512, self.baud, 0, self.role, 5, 2, 10, self.conn_interval, 1500)
+                    struct.pack("<BBHIBBBBBHH", self.version, 0x47, 512, self.baud, 0, self.role, 5, 2, 10,
+                                self.conn_interval, 1500)
                     + bytes.fromhex("E20000000001")
                     + bytes.fromhex("E20000000002")
                 )
@@ -532,12 +657,25 @@ class TestNearDapUsbip(unittest.TestCase):
                     if mtype == near_dap.BIN_CMD_PING:
                         self.expected_seq = 1 if seq == 0xFFFF else (seq + 1)
                         self._push_rx(b"APP|[SYS INFO] stray log\r\n" + near_dap.encode_bin_frame(mtype, seq, self._status_payload()))
+                    elif mtype == BIN_CMD_NEW_SESSION:
+                        if self.nonce != payload:
+                            for stale_seq, reply in self.reply_cache.items():
+                                self._push_rx(near_dap.encode_bin_frame(near_dap.BIN_CMD_DAP_WIRED, stale_seq, reply))
+                            self.reply_cache.clear()
+                            self.nonce = payload
+                        self.expected_seq = seq + 1
+                        self._push_rx(near_dap.encode_bin_frame(mtype, seq, payload))
+                    elif mtype == BIN_CMD_TRANSFER_ABORT:
+                        self.abort_received.set()
                     elif mtype == near_dap.BIN_CMD_SET_INTV:
                         self.expected_seq = 1 if seq == 0xFFFF else (seq + 1)
                         self.conn_interval = struct.unpack_from("<H", payload, 0)[0]
                         self._push_rx(near_dap.encode_bin_frame(mtype, seq, self._status_payload()))
-                    elif mtype == near_dap.BIN_CMD_DAP_SLE:
+                    elif mtype in (near_dap.BIN_CMD_DAP_SLE, near_dap.BIN_CMD_DAP_WIRED):
                         self.seen_seqs.append(seq)
+                        if self.version >= 2 and seq in self.reply_cache:
+                            self._push_rx(near_dap.encode_bin_frame(mtype, seq, self.reply_cache[seq]))
+                            continue
                         if self.inject_crc_err_once:
                             self.inject_crc_err_once = False
                             self._push_rx(near_dap.encode_bin_frame(mtype, seq, b"", flags=near_dap.BIN_STATUS_CRC_ERR))
@@ -558,6 +696,11 @@ class TestNearDapUsbip(unittest.TestCase):
                             rsp = bytes([0x05, payload[2], 0x01]) + struct.pack("<I", 0x10000000 + seq)
                         else:
                             rsp = bytes([payload[0], 0x00])
+                        if self.version >= 2:
+                            self.reply_cache[seq] = rsp
+                        if self.drop_reply_once:
+                            self.drop_reply_once = False
+                            continue
                         self._push_rx(near_dap.encode_bin_frame(mtype, seq, rsp))
                     elif mtype == near_dap.BIN_CMD_EXIT_BIN:
                         self._push_rx(near_dap.encode_bin_frame(mtype, seq, b""))
@@ -640,6 +783,36 @@ class TestNearDapUsbip(unittest.TestCase):
         wired_backend.close()
         self.assertTrue(wired_fake.exited_bin)
 
+        resumed = BinaryFakeSerial()
+        resumed.version = 2
+        resumed.in_bin = True
+        resumed.baud = 2000000
+        resumed.inject_crc_err_once = False
+        resumed.drop_reply_once = True
+        resumed.reply_cache[4] = b"\x05\x01\x01OLD!"
+        backend = near_dap.SerialDapBackend("COM99", wireless=False, port_factory=lambda *_a, **_kw: resumed)
+        try:
+            op = backend.submit_async(b"\x05\x00\x01\x02")
+            self.assertEqual(backend.exchange(b"\x07"), b"")
+            self.assertTrue(resumed.abort_received.wait(timeout=1))
+            self.assertEqual(op.result(), b"\x05\x01\x01" + struct.pack("<I", 0x10000004))
+            self.assertEqual(resumed.seen_seqs.count(4), 2)
+            self.assertEqual(resumed.executed_seqs.count(4), 1)
+
+            for _ in range(8):
+                backend.submit_async(b"\x05\x00\x01\x02")
+            deadline = time.monotonic() + 2
+            while backend._pending and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertFalse(backend._pending)
+            permits = [backend._inflight_sem.acquire(blocking=False) for _ in range(8)]
+            self.assertEqual(permits, [True] * 8)
+            for _ in permits:
+                backend._inflight_sem.release()
+            self.assertEqual(backend.exchange(b"\x05\x00\x01\x02")[:3], b"\x05\x01\x01")
+        finally:
+            backend.close()
+
     def test_wifi_tcp_backend_pipelining_and_usbip_v2(self) -> None:
         mock_target = near_dap.MockDapBackend("NEARDAP-WIFITEST01", packet_size=512, packet_count=1)
         tcp_server = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, mock_target)
@@ -687,6 +860,1524 @@ class TestNearDapUsbip(unittest.TestCase):
             if wifi_backend is not None:
                 wifi_backend.close()
             tcp_server.stop()
+
+    def test_wifi_timeout_and_old_socket_cleanup_preserve_new_requests(self) -> None:
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(3)
+        listener.settimeout(3)
+        stop_received = threading.Event()
+        send_stop_reply = threading.Event()
+        errors: list[Exception] = []
+
+        def receive(conn: socket.socket) -> tuple[int, bytes]:
+            header = near_dap.recv_exact(conn, 8)
+            sig, length, kind, _ = struct.unpack("<IHBB", header)
+            self.assertEqual(sig, near_dap.TCP_SIGNATURE)
+            return kind, near_dap.recv_exact(conn, length)
+
+        def reply(conn: socket.socket, kind: int, payload: bytes) -> None:
+            conn.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(payload), kind, 0) + payload)
+
+        def probe() -> None:
+            try:
+                first, _ = listener.accept()
+                with first:
+                    first.settimeout(2)
+                    for _ in range(3):
+                        self.assertEqual(receive(first)[1][0], 0)
+                        reply(first, near_dap.TCP_RSP_TYPE, b"\x00\x00")
+                    self.assertEqual(receive(first), (near_dap.TCP_STREAM_CTRL_REQ_TYPE, b"\x01"))
+                    reply(first, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x01\x00")
+                    self.assertEqual(receive(first), (near_dap.TCP_STREAM_CTRL_REQ_TYPE, b"\x03"))
+
+                    replacement, _ = listener.accept()
+                    with replacement:
+                        replacement.settimeout(2)
+                        self.assertEqual(receive(replacement), (near_dap.TCP_STREAM_CTRL_REQ_TYPE, b"\x02"))
+                        stop_received.set()
+                        self.assertTrue(send_stop_reply.wait(timeout=2))
+                        try:
+                            reply(first, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x03\x00")
+                        except OSError:
+                            pass
+                        reply(replacement, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x02\x00")
+                        for _ in range(2):
+                            self.assertEqual(receive(replacement)[1], b"\x06\x00\x01\x00\x02")
+
+                last, _ = listener.accept()
+                with last:
+                    last.settimeout(2)
+                    self.assertEqual(receive(last)[1], b"\x00\x04")
+                    reply(last, near_dap.TCP_RSP_TYPE, b"\x00\x062.1.2\x00")
+            except Exception as exc:
+                errors.append(exc)
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        backend = near_dap.WifiTcpDapBackend("127.0.0.1", listener.getsockname()[1], pipeline_depth=2, timeout_s=0.75)
+        try:
+            self.assertEqual(backend.exchange(b"\x07"), b"")  # Legacy peer has no response-free abort support.
+            self.assertEqual(backend.stream_ctrl_raw(b"\x01"), b"\x01\x00")
+            old_socket = backend._sock
+            with self.assertRaises(TimeoutError):
+                backend.stream_ctrl_raw(b"\x03", timeout_s=0.05)
+            self.assertTrue(backend._stream_active)
+            stopped: list[bytes] = []
+
+            def stop_stream() -> None:
+                try:
+                    stopped.append(backend.stream_ctrl_raw(b"\x02", timeout_s=1))
+                except Exception as exc:
+                    errors.append(exc)
+
+            stop_thread = threading.Thread(target=stop_stream, daemon=True)
+            stop_thread.start()
+            self.assertTrue(stop_received.wait(timeout=2))
+            backend._drop_socket(old_socket, "late cleanup of previous socket")
+            send_stop_reply.set()
+            stop_thread.join(timeout=2)
+            self.assertEqual(stopped, [b"\x02\x00"])
+            self.assertFalse(backend._stream_active)
+
+            missing = [backend.submit_async(b"\x06\x00\x01\x00\x02") for _ in range(2)]
+            for op in missing:
+                self.assertTrue(op._event.wait(timeout=2))
+            self.assertFalse(backend._pending_q)
+            permits = [backend._inflight_sem.acquire(blocking=False) for _ in range(2)]
+            self.assertEqual(permits, [True, True])
+            for _ in permits:
+                backend._inflight_sem.release()
+            self.assertEqual(backend.exchange(b"\x00\x04"), b"\x00\x062.1.2\x00")
+            for op in missing:
+                self.assertEqual(op.result(), b"\x06\x00\x00\x07")
+        finally:
+            send_stop_reply.set()
+            backend.close()
+            listener.close()
+            worker.join(timeout=3)
+        self.assertFalse(errors)
+
+    def test_tcp_transfer_abort_completes_only_the_original_request(self) -> None:
+        started = threading.Event()
+        cancelled = threading.Event()
+
+        class Transfer(PipelinedOp):
+            def result(self) -> bytes:
+                if not cancelled.wait(timeout=2):
+                    raise TimeoutError("test probe did not receive the abort")
+                return struct.pack("<BHBI", 6, 1, 1, 0x12345678)
+
+        class AbortableProbe(near_dap.MockDapBackend):
+            def submit_async(self, request: bytes) -> PipelinedOp:
+                if request[0] == 0x06:
+                    started.set()
+                    return Transfer()
+                if request[0] == 0x07:
+                    cancelled.set()
+                return super().submit_async(request)
+
+        probe = AbortableProbe()
+        bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, probe)
+        threading.Thread(target=bridge.serve_forever, daemon=True).start()
+        peer = near_dap.WifiTcpDapBackend("127.0.0.1", bridge.bound_port)
+        try:
+            self.assertEqual(peer.exchange(b"\x07"), b"")
+            self.assertFalse(cancelled.is_set())
+            transfer = peer.submit_async(b"\x06\x00\x04\x00\x02")
+            self.assertTrue(started.wait(timeout=1))
+            self.assertEqual(peer.exchange(b"\x07"), b"")
+            self.assertEqual(transfer.result(), struct.pack("<BHBI", 6, 1, 1, 0x12345678))
+            self.assertEqual(peer.exchange(b"\x00\x04"), b"\x00\x062.1.2\x00")
+        finally:
+            peer.close()
+            bridge.stop()
+
+    def test_stream_benchmark_separates_board_timing_and_pc_delivery(self) -> None:
+        def run(delivery_ns: int) -> dict:
+            backend = Mock(wireless=False)
+            backend.stream_rx_stats = {"crc_errors": 0, "queue_drops": 0}
+            backend.stream_stop.return_value = dict.fromkeys(
+                (
+                    "samples_dropped_overrun", "batches_dropped_tx", "swd_errors", "swd_read_us_min",
+                    "swd_read_us_avg", "swd_read_us_max", "sle_credit_waits",
+                ),
+                0,
+            )
+            backend.stream_stop.return_value.update(
+                samples_captured=2, batches_built=2, batches_sent=2, start_ts_us=1000, last_ts_us=2000
+            )
+
+            def start(*_args, **_kwargs) -> dict:
+                now_ns = time.perf_counter_ns()
+                batches = []
+                for index in range(2):
+                    ts = 1000 * (index + 1)
+                    frame = struct.pack("<BBHIIQHBBII", 1, 0, 7, index, index, ts, 1, 8, 1, ts, index)
+                    batches.append(near_dap.parse_stream_batch(frame, received_ns=now_ns + (index + 1) * delivery_ns))
+                backend.read_stream_batch.side_effect = [*batches, None]
+                return {
+                    "session_id": 7, "actual_rate_hz": 1000, "timer_clock_hz": 24000000, "timer_load_ticks": 24000,
+                    "record_bytes": 8, "samples_per_batch": 1, "batch_payload_bytes": 32, "dpidr": 0,
+                }
+
+            backend.stream_start.side_effect = start
+            return stream_benchmark.run_stream_case(
+                backend, name="pc-clock", variables=[near_dap.StreamVar(0x20000000)], sample_rate_hz=1000, duration_s=0
+            )
+
+        fast = run(50_000_000)
+        slow = run(100_000_000)
+        self.assertEqual(fast["target"], slow["target"])
+        self.assertEqual(fast["pc_e2e"]["rx_payload_bytes"], slow["pc_e2e"]["rx_payload_bytes"])
+        self.assertGreater(fast["pc_e2e"]["effective_sample_rate_hz"], slow["pc_e2e"]["effective_sample_rate_hz"])
+        self.assertGreater(fast["pc_e2e"]["payload_KiB_per_s"], slow["pc_e2e"]["payload_KiB_per_s"])
+
+    def test_stream_benchmark_stdout_is_json_even_during_backend_setup(self) -> None:
+        def create_backend(*_args, **_kwargs):
+            print("transport setup")
+            return Mock(binary_mode=True, last_status={"stream_supported": True}, wireless=False)
+
+        for option, value, backend_name in (
+            ("--port", "COM99", "SerialDapBackend"),
+            ("--wifi-host", "127.0.0.1", "WifiTcpDapBackend"),
+        ):
+            with self.subTest(backend=backend_name):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    with patch.object(stream_benchmark, backend_name, side_effect=create_backend):
+                        with patch.object(stream_benchmark, "run_stream_case", return_value={"verified": True}):
+                            self.assertEqual(stream_benchmark.main([option, value, "--rate-hz", "1"]), 0)
+                self.assertEqual(json.loads(stdout.getvalue())["case"], {"verified": True})
+                self.assertIn("transport setup", stderr.getvalue())
+
+    def test_stream_protocol_codec_and_large_frame_resync(self) -> None:
+        # 1. Start request encoding
+        vars_list = [
+            near_dap.StreamVar(0xE0001004, 4),
+            near_dap.StreamVar(0x20000000, 2),
+            near_dap.StreamVar(0x20000002, 1),
+        ]
+        req = near_dap.encode_stream_start_req(
+            vars_list,
+            20000,
+            swd_clock_hz=8_000_000,
+            flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+            max_batch_bytes=1200,
+            max_flush_ms=15,
+        )
+        self.assertEqual(len(req), 24 + 3 * 8)
+        self.assertEqual(req[0], near_dap.STREAM_SUBCMD_START)
+        self.assertEqual(req[3], 3)
+        self.assertEqual(struct.unpack_from("<I", req, 4)[0], 20000)
+
+        # 2. Batch decoding (u32 ts with 32-bit wraparound + mixed 4B/2B/1B vars)
+        base_ts = (1 << 32) - 50
+        rec_bytes = 4 + 4 + 2 + 1
+        batch_hdr = struct.pack(
+            "<BBHIIQHBB",
+            1,
+            0,
+            7,
+            42,
+            1000,
+            base_ts,
+            3,
+            rec_bytes,
+            3,
+        )
+        records = b"".join(
+            struct.pack("<IIHB", (base_ts + i * 40) & 0xFFFFFFFF, 0x1000 + i, 0x200 + i, 0x30 + i)
+            for i in range(3)
+        )
+        batch = near_dap.parse_stream_batch(batch_hdr + records, var_sizes=(4, 2, 1))
+        self.assertEqual(batch.session_id, 7)
+        self.assertEqual(batch.frame_seq, 42)
+        self.assertEqual(batch.sample_count, 3)
+        self.assertFalse(batch.delta_ts)
+        self.assertEqual([ts for ts, _ in batch.samples], [base_ts, base_ts + 40, base_ts + 80])
+        self.assertEqual(batch.samples[2][1], (0x1002, 0x202, 0x32))
+
+        # 3. Compact delta-u16 batch decoding (~1200B full frame = 196 samples of 1x u32)
+        n_delta = 196
+        delta_hdr = struct.pack(
+            "<BBHIIQHBB",
+            1,
+            near_dap.STREAM_BATCH_FLAG_DELTA_TS | near_dap.STREAM_BATCH_FLAG_FINAL,
+            9,
+            100,
+            19600,
+            5_000_000,
+            n_delta,
+            6,
+            1,
+        )
+        delta_recs = b"".join(
+            struct.pack("<HI", 0 if i == 0 else 50, 0xABC00000 + i) for i in range(n_delta)
+        )
+        full_1200 = delta_hdr + delta_recs
+        self.assertEqual(len(full_1200), 1200)
+        delta_batch = near_dap.parse_stream_batch(full_1200, var_sizes=(4,))
+        self.assertTrue(delta_batch.delta_ts)
+        self.assertTrue(delta_batch.is_final)
+        self.assertEqual(delta_batch.samples[0], (5_000_000, (0xABC00000,)))
+        self.assertEqual(delta_batch.samples[-1], (5_000_000 + 195 * 50, (0xABC00000 + 195,)))
+
+        # 4. Large 1200B BIN_CMD_STREAM_DATA framing + CRC + resync through stray logs
+        wire_1200 = near_dap.encode_bin_frame(
+            near_dap.BIN_CMD_STREAM_DATA,
+            100,
+            full_1200,
+            max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD,
+        )
+        bad_1200 = bytearray(wire_1200)
+        bad_1200[-2] ^= 0x55
+        stream = bytearray(b"stray log\r\n" + bytes(bad_1200) + b"noise" + wire_1200)
+        crc_fails: list[tuple[int, int]] = []
+        parsed = near_dap.pop_bin_frame(
+            stream,
+            max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD,
+            on_crc_fail=lambda t, s: crc_fails.append((t, s)),
+        )
+        self.assertIsNotNone(parsed)
+        assert parsed is not None
+        self.assertEqual(parsed, (near_dap.BIN_CMD_STREAM_DATA, 0, 100, full_1200))
+        self.assertEqual(crc_fails, [(near_dap.BIN_CMD_STREAM_DATA, 100)])
+
+        # 5. Maximum 48 variables fit in a single 512 B STREAM_START frame and 255 B record_bytes limit
+        self.assertEqual(near_dap.STREAM_MAX_VARS, 48)
+        vars_48 = [near_dap.StreamVar(0x20000000 + i * 4, 4) for i in range(48)]
+        req_48 = near_dap.encode_stream_start_req(
+            vars_48,
+            800,
+            swd_clock_hz=8_000_000,
+            flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+            max_batch_bytes=1200,
+        )
+        self.assertEqual(len(req_48), 24 + 48 * 8)
+        self.assertLessEqual(len(req_48), near_dap.DAP_PACKET_SIZE)
+        self.assertEqual(req_48[3], 48)
+        with self.assertRaises(ValueError):
+            near_dap.encode_stream_start_req(vars_48 + [near_dap.StreamVar(0x20000100, 4)], 800)
+
+        rec_48 = 2 + 48 * 4  # 194 B <= 255 B uint8_t record_bytes; 6 samples fit in 1200 B (1188 B)
+        hdr_48 = struct.pack(
+            "<BBHIIQHBB",
+            1,
+            near_dap.STREAM_BATCH_FLAG_DELTA_TS,
+            11,
+            1,
+            0,
+            2_000_000,
+            6,
+            rec_48,
+            48,
+        )
+        recs_48 = b"".join(
+            struct.pack("<H48I", 0 if s == 0 else 1250, *(s * 100 + i for i in range(48)))
+            for s in range(6)
+        )
+        batch_48 = near_dap.parse_stream_batch(hdr_48 + recs_48, var_sizes=(4,) * 48)
+        self.assertEqual(batch_48.sample_count, 6)
+        self.assertEqual(batch_48.var_count, 48)
+        self.assertEqual(batch_48.samples[5][1][47], 547)
+
+    def test_serial_backend_autonomous_streaming_flow(self) -> None:
+        class StreamFakeSerial:
+            def __init__(self) -> None:
+                self.baud = 115200
+                self.in_bin = False
+                self.rx_buf = bytearray()
+                self.out_buf = bytearray()
+                self.out_cond = threading.Condition()
+                self.closed = False
+                self.sink_only = False
+                self.started = False
+                self.stopped = False
+
+            def _push_out(self, data: bytes) -> None:
+                with self.out_cond:
+                    self.out_buf.extend(data)
+                    self.out_cond.notify_all()
+
+            def _status_payload(self) -> bytes:
+                # bit0..2=SLE READY, bit6=pipelined, bit7=stream_supported => 0xC7
+                return (
+                    struct.pack("<BBHIBBBBBHH", 1, 0xC7, 512, self.baud, 0, 1, 5, 2, 10, 0x0C, 1500)
+                    + bytes.fromhex("E2BB006329A6")
+                    + bytes.fromhex("E2826BF1714E")
+                )
+
+            def _host_stats_payload(self) -> bytes:
+                return struct.pack(
+                    "<BBHIIIIIIIQQ",
+                    1 if self.sink_only else 0,
+                    0,
+                    1,
+                    2,
+                    2400,
+                    0,
+                    2,
+                    0,
+                    1200,
+                    0,
+                    1_000_000,
+                    1_010_000,
+                )
+
+            def set_baudrate(self, baud: int) -> None:
+                self.baud = baud
+
+            def flush_input(self) -> None:
+                pass
+
+            def cancel_io(self) -> None:
+                with self.out_cond:
+                    self.out_cond.notify_all()
+
+            def write(self, data: bytes) -> None:
+                if not self.in_bin:
+                    text = data.decode("ascii", errors="ignore")
+                    if "AT+E5ROLE?" in text:
+                        self._push_out(b"+E5ROLE:AUTO,HOST,READY,E2BB006329A6,E2826BF1714E\r\nOK\r\n")
+                    elif "AT+E5BIN=" in text:
+                        self.in_bin = True
+                        self._push_out(b"+E5BIN:OK,2000000,512\r\nOK\r\n")
+                    return
+                self.rx_buf.extend(data)
+                while True:
+                    parsed = near_dap.pop_bin_frame(self.rx_buf)
+                    if parsed is None:
+                        break
+                    msg_type, _flags, seq, payload = parsed
+                    if msg_type == near_dap.BIN_CMD_PING:
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
+                    elif msg_type == near_dap.BIN_CMD_STREAM_HOST_CTRL:
+                        op = payload[0]
+                        if op == near_dap.BIN_HOST_CTRL_SET_SINK_ONLY:
+                            self.sink_only = bool(payload[1])
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._host_stats_payload()))
+                    elif msg_type == near_dap.BIN_CMD_STREAM_CTRL_SLE:
+                        sub = payload[0]
+                        if sub == near_dap.STREAM_SUBCMD_START:
+                            self.started = True
+                            rsp = struct.pack(
+                                "<BBBBHHHHIIIII",
+                                near_dap.STREAM_SUBCMD_START,
+                                0,
+                                8,
+                                0,
+                                147,
+                                1200,
+                                1,
+                                0,
+                                0x6BA02477,
+                                40_000_000,
+                                4000,
+                                10_000_000,
+                                0x23000002,
+                            )
+                            self._push_out(near_dap.encode_bin_frame(msg_type, seq, rsp))
+                            # Immediately push two 1200B unidirectional stream batch frames
+                            for fseq in range(2):
+                                bflags = near_dap.STREAM_BATCH_FLAG_FINAL if fseq == 1 else 0
+                                base_ts = 1_000_000 + fseq * 147 * 100
+                                bhdr = struct.pack(
+                                    "<BBHIIQHBB",
+                                    1,
+                                    bflags,
+                                    1,
+                                    fseq,
+                                    fseq * 147,
+                                    base_ts,
+                                    147,
+                                    8,
+                                    1,
+                                )
+                                brecs = b"".join(
+                                    struct.pack("<II", base_ts + i * 100, 0x5000 + fseq * 147 + i)
+                                    for i in range(147)
+                                )
+                                self._push_out(
+                                    near_dap.encode_bin_frame(
+                                        near_dap.BIN_CMD_STREAM_DATA,
+                                        fseq,
+                                        bhdr + brecs,
+                                        max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD,
+                                    )
+                                )
+                        elif sub in (near_dap.STREAM_SUBCMD_STOP, near_dap.STREAM_SUBCMD_STATS):
+                            if sub == near_dap.STREAM_SUBCMD_STOP:
+                                self.stopped = True
+                            st_rsp = struct.pack(
+                                "<BBBBHHIIIIIIIIIIQQ",
+                                sub,
+                                0,
+                                0,
+                                1,
+                                1,
+                                0,
+                                294,
+                                0,
+                                2,
+                                2,
+                                0,
+                                0,
+                                22,
+                                31,
+                                25,
+                                0,
+                                1_000_000,
+                                1_029_300,
+                            )
+                            self._push_out(near_dap.encode_bin_frame(msg_type, seq, st_rsp))
+                    elif msg_type == near_dap.BIN_CMD_EXIT_BIN:
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, b""))
+
+            def read_some(self, max_bytes: int = 16384) -> bytes:
+                with self.out_cond:
+                    if not self.out_buf and not self.closed:
+                        self.out_cond.wait(timeout=0.05)
+                    if not self.out_buf:
+                        return b""
+                    chunk = bytes(self.out_buf[:max_bytes])
+                    del self.out_buf[:max_bytes]
+                    return chunk
+
+            def readline(self, timeout_s: float) -> str | None:
+                with self.out_cond:
+                    nl = self.out_buf.find(b"\n")
+                    if nl < 0:
+                        self.out_cond.wait(timeout=timeout_s)
+                        nl = self.out_buf.find(b"\n")
+                    if nl < 0:
+                        return None
+                    line = bytes(self.out_buf[: nl + 1])
+                    del self.out_buf[: nl + 1]
+                    return line.decode("ascii").strip()
+
+            def close(self) -> None:
+                with self.out_cond:
+                    self.closed = True
+                    self.out_cond.notify_all()
+
+        fake = StreamFakeSerial()
+        backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=True,
+            high_baud=2_000_000,
+            port_factory=lambda *_a, **_kw: fake,
+        )
+        try:
+            self.assertTrue(backend.binary_mode)
+            assert backend.last_status is not None
+            self.assertTrue(backend.last_status["stream_supported"])
+
+            hs0 = backend.stream_host_ctrl(near_dap.BIN_HOST_CTRL_RESET_STATS)
+            self.assertFalse(hs0["sink_only"])
+
+            start_info = backend.stream_start([near_dap.StreamVar(0xE0001004, 4)], sample_rate_hz=10000)
+            self.assertEqual(start_info["dpidr"], 0x6BA02477)
+            self.assertEqual(start_info["samples_per_batch"], 147)
+            self.assertEqual(start_info["batch_payload_bytes"], 1200)
+
+            b0 = backend.read_stream_batch(timeout_s=1.0)
+            b1 = backend.read_stream_batch(timeout_s=1.0)
+            self.assertIsNotNone(b0)
+            self.assertIsNotNone(b1)
+            assert b0 is not None and b1 is not None
+            self.assertEqual((b0.frame_seq, b0.sample_count, b0.raw_len), (0, 147, 1200))
+            self.assertEqual((b1.frame_seq, b1.sample_count, b1.is_final), (1, 147, True))
+            self.assertEqual(b0.samples[0], (1_000_000, (0x5000,)))
+            self.assertEqual(b1.samples[-1], (1_000_000 + 293 * 100, (0x5000 + 293,)))
+
+            tgt_stats = backend.stream_stop()
+            self.assertEqual(tgt_stats["samples_captured"], 294)
+            self.assertEqual(tgt_stats["swd_read_us_avg"], 25)
+
+            hs1 = backend.stream_host_ctrl(near_dap.BIN_HOST_CTRL_GET_STATS)
+            self.assertEqual(hs1["sle_rx_frames"], 2)
+            self.assertGreater(hs1["sle_rx_KiB_per_s"], 200.0)
+        finally:
+            backend.close()
+        self.assertTrue(fake.started and fake.stopped)
+
+    def test_wifi_tcp_autonomous_streaming_32_vars(self) -> None:
+        """Verify WifiTcpDapBackend handles 32-variable stream control and unsolicited data batches."""
+        vars32 = [near_dap.StreamVar(0x24000000 + 4 * i, 4) for i in range(32)]
+        record_bytes = 2 + 32 * 4  # delta-ts (2B) + 32 * u32 (128B) = 130B
+        samples_per_batch = (1200 - near_dap.STREAM_BATCH_HDR_SIZE) // record_bytes
+        self.assertEqual(samples_per_batch, 9)
+
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        port = srv.getsockname()[1]
+        server_state = {"started": False, "stopped": False}
+
+        def _send_tcp(conn: socket.socket, pkt_type: int, payload: bytes, flags: int = 0) -> None:
+            conn.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(payload), pkt_type, flags) + payload)
+
+        def _serve() -> None:
+            conn, _ = srv.accept()
+            with conn:
+                while True:
+                    hdr = near_dap.recv_exact(conn, 8)
+                    if hdr is None:
+                        break
+                    sig, length, pkt_type, _flags = struct.unpack("<IHBB", hdr)
+                    assert sig == near_dap.TCP_SIGNATURE
+                    payload = near_dap.recv_exact(conn, length)
+                    assert payload is not None
+                    if pkt_type == near_dap.TCP_REQ_TYPE:
+                        if payload == bytes([0x00, 0xFF]):
+                            _send_tcp(conn, near_dap.TCP_RSP_TYPE, struct.pack("<BBH", 0x00, 0x02, 512))
+                        elif payload == bytes([0x00, 0x03]):
+                            sn = b"WS63-WIFI-TEST\x00"
+                            _send_tcp(conn, near_dap.TCP_RSP_TYPE, bytes([0x00, len(sn)]) + sn)
+                        else:
+                            _send_tcp(conn, near_dap.TCP_RSP_TYPE, bytes([payload[0], 0x00]))
+                    elif pkt_type == near_dap.TCP_STREAM_CTRL_REQ_TYPE:
+                        subcmd = payload[0]
+                        if subcmd == near_dap.STREAM_SUBCMD_START:
+                            server_state["started"] = True
+                            var_count = payload[3]
+                            self.assertEqual(var_count, 32)
+                            rsp = struct.pack(
+                                "<BBBBHHHHIIIII",
+                                near_dap.STREAM_SUBCMD_START,
+                                near_dap.STREAM_STATUS_OK,
+                                record_bytes,
+                                0,
+                                samples_per_batch,
+                                near_dap.STREAM_BATCH_HDR_SIZE + samples_per_batch * record_bytes,
+                                7,
+                                0,
+                                0x6BA02477,
+                                24_000_000,
+                                12_000,
+                                2_000_000,
+                                0x23000012,
+                            )
+                            _send_tcp(conn, near_dap.TCP_STREAM_CTRL_RSP_TYPE, rsp)
+                            # Push one unsolicited 32-var batch over Wi-Fi TCP
+                            body = bytearray(
+                                struct.pack(
+                                    "<BBHIIQHBB",
+                                    near_dap.STREAM_PROTO_VERSION,
+                                    near_dap.STREAM_BATCH_FLAG_DELTA_TS | near_dap.STREAM_BATCH_FLAG_FINAL,
+                                    7,
+                                    0,
+                                    0,
+                                    5_000_000,
+                                    samples_per_batch,
+                                    record_bytes,
+                                    32,
+                                )
+                            )
+                            for s_idx in range(samples_per_batch):
+                                dt = 0 if s_idx == 0 else 500
+                                body.extend(struct.pack("<H", dt))
+                                for v_idx in range(32):
+                                    body.extend(struct.pack("<I", (s_idx << 8) | v_idx))
+                            _send_tcp(conn, near_dap.TCP_STREAM_DATA_TYPE, bytes(body), flags=0)
+                        elif subcmd == near_dap.STREAM_SUBCMD_STOP:
+                            server_state["stopped"] = True
+                            st_rsp = struct.pack(
+                                "<BBBBHHIIIIIIIIIIQQ",
+                                near_dap.STREAM_SUBCMD_STOP,
+                                near_dap.STREAM_STATUS_OK,
+                                0,
+                                32,
+                                7,
+                                0,
+                                samples_per_batch,
+                                0,
+                                1,
+                                1,
+                                0,
+                                0,
+                                240,
+                                260,
+                                250,
+                                0,
+                                5_000_000,
+                                5_004_000,
+                            )
+                            _send_tcp(conn, near_dap.TCP_STREAM_CTRL_RSP_TYPE, st_rsp)
+
+        t = threading.Thread(target=_serve, daemon=True)
+        t.start()
+        try:
+            backend = near_dap.WifiTcpDapBackend("127.0.0.1", port=port)
+            try:
+                self.assertEqual(backend.get_serial_number(), "WS63-WIFI-TEST")
+                info = backend.stream_start(
+                    vars32,
+                    sample_rate_hz=2000,
+                    flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+                )
+                self.assertEqual(info["record_bytes"], 130)
+                self.assertEqual(info["samples_per_batch"], 9)
+                batch = backend.read_stream_batch(timeout_s=1.0)
+                self.assertIsNotNone(batch)
+                assert batch is not None
+                self.assertEqual(batch.var_count, 32)
+                self.assertEqual(batch.sample_count, 9)
+                self.assertTrue(batch.is_final)
+                self.assertEqual(batch.samples[0][0], 5_000_000)
+                self.assertEqual(batch.samples[0][1][0], 0)
+                self.assertEqual(batch.samples[0][1][31], 31)
+                self.assertEqual(batch.samples[8][0], 5_004_000)
+                self.assertEqual(batch.samples[8][1][31], (8 << 8) | 31)
+                stats = backend.stream_stop()
+                self.assertEqual(stats["samples_captured"], 9)
+                self.assertEqual(stats["swd_read_us_avg"], 250)
+            finally:
+                backend.close()
+        finally:
+            srv.close()
+            t.join(timeout=2.0)
+        self.assertTrue(server_state["started"] and server_state["stopped"])
+
+    def _make_wired_stream_fake_serial(self):
+        class WiredStreamFakeSerial:
+            def __init__(self) -> None:
+                self.baud = 115200
+                self.in_bin = False
+                self.exited_bin = False
+                self.rx_buf = bytearray()
+                self.out_buf = bytearray()
+                self.out_cond = threading.Condition()
+                self.closed = False
+                self.stream_active = False
+                self.start_count = 0
+                self.stop_count = 0
+                self.disconnect_count = 0
+                self.saw_sle_stream_cmd = False
+                self.role_commands: list[str] = []
+                self.start_seqs: list[int] = []
+                self.inject_start_crc_nack_once = True
+                self.uart_tx_frames = 0
+                self.session_id = 0
+                self.last_var_count = 0
+                self.last_record_bytes = 0
+                self.last_samples_per_batch = 0
+                self.last_delta_ts = False
+
+            def _push_out(self, data: bytes) -> None:
+                with self.out_cond:
+                    self.out_buf.extend(data)
+                    self.out_cond.notify_all()
+
+            def _status_payload(self) -> bytes:
+                # bit0=sle_enabled, bit6=pipelined, bit7=stream_supported => 0xC1; active_role=0 (TARGET)
+                return (
+                    struct.pack("<BBHIBBBBBHH", 1, 0xC1, 512, self.baud, 0, 0, 2, 0, 4, 0x0C, 0)
+                    + bytes.fromhex("E2AA11223344")
+                    + bytes.fromhex("000000000000")
+                )
+
+            def _host_stats_payload(self) -> bytes:
+                return struct.pack(
+                    "<BBHIIIIIIIQQ",
+                    0,
+                    0,
+                    self.session_id,
+                    0,
+                    0,
+                    0,
+                    self.uart_tx_frames,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                )
+
+            def _make_batch(self, fseq: int, first_idx: int, sample_count: int, is_final: bool) -> bytes:
+                bflags = (near_dap.STREAM_BATCH_FLAG_DELTA_TS if self.last_delta_ts else 0) | (
+                    near_dap.STREAM_BATCH_FLAG_FINAL if is_final else 0
+                )
+                base_ts = 2_000_000 + first_idx * 250
+                body = bytearray(
+                    struct.pack(
+                        "<BBHIIQHBB",
+                        near_dap.STREAM_PROTO_VERSION,
+                        bflags,
+                        self.session_id,
+                        fseq,
+                        first_idx,
+                        base_ts,
+                        sample_count,
+                        self.last_record_bytes,
+                        self.last_var_count,
+                    )
+                )
+                for s_idx in range(sample_count):
+                    if self.last_delta_ts:
+                        body.extend(struct.pack("<H", 0 if s_idx == 0 else 250))
+                    else:
+                        body.extend(struct.pack("<I", (base_ts + s_idx * 250) & 0xFFFFFFFF))
+                    for v_idx in range(self.last_var_count):
+                        body.extend(struct.pack("<I", ((first_idx + s_idx) << 8) | v_idx))
+                return bytes(body)
+
+            def set_baudrate(self, baud: int) -> None:
+                self.baud = baud
+
+            def flush_input(self) -> None:
+                pass
+
+            def cancel_io(self) -> None:
+                with self.out_cond:
+                    self.out_cond.notify_all()
+
+            def write(self, data: bytes) -> None:
+                if not self.in_bin:
+                    text = data.decode("ascii", errors="ignore").strip()
+                    if text.startswith("AT+E5ROLE"):
+                        self.role_commands.append(text)
+                        self._push_out(b"+E5ROLE:AUTO,TARGET,ADV,E2AA11223344,000000000000\r\nOK\r\n")
+                    elif text.startswith("AT+E5BIN="):
+                        req_baud = int(text.split("=", 1)[1])
+                        self.in_bin = True
+                        self._push_out(f"+E5BIN:OK,{req_baud},512\r\nOK\r\n".encode("ascii"))
+                    return
+                self.rx_buf.extend(data)
+                while True:
+                    parsed = near_dap.pop_bin_frame(self.rx_buf)
+                    if parsed is None:
+                        break
+                    msg_type, _flags, seq, payload = parsed
+                    if msg_type == near_dap.BIN_CMD_PING:
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
+                    elif msg_type == near_dap.BIN_CMD_STREAM_CTRL_SLE:
+                        self.saw_sle_stream_cmd = True
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, b"", flags=near_dap.BIN_STATUS_SLE_LINK))
+                    elif msg_type == near_dap.BIN_CMD_STREAM_HOST_CTRL:
+                        op = payload[0]
+                        if op == near_dap.BIN_HOST_CTRL_RESET_STATS:
+                            self.uart_tx_frames = 0
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._host_stats_payload()))
+                    elif msg_type == near_dap.BIN_CMD_DAP_WIRED:
+                        cmd = payload[0]
+                        if cmd == 0x00 and len(payload) == 2:
+                            if payload[1] == 0xFE:
+                                rsp = bytes([0x00, 0x01, 0x06])
+                            elif payload[1] == 0xFF:
+                                rsp = struct.pack("<BBH", 0x00, 0x02, 512)
+                            elif payload[1] == 0x03:
+                                sn = b"NEARDAP-WIRED01\x00"
+                                rsp = bytes([0x00, len(sn)]) + sn
+                            elif payload[1] == 0x02:
+                                prod = b"E528H CMSIS-DAP\x00"
+                                rsp = bytes([0x00, len(prod)]) + prod
+                            else:
+                                rsp = bytes([0x00, 0x00])
+                        elif self.stream_active:
+                            rsp = bytes([0xFF])
+                        elif cmd == 0x02:
+                            rsp = bytes([0x02, 0x01])
+                        elif cmd == 0x03:
+                            self.disconnect_count += 1
+                            rsp = bytes([0x03, 0x00])
+                        elif cmd == 0x05 and len(payload) >= 4 and payload[3] == 0x02:
+                            rsp = bytes([0x05, 0x01, 0x01]) + struct.pack("<I", 0x6BA02477)
+                        else:
+                            rsp = bytes([cmd, 0x00])
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, rsp))
+                    elif msg_type == near_dap.BIN_CMD_STREAM_CTRL_WIRED:
+                        sub = payload[0]
+                        if sub == near_dap.STREAM_SUBCMD_START:
+                            self.start_seqs.append(seq)
+                            if self.inject_start_crc_nack_once:
+                                self.inject_start_crc_nack_once = False
+                                self._push_out(
+                                    near_dap.encode_bin_frame(msg_type, seq, b"", flags=near_dap.BIN_STATUS_CRC_ERR)
+                                )
+                                continue
+                            self.start_count += 1
+                            self.session_id += 1
+                            self.uart_tx_frames = 0
+                            flags = payload[2]
+                            var_count = payload[3]
+                            max_batch = struct.unpack_from("<H", payload, 12)[0] or near_dap.BIN_STREAM_DEFAULT_BATCH_BYTES
+                            delta_ts = bool(flags & near_dap.STREAM_FLAG_DELTA_TS)
+                            rec_bytes = (2 if delta_ts else 4) + var_count * 4
+                            spb = (max_batch - near_dap.STREAM_BATCH_HDR_SIZE) // rec_bytes
+                            self.last_var_count = var_count
+                            self.last_record_bytes = rec_bytes
+                            self.last_samples_per_batch = spb
+                            self.last_delta_ts = delta_ts
+                            self.stream_active = True
+                            rsp = struct.pack(
+                                "<BBBBHHHHIIIII",
+                                near_dap.STREAM_SUBCMD_START,
+                                near_dap.STREAM_STATUS_OK,
+                                rec_bytes,
+                                0,
+                                spb,
+                                near_dap.STREAM_BATCH_HDR_SIZE + spb * rec_bytes,
+                                self.session_id,
+                                0,
+                                0x6BA02477,
+                                40_000_000,
+                                10_000,
+                                4_000_000,
+                                0x23000012,
+                            )
+                            self._push_out(near_dap.encode_bin_frame(msg_type, seq, rsp))
+                            batch0 = self._make_batch(0, 0, spb, is_final=False)
+                            self.uart_tx_frames += 1
+                            self._push_out(
+                                near_dap.encode_bin_frame(
+                                    near_dap.BIN_CMD_STREAM_DATA,
+                                    0,
+                                    batch0,
+                                    max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD,
+                                )
+                            )
+                        elif sub == near_dap.STREAM_SUBCMD_STOP:
+                            was_active = self.stream_active
+                            self.stream_active = False
+                            self.stop_count += 1
+                            if was_active:
+                                # Simulate firmware draining FINAL batch onto UART BEFORE sending STOP reply.
+                                batch1 = self._make_batch(1, self.last_samples_per_batch, self.last_samples_per_batch, is_final=True)
+                                self.uart_tx_frames += 1
+                                self._push_out(
+                                    near_dap.encode_bin_frame(
+                                        near_dap.BIN_CMD_STREAM_DATA,
+                                        1,
+                                        batch1,
+                                        max_payload=near_dap.BIN_STREAM_MAX_PAYLOAD,
+                                    )
+                                )
+                            total_samples = self.last_samples_per_batch * 2
+                            st_rsp = struct.pack(
+                                "<BBBBHHIIIIIIIIIIQQ",
+                                sub,
+                                near_dap.STREAM_STATUS_OK,
+                                0,
+                                self.last_var_count,
+                                self.session_id,
+                                0,
+                                total_samples,
+                                0,
+                                2,
+                                2,
+                                0,
+                                0,
+                                15,
+                                20,
+                                17,
+                                0,
+                                2_000_000,
+                                2_000_000 + max(0, total_samples - 1) * 250,
+                            )
+                            self._push_out(near_dap.encode_bin_frame(msg_type, seq, st_rsp))
+                        elif sub == near_dap.STREAM_SUBCMD_STATS:
+                            st_rsp = struct.pack(
+                                "<BBBBHHIIIIIIIIIIQQ",
+                                sub,
+                                near_dap.STREAM_STATUS_OK,
+                                1 if self.stream_active else 0,
+                                self.last_var_count,
+                                self.session_id,
+                                0,
+                                self.last_samples_per_batch,
+                                0,
+                                1,
+                                1,
+                                0,
+                                0,
+                                15,
+                                20,
+                                17,
+                                0,
+                                2_000_000,
+                                2_000_000 + max(0, self.last_samples_per_batch - 1) * 250,
+                            )
+                            self._push_out(near_dap.encode_bin_frame(msg_type, seq, st_rsp))
+                    elif msg_type == near_dap.BIN_CMD_EXIT_BIN:
+                        self.stream_active = False
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, b""))
+                        self.in_bin = False
+                        self.exited_bin = True
+
+            def read_some(self, max_bytes: int = 16384) -> bytes:
+                with self.out_cond:
+                    if not self.out_buf and not self.closed:
+                        self.out_cond.wait(timeout=0.05)
+                    if not self.out_buf:
+                        return b""
+                    chunk = bytes(self.out_buf[:max_bytes])
+                    del self.out_buf[:max_bytes]
+                    return chunk
+
+            def readline(self, timeout_s: float) -> str | None:
+                with self.out_cond:
+                    nl = self.out_buf.find(b"\n")
+                    if nl < 0:
+                        self.out_cond.wait(timeout=timeout_s)
+                        nl = self.out_buf.find(b"\n")
+                    if nl < 0:
+                        return None
+                    line = bytes(self.out_buf[: nl + 1])
+                    del self.out_buf[: nl + 1]
+                    return line.decode("ascii").strip()
+
+            def close(self) -> None:
+                with self.out_cond:
+                    self.closed = True
+                    self.out_cond.notify_all()
+
+        return WiredStreamFakeSerial()
+
+    def test_serial_backend_wired_autonomous_streaming_and_openocd_compat(self) -> None:
+        fake = self._make_wired_stream_fake_serial()
+        backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=False,
+            port_factory=lambda *_a, **_kw: fake,
+        )
+        try:
+            self.assertTrue(backend.binary_mode)
+            self.assertTrue(backend.supports_stream)
+            self.assertEqual(fake.baud, near_dap.DEFAULT_WIRED_HIGH_BAUD)
+            # Wired mode must not promote the board to SLE HOST role.
+            self.assertNotIn("AT+E5ROLE=HOST", fake.role_commands)
+
+            # 1. OpenOCD-style wired SWD exchange works before streaming.
+            self.assertEqual(backend.exchange(bytes([0x02, 0x01])), bytes([0x02, 0x01]))
+            dpidr_rsp = backend.exchange(bytes([0x05, 0x00, 0x01, 0x02]))
+            self.assertEqual(struct.unpack_from("<I", dpidr_rsp, 3)[0], 0x6BA02477)
+            self.assertEqual(backend.exchange(bytes([0x03])), bytes([0x03, 0x00]))
+
+            # 2. Wired 32-var autonomous streaming uses BIN_CMD_STREAM_CTRL_WIRED and idempotent seq retry.
+            vars32 = [near_dap.StreamVar(0x24000000 + 4 * i, 4) for i in range(32)]
+            start_info = backend.stream_start(
+                vars32,
+                sample_rate_hz=4000,
+                flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+                max_batch_bytes=1200,
+            )
+            self.assertFalse(fake.saw_sle_stream_cmd)
+            self.assertEqual(len(fake.start_seqs), 2)
+            self.assertEqual(fake.start_seqs[0], fake.start_seqs[1])
+            self.assertEqual(start_info["record_bytes"], 130)
+            self.assertEqual(start_info["samples_per_batch"], 9)
+
+            # While streaming is active, DAP_Info remains responsive while SWD commands return ID_DAP_Invalid.
+            self.assertEqual(backend.exchange(bytes([0x00, 0xFE])), bytes([0x00, 0x01, 0x06]))
+            self.assertEqual(backend.exchange(bytes([0x05, 0x00, 0x01, 0x02])), bytes([0xFF]))
+
+            b0 = backend.read_stream_batch(timeout_s=1.0)
+            self.assertIsNotNone(b0)
+            assert b0 is not None
+            self.assertEqual((b0.frame_seq, b0.var_count, b0.sample_count, b0.is_final), (0, 32, 9, False))
+            self.assertEqual(b0.samples[0][1][31], 31)
+
+            stats = backend.stream_stop()
+            self.assertEqual(stats["samples_captured"], 18)
+            b1 = backend.read_stream_batch(timeout_s=1.0)
+            self.assertIsNotNone(b1)
+            assert b1 is not None
+            self.assertTrue(b1.is_final)
+            self.assertEqual(b1.samples[-1][1][31], (17 << 8) | 31)
+
+            uart_stats = backend.stream_host_ctrl(near_dap.BIN_HOST_CTRL_GET_STATS)
+            self.assertEqual((uart_stats["uart_tx_frames"], uart_stats["uart_tx_drops"]), (2, 0))
+
+            # 3. OpenOCD-style wired SWD exchange immediately works again after stopping stream.
+            self.assertEqual(backend.exchange(bytes([0x02, 0x01])), bytes([0x02, 0x01]))
+            dpidr_after = backend.exchange(bytes([0x05, 0x00, 0x01, 0x02]))
+            self.assertEqual(struct.unpack_from("<I", dpidr_after, 3)[0], 0x6BA02477)
+            self.assertEqual(backend.exchange(bytes([0x03])), bytes([0x03, 0x00]))
+        finally:
+            backend.close()
+        self.assertTrue(fake.exited_bin)
+
+    def test_tcp_bridge_wired_streaming_and_openocd_coexistence(self) -> None:
+        fake = self._make_wired_stream_fake_serial()
+        fake.inject_start_crc_nack_once = False
+        wired_backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=False,
+            port_factory=lambda *_a, **_kw: fake,
+        )
+        tcp_srv = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, wired_backend)
+        threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
+
+        def tcp_dap_exchange(sock: socket.socket, req: bytes) -> bytes:
+            sock.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(req), near_dap.TCP_REQ_TYPE, 0) + req)
+            hdr = near_dap.recv_exact(sock, 8)
+            assert hdr is not None
+            sig, length, ptype, rsv = struct.unpack("<IHBB", hdr)
+            self.assertEqual((sig, ptype, rsv), (near_dap.TCP_SIGNATURE, near_dap.TCP_RSP_TYPE, 0))
+            rsp = near_dap.recv_exact(sock, length)
+            assert rsp is not None
+            return rsp
+
+        try:
+            # 1. OpenOCD TCP client gets PacketCount=1 and normal SWD sampling.
+            with socket.create_connection(("127.0.0.1", tcp_srv.bound_port), timeout=2.0) as s:
+                self.assertEqual(tcp_dap_exchange(s, bytes([0x00, 0xFE])), bytes([0x00, 0x01, 0x01]))
+                self.assertEqual(tcp_dap_exchange(s, bytes([0x02, 0x01])), bytes([0x02, 0x01]))
+                dpidr = tcp_dap_exchange(s, bytes([0x05, 0x00, 0x01, 0x02]))
+                self.assertEqual(struct.unpack_from("<I", dpidr, 3)[0], 0x6BA02477)
+
+            # 2. Dedicated high-speed streaming client connects over the exact same TCP port 4441.
+            vars32 = [near_dap.StreamVar(0x24000000 + 4 * i, 4) for i in range(32)]
+            tcp_client = near_dap.TcpDapBackend("127.0.0.1", port=tcp_srv.bound_port)
+            try:
+                self.assertEqual(tcp_client.get_serial_number(), "NEARDAP-WIRED01")
+                info = tcp_client.stream_start(
+                    vars32,
+                    sample_rate_hz=4000,
+                    flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+                )
+                self.assertEqual(info["samples_per_batch"], 9)
+                b0 = tcp_client.read_stream_batch(timeout_s=1.0)
+                self.assertIsNotNone(b0)
+                assert b0 is not None
+                self.assertEqual((b0.frame_seq, b0.var_count, b0.sample_count), (0, 32, 9))
+                self.assertEqual(b0.samples[0][1][31], 31)
+
+                stats = tcp_client.stream_stop()
+                self.assertEqual(stats["samples_captured"], 18)
+                b1 = tcp_client.read_stream_batch(timeout_s=1.0)
+                self.assertIsNotNone(b1)
+                assert b1 is not None
+                self.assertTrue(b1.is_final)
+                self.assertEqual(b1.samples[-1][1][31], (17 << 8) | 31)
+            finally:
+                tcp_client.close()
+
+            # 3. Abrupt disconnect mid-stream must automatically stop streaming and release SWD.
+            stops_before = fake.stop_count
+            with socket.create_connection(("127.0.0.1", tcp_srv.bound_port), timeout=2.0) as s:
+                start_req = near_dap.encode_stream_start_req(
+                    [near_dap.StreamVar(0x24000000, 4)],
+                    sample_rate_hz=2000,
+                    flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+                )
+                s.sendall(
+                    struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(start_req), near_dap.TCP_STREAM_CTRL_REQ_TYPE, 0)
+                    + start_req
+                )
+                hdr = near_dap.recv_exact(s, 8)
+                assert hdr is not None
+                sig, length, ptype, _ = struct.unpack("<IHBB", hdr)
+                self.assertEqual((sig, ptype), (near_dap.TCP_SIGNATURE, near_dap.TCP_STREAM_CTRL_RSP_TYPE))
+                rsp = near_dap.recv_exact(s, length)
+                assert rsp is not None
+                self.assertEqual(rsp[1], near_dap.STREAM_STATUS_OK)
+                # Drop connection without sending STREAM_STOP.
+
+            # 4. OpenOCD TCP client reconnects immediately and gets clean DAP frames (zero stray stream frames).
+            with socket.create_connection(("127.0.0.1", tcp_srv.bound_port), timeout=2.0) as s:
+                self.assertEqual(tcp_dap_exchange(s, bytes([0x00, 0xFE])), bytes([0x00, 0x01, 0x01]))
+                self.assertEqual(tcp_dap_exchange(s, bytes([0x02, 0x01])), bytes([0x02, 0x01]))
+                dpidr2 = tcp_dap_exchange(s, bytes([0x05, 0x00, 0x01, 0x02]))
+                self.assertEqual(struct.unpack_from("<I", dpidr2, 3)[0], 0x6BA02477)
+            self.assertGreater(fake.stop_count, stops_before)
+            self.assertFalse(fake.stream_active)
+        finally:
+            tcp_srv.stop()
+            wired_backend.close()
+
+    def test_tcp_bridge_legacy_at_unsupported_and_mock_usbip_coexistence(self) -> None:
+        # 1. Legacy AT backend (supports_stream=False) rejects stream control cleanly without breaking OpenOCD.
+        class LegacyWiredAtSerial:
+            def __init__(self) -> None:
+                self.baud = 115200
+                self.lines: list[str] = []
+
+            def set_baudrate(self, baud: int) -> None:
+                self.baud = baud
+
+            def flush_input(self) -> None:
+                self.lines.clear()
+
+            def read_some(self, _max_bytes: int = 2048) -> bytes:
+                return b""
+
+            def write(self, data: bytes) -> None:
+                cmd = data.decode("ascii", errors="ignore").strip()
+                if cmd == "AT+E5ROLE?":
+                    self.lines.extend(["+E5ROLE:AUTO,TARGET,ADV,E2AA00112233,000000000000", "OK"])
+                elif cmd.startswith("AT+E5BIN"):
+                    self.lines.append("ERROR")
+                elif cmd.startswith("AT+E5DAP="):
+                    tag = cmd[9:13]
+                    body = bytes.fromhex(cmd[13:])
+                    if body == bytes([0x00, 0x04]):
+                        self.lines.extend([f"+E5DAP:{tag}0006322E312E3200", "OK"])
+                    elif body == bytes([0x03]):
+                        self.lines.extend([f"+E5DAP:{tag}0300", "OK"])
+                    else:
+                        self.lines.extend([f"+E5DAP:{tag}{body[0]:02X}00", "OK"])
+
+            def readline(self, _timeout_s: float) -> str | None:
+                return self.lines.pop(0) if self.lines else None
+
+            def close(self) -> None:
+                pass
+
+        legacy_backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=False,
+            high_baud=2_000_000,
+            port_factory=lambda *_a, **_kw: LegacyWiredAtSerial(),
+        )
+        legacy_tcp = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, legacy_backend)
+        threading.Thread(target=legacy_tcp.serve_forever, daemon=True).start()
+        try:
+            self.assertFalse(legacy_backend.supports_stream)
+            with socket.create_connection(("127.0.0.1", legacy_tcp.bound_port), timeout=2.0) as s:
+                start_req = near_dap.encode_stream_start_req([near_dap.StreamVar(0x20000000, 4)], sample_rate_hz=1000)
+                s.sendall(
+                    struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(start_req), near_dap.TCP_STREAM_CTRL_REQ_TYPE, 0)
+                    + start_req
+                )
+                hdr = near_dap.recv_exact(s, 8)
+                assert hdr is not None
+                sig, length, ptype, _ = struct.unpack("<IHBB", hdr)
+                self.assertEqual((sig, ptype, length), (near_dap.TCP_SIGNATURE, near_dap.TCP_STREAM_CTRL_RSP_TYPE, 32))
+                rsp = near_dap.recv_exact(s, length)
+                assert rsp is not None
+                self.assertEqual(rsp[1], near_dap.STREAM_STATUS_PARAM_ERR)
+
+                # OpenOCD TCP request still works right after on the same connection.
+                req = bytes([0x00, 0x04])
+                s.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(req), near_dap.TCP_REQ_TYPE, 0) + req)
+                hdr2 = near_dap.recv_exact(s, 8)
+                assert hdr2 is not None
+                sig2, length2, ptype2, _ = struct.unpack("<IHBB", hdr2)
+                self.assertEqual((sig2, ptype2), (near_dap.TCP_SIGNATURE, near_dap.TCP_RSP_TYPE))
+                self.assertEqual(near_dap.recv_exact(s, length2), b"\x00\x062.1.2\x00")
+        finally:
+            legacy_tcp.stop()
+            legacy_backend.close()
+
+        # 2. USB/IP enumeration can coexist with a TCP client's exclusive streaming session.
+        mock_backend = near_dap.MockDapBackend("NEARDAP-MOCKSTREAM")
+        desc = near_dap.VirtualCmsisDapDescriptors(
+            protocol="v2",
+            vid=near_dap.DEFAULT_VID,
+            pid=near_dap.DEFAULT_PID,
+            serial_number=mock_backend.get_serial_number(),
+        )
+        usbip_srv = near_dap.UsbipServer("127.0.0.1", 0, desc, mock_backend)
+        tcp_srv = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, mock_backend)
+        threading.Thread(target=usbip_srv.serve_forever, daemon=True).start()
+        threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
+        try:
+            with socket.create_connection(("127.0.0.1", usbip_srv.bound_port), timeout=2.0) as usb:
+                usb.sendall(struct.pack(">HHI32s", near_dap.USBIP_VERSION, near_dap.OP_REQ_IMPORT, 0, b"1-1"))
+                self.assertIsNotNone(near_dap.recv_exact(usb, 8 + 312))
+
+                st, _, _ = usbip_submit(usb, 1, near_dap.USBIP_DIR_OUT, 1, 2, out_data=b"\x00\x04")
+                self.assertEqual(st, 0)
+                self.assertEqual(usbip_submit(usb, 2, near_dap.USBIP_DIR_IN, 1, 512)[2], b"\x00\x062.1.2\x00")
+
+                # Stream over TCP bridge while USB/IP remains attached.
+                tcp_client = near_dap.TcpDapBackend("127.0.0.1", port=tcp_srv.bound_port)
+                try:
+                    info = tcp_client.stream_start(
+                        [near_dap.StreamVar(0x20000000, 4), near_dap.StreamVar(0x20000004, 2)],
+                        sample_rate_hz=2000,
+                        flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS,
+                    )
+                    self.assertEqual(info["record_bytes"], 8)
+                    batch = tcp_client.read_stream_batch(timeout_s=1.0)
+                    self.assertIsNotNone(batch)
+                    assert batch is not None
+                    self.assertEqual(batch.var_count, 2)
+                    self.assertGreater(batch.sample_count, 0)
+                    usbip_submit(usb, 3, near_dap.USBIP_DIR_OUT, 1, 4, out_data=b"\x05\x00\x01\x02")
+                    self.assertEqual(usbip_submit(usb, 4, near_dap.USBIP_DIR_IN, 1, 512)[2], b"\x05\x00\x07")
+                    stats = tcp_client.stream_stop()
+                    self.assertGreater(stats["samples_captured"], 0)
+                finally:
+                    tcp_client.close()
+
+                deadline = time.monotonic() + 2
+                while mock_backend._target_owner is not None and time.monotonic() < deadline:
+                    time.sleep(0.005)
+                st, _, _ = usbip_submit(usb, 5, near_dap.USBIP_DIR_OUT, 1, 4, out_data=b"\x05\x00\x01\x02")
+                self.assertEqual(st, 0)
+                st, _, dpidr2 = usbip_submit(usb, 6, near_dap.USBIP_DIR_IN, 1, 512)
+                self.assertEqual(st, 0)
+                self.assertEqual(struct.unpack_from("<I", dpidr2, 3)[0], 0x6BA02477)
+        finally:
+            usbip_srv.stop()
+            tcp_srv.stop()
+            mock_backend.close()
+
+    def test_sle_mac_normalization_and_extended_status(self) -> None:
+        self.assertIsNone(near_dap.normalize_sle_mac("any"))
+        self.assertIsNone(near_dap.normalize_sle_mac("  ANY  "))
+        self.assertEqual(near_dap.normalize_sle_mac("e2:82:6b:f1:71:4e"), "E2826BF1714E")
+        self.assertEqual(near_dap.normalize_sle_mac("E2-82-6B-F1-71-4E"), "E2826BF1714E")
+        self.assertEqual(near_dap.normalize_sle_mac("e2826bf1714e"), "E2826BF1714E")
+        for bad in ("", "000000000000", "E30000000001", "FFFFFFFFFFFF", "E2826B", "E2ZZ00112233"):
+            with self.assertRaises(ValueError):
+                near_dap.normalize_sle_mac(bad)
+
+        # Legacy 29-byte status with CONNECTING (state=6) still parses cleanly.
+        legacy_raw = (
+            struct.pack("<BBHIBBBBBHH", 2, 0x41, 512, 921600, 0, 1, 6, 0, 4, 0x0C, 0)
+            + bytes.fromhex("E20000000001")
+            + bytes.fromhex("E20000000002")
+        )
+        legacy_st = near_dap.parse_bin_status(legacy_raw)
+        self.assertEqual(legacy_st["link_state"], "CONNECTING")
+        self.assertIsNone(legacy_st["pinned_mac"])
+
+        # Extended 35-byte status exposes pinned_mac when bit3 (peer_pinned) is set.
+        ext_pinned_raw = (
+            struct.pack("<BBHIBBBBBHH", 2, 0x4F, 512, 921600, 0, 1, 5, 2, 10, 0x0C, 1500)
+            + bytes.fromhex("E20000000001")
+            + bytes.fromhex("E20000000002")
+            + bytes.fromhex("E20000000002")
+        )
+        ext_st = near_dap.parse_bin_status(ext_pinned_raw)
+        self.assertTrue(ext_st["peer_pinned"])
+        self.assertEqual(ext_st["pinned_mac"], "E20000000002")
+
+        ext_unpinned_raw = (
+            struct.pack("<BBHIBBBBBHH", 2, 0x47, 512, 921600, 0, 1, 5, 2, 10, 0x0C, 1500)
+            + bytes.fromhex("E20000000001")
+            + bytes.fromhex("E20000000002")
+            + bytes.fromhex("E20000000002")
+        )
+        self.assertIsNone(near_dap.parse_bin_status(ext_unpinned_raw)["pinned_mac"])
+
+    def test_serial_backend_peer_pinning_unpair_and_mismatch_rejection(self) -> None:
+        class PeerBinFakeSerial:
+            def __init__(self, connected_peer: str = "E2826BF1714E") -> None:
+                self.baud = 921600
+                self.in_bin = True
+                self.rx_buf = bytearray()
+                self.out_buf = bytearray()
+                self.out_cond = threading.Condition()
+                self.local_mac = "E2BB006329A6"
+                self.connected_peer = connected_peer
+                self.pinned_mac: str | None = None
+                self.link_state = 6  # CONNECTING initially, transitions to READY on ping
+                self.pings_after_pin = 0
+                self.commands: list[tuple[int, bytes]] = []
+
+            def _push_out(self, data: bytes) -> None:
+                with self.out_cond:
+                    self.out_buf.extend(data)
+                    self.out_cond.notify_all()
+
+            def _status_payload(self) -> bytes:
+                ready = self.link_state == 5
+                flags = 0xC1 | (0x06 if ready else 0x00) | (0x08 if self.pinned_mac else 0x00)
+                peer_bytes = bytes.fromhex(self.connected_peer if ready else "000000000000")
+                pin_bytes = bytes.fromhex(self.pinned_mac) if self.pinned_mac else bytes(6)
+                return (
+                    struct.pack(
+                        "<BBHIBBBBBHH",
+                        2,
+                        flags,
+                        512,
+                        self.baud,
+                        0,
+                        1,
+                        self.link_state,
+                        2 if ready else 0,
+                        10 if ready else 4,
+                        0x0C,
+                        1500 if ready else 0,
+                    )
+                    + bytes.fromhex(self.local_mac)
+                    + peer_bytes
+                    + pin_bytes
+                )
+
+            def set_baudrate(self, baud: int) -> None:
+                self.baud = baud
+
+            def flush_input(self) -> None:
+                pass
+
+            def cancel_io(self) -> None:
+                with self.out_cond:
+                    self.out_cond.notify_all()
+
+            def write(self, data: bytes) -> None:
+                self.rx_buf.extend(data)
+                while True:
+                    parsed = near_dap.pop_bin_frame(self.rx_buf)
+                    if parsed is None:
+                        break
+                    msg_type, _flags, seq, payload = parsed
+                    self.commands.append((msg_type, payload))
+                    if msg_type == near_dap.BIN_CMD_NEW_SESSION:
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, payload))
+                    elif msg_type == near_dap.BIN_CMD_PING:
+                        self.pings_after_pin += 1
+                        if self.pings_after_pin >= 2:
+                            self.link_state = 5  # READY
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
+                    elif msg_type == near_dap.BIN_CMD_SET_ROLE:
+                        if payload[:2] == b"\x03\x00":
+                            self.link_state = 3  # SCAN
+                            self.pings_after_pin = 0
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
+                    elif msg_type == near_dap.BIN_CMD_SET_PEER:
+                        pinned = payload[0] != 0
+                        self.pinned_mac = payload[2:8].hex().upper() if pinned else None
+                        self.link_state = 6  # CONNECTING
+                        self.pings_after_pin = 0
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
+                    elif msg_type == near_dap.BIN_CMD_EXIT_BIN:
+                        self._push_out(near_dap.encode_bin_frame(msg_type, seq, b""))
+
+            def read_some(self, max_bytes: int = 2048) -> bytes:
+                with self.out_cond:
+                    if not self.out_buf:
+                        self.out_cond.wait(timeout=0.02)
+                    if not self.out_buf:
+                        return b""
+                    chunk = bytes(self.out_buf[:max_bytes])
+                    del self.out_buf[:max_bytes]
+                    return chunk
+
+            def readline(self, timeout_s: float = 0.2):
+                return None
+
+            def close(self) -> None:
+                pass
+
+        # 1. Binary mode --unpair + --peer + --peer-save + runtime set_peer("ANY")
+        fake_ok = PeerBinFakeSerial(connected_peer="E2826BF1714E")
+        backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=True,
+            high_baud=921600,
+            link_wait_s=2.0,
+            port_factory=lambda *a, **kw: fake_ok,
+            peer="e2:82:6b:f1:71:4e",
+            peer_save=True,
+            unpair=True,
+        )
+        try:
+            self.assertIn((near_dap.BIN_CMD_SET_ROLE, b"\x03\x00"), fake_ok.commands)
+            self.assertIn(
+                (near_dap.BIN_CMD_SET_PEER, b"\x01\x01" + bytes.fromhex("E2826BF1714E")),
+                fake_ok.commands,
+            )
+            assert backend.last_status is not None
+            self.assertEqual(backend.last_status["link_state"], "READY")
+            self.assertEqual(backend.last_status["peer_mac"], "E2826BF1714E")
+            self.assertEqual(backend.last_status["pinned_mac"], "E2826BF1714E")
+
+            ok_any, st_any = backend.set_peer("ANY", persist=True)
+            self.assertTrue(ok_any)
+            assert st_any is not None
+            self.assertFalse(st_any["peer_pinned"])
+            self.assertIsNone(st_any["pinned_mac"])
+            self.assertIn((near_dap.BIN_CMD_SET_PEER, b"\x00\x01"), fake_ok.commands)
+        finally:
+            backend.close()
+
+        # 2. Pinning board to its own local MAC is rejected
+        fake_self = PeerBinFakeSerial(connected_peer="E2826BF1714E")
+        with self.assertRaises(ValueError):
+            near_dap.SerialDapBackend(
+                "COM99",
+                wireless=True,
+                high_baud=921600,
+                link_wait_s=1.0,
+                port_factory=lambda *a, **kw: fake_self,
+                peer="E2BB006329A6",
+            )
+
+        # 3. Connecting to wrong target MAC while pinned raises OSError
+        fake_wrong = PeerBinFakeSerial(connected_peer="E29999999999")
+        with self.assertRaises(OSError):
+            near_dap.SerialDapBackend(
+                "COM99",
+                wireless=True,
+                high_baud=921600,
+                link_wait_s=2.0,
+                port_factory=lambda *a, **kw: fake_wrong,
+                peer="E2826BF1714E",
+            )
+
+        # 4. Legacy AT mode supports --unpair, --peer/--peer-save, and target MAC verification
+        class PeerAtFakeSerial:
+            def __init__(self, connected_peer: str = "E266778899AA") -> None:
+                self.lines: list[str] = []
+                self.cmds: list[str] = []
+                self.connected_peer = connected_peer
+
+            def set_baudrate(self, _baud: int) -> None:
+                pass
+
+            def flush_input(self) -> None:
+                self.lines.clear()
+
+            def read_some(self, _max_bytes: int = 2048) -> bytes:
+                return b""
+
+            def write(self, data: bytes) -> None:
+                cmd = data.decode("ascii", errors="ignore").strip()
+                if not cmd:
+                    return
+                self.cmds.append(cmd)
+                if cmd == "AT+E5ROLE?":
+                    self.lines.extend([f"+E5ROLE:AUTO,HOST,READY,E21122334455,{self.connected_peer}", "OK"])
+                elif cmd == "AT+E5ROLE=UNPAIR":
+                    self.lines.extend(["+E5ROLE:AUTO,HOST,SCAN,E21122334455,000000000000", "OK"])
+                elif cmd.startswith("AT+E5PEER="):
+                    val = cmd.split("=", 1)[1].split(",", 1)[0]
+                    self.lines.extend([f"+E5PEER:{val}", "OK"])
+
+            def readline(self, timeout_s: float = 0.2):
+                if self.lines:
+                    return self.lines.pop(0)
+                return None
+
+            def close(self) -> None:
+                pass
+
+        fake_at = PeerAtFakeSerial(connected_peer="E266778899AA")
+        at_backend = near_dap.SerialDapBackend(
+            "COM99",
+            wireless=True,
+            high_baud=0,
+            link_wait_s=1.0,
+            port_factory=lambda *a, **kw: fake_at,
+            peer="E266778899AA",
+            peer_save=True,
+            unpair=True,
+        )
+        try:
+            self.assertIn("AT+E5ROLE=UNPAIR", fake_at.cmds)
+            self.assertIn("AT+E5PEER=E266778899AA,SAVE", fake_at.cmds)
+        finally:
+            at_backend.close()
+
+        fake_at_wrong = PeerAtFakeSerial(connected_peer="E2AAAAAAAAAA")
+        with self.assertRaises(OSError):
+            near_dap.SerialDapBackend(
+                "COM99",
+                wireless=True,
+                high_baud=0,
+                link_wait_s=1.0,
+                port_factory=lambda *a, **kw: fake_at_wrong,
+                peer="E266778899AA",
+            )
 
 
 if __name__ == "__main__":

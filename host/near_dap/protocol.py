@@ -5,20 +5,36 @@
 
 from __future__ import annotations
 
+import dataclasses
 import socket
 import struct
-from typing import Optional, Tuple
+from typing import Optional, Sequence, Tuple
 
 from .constants import (
     BIN_BOOT_MODES,
     BIN_CRC_SIZE,
     BIN_HEADER_SIZE,
+    BIN_HOST_STATS_PAYLOAD_SIZE,
     BIN_LINK_STATES,
     BIN_MAGIC,
     BIN_PHY_NAMES,
     BIN_ROLES,
+    BIN_STATUS_EXT_PAYLOAD_SIZE,
     BIN_STATUS_PAYLOAD_SIZE,
+    BIN_STREAM_DEFAULT_BATCH_BYTES,
+    BIN_STREAM_MAX_PAYLOAD,
     DAP_PACKET_SIZE,
+    STREAM_BATCH_FLAG_DELTA_TS,
+    STREAM_BATCH_FLAG_FINAL,
+    STREAM_BATCH_FLAG_OVERRUN,
+    STREAM_BATCH_FLAG_SWD_ERR,
+    STREAM_BATCH_HDR_SIZE,
+    STREAM_MAX_VARS,
+    STREAM_PROTO_VERSION,
+    STREAM_START_RSP_SIZE,
+    STREAM_STATS_RSP_SIZE,
+    STREAM_SUBCMD_START,
+    STREAM_VAR_FLAG_DP_REG,
 )
 
 # Precomputed CRC-16/CCITT-FALSE lookup table (poly 0x1021, init 0xFFFF)
@@ -43,9 +59,15 @@ def crc16_ccitt(data: bytes) -> int:
     return crc
 
 
-def encode_bin_frame(msg_type: int, seq: int, payload: bytes = b"", flags: int = 0) -> bytes:
-    if len(payload) > DAP_PACKET_SIZE:
-        raise ValueError(f"Binary frame payload too large: {len(payload)} > {DAP_PACKET_SIZE}")
+def encode_bin_frame(
+    msg_type: int,
+    seq: int,
+    payload: bytes = b"",
+    flags: int = 0,
+    max_payload: int = DAP_PACKET_SIZE,
+) -> bytes:
+    if len(payload) > max_payload:
+        raise ValueError(f"Binary frame payload too large: {len(payload)} > {max_payload}")
     body = struct.pack("<BBHH", msg_type & 0xFF, flags & 0xFF, seq & 0xFFFF, len(payload)) + payload
     crc = crc16_ccitt(body)
     return BIN_MAGIC + body + struct.pack("<H", crc)
@@ -88,6 +110,23 @@ def pop_bin_frame(
         return (msg_type, flags, seq, payload)
 
 
+def normalize_sle_mac(value: str) -> Optional[str]:
+    """Validate and normalize an SLE peer MAC ('ANY' -> None, or 12 uppercase hex chars)."""
+    text = value.strip()
+    if not text:
+        raise ValueError("SLE MAC address must not be empty")
+    if text.upper() == "ANY":
+        return None
+    cleaned = text.replace(":", "").replace("-", "").upper()
+    if len(cleaned) != 12 or any(c not in "0123456789ABCDEF" for c in cleaned):
+        raise ValueError(f"Invalid SLE MAC address '{value}': expected 12 hex digits or ANY")
+    if cleaned == "000000000000":
+        raise ValueError("All-zero SLE MAC is not valid; use ANY to clear peer pinning")
+    if int(cleaned[:2], 16) & 0x01:
+        raise ValueError(f"Invalid SLE MAC address '{value}': multicast/broadcast addresses are not allowed")
+    return cleaned
+
+
 def parse_bin_status(payload: bytes) -> dict:
     if len(payload) < BIN_STATUS_PAYLOAD_SIZE:
         raise ValueError(f"Short status payload: {len(payload)} < {BIN_STATUS_PAYLOAD_SIZE}")
@@ -106,16 +145,22 @@ def parse_bin_status(payload: bytes) -> dict:
     ) = struct.unpack_from("<BBHIBBBBBHH", payload, 0)
     local_mac = payload[17:23].hex().upper()
     peer_mac = payload[23:29].hex().upper()
+    peer_pinned = bool(flags & 0x08)
+    pinned_mac: Optional[str] = None
+    if len(payload) >= BIN_STATUS_EXT_PAYLOAD_SIZE:
+        raw_pinned = payload[29:35].hex().upper()
+        pinned_mac = raw_pinned if peer_pinned and raw_pinned != "000000000000" else None
     return {
         "proto_ver": proto_ver,
         "flags": flags,
         "sle_enabled": bool(flags & 0x01),
         "connected": bool(flags & 0x02),
         "host_ready": bool(flags & 0x04),
-        "peer_pinned": bool(flags & 0x08),
+        "peer_pinned": peer_pinned,
         "advertising": bool(flags & 0x10),
         "scanning": bool(flags & 0x20),
         "pipelined": bool(flags & 0x40),
+        "stream_supported": bool(flags & 0x80),
         "packet_size": packet_size,
         "baudrate": baudrate,
         "saved_mode": BIN_BOOT_MODES.get(saved_mode, str(saved_mode)),
@@ -128,6 +173,7 @@ def parse_bin_status(payload: bytes) -> dict:
         "mtu_size": mtu_size,
         "local_mac": local_mac,
         "peer_mac": peer_mac,
+        "pinned_mac": pinned_mac,
     }
 
 
@@ -204,3 +250,282 @@ def recv_exact(sock: socket.socket, size: int) -> Optional[bytes]:
             raise EOFError("Peer closed connection mid-packet")
         chunks.extend(part)
     return bytes(chunks)
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamVar:
+    """Single target MCU variable descriptor for onboard autonomous sampling."""
+
+    addr: int
+    size: int = 4
+    is_dp_reg: bool = False
+
+
+@dataclasses.dataclass
+class StreamBatch:
+    """Decoded batch frame pushed from Target WS63 (~1200 B payload)."""
+
+    version: int
+    flags: int
+    session_id: int
+    frame_seq: int
+    first_sample_idx: int
+    base_ts_us: int
+    sample_count: int
+    record_bytes: int
+    var_count: int
+    raw_len: int
+    samples: list[Tuple[int, Tuple[int, ...]]]
+    received_ns: int = 0
+
+    @property
+    def delta_ts(self) -> bool:
+        return bool(self.flags & STREAM_BATCH_FLAG_DELTA_TS)
+
+    @property
+    def is_final(self) -> bool:
+        return bool(self.flags & STREAM_BATCH_FLAG_FINAL)
+
+    @property
+    def had_overrun(self) -> bool:
+        return bool(self.flags & STREAM_BATCH_FLAG_OVERRUN)
+
+    @property
+    def had_swd_error(self) -> bool:
+        return bool(self.flags & STREAM_BATCH_FLAG_SWD_ERR)
+
+
+_STREAM_START_HDR = struct.Struct("<BBBBIIHHB3sI")
+_STREAM_VAR_ENTRY = struct.Struct("<IBBH")
+_STREAM_START_RSP = struct.Struct("<BBBBHHHHIIIII")
+_STREAM_STATS_RSP = struct.Struct("<BBBBHHIIIIIIIIIIQQ")
+_STREAM_HOST_STATS = struct.Struct("<BBHIIIIIIIQQ")
+_STREAM_BATCH_HDR = struct.Struct("<BBHIIQHBB")
+_SIZE_FMT = {1: "B", 2: "H", 4: "I"}
+
+
+def encode_stream_start_req(
+    variables: Sequence[StreamVar],
+    sample_rate_hz: int,
+    *,
+    swd_clock_hz: int = 8_000_000,
+    flags: int = 0,
+    max_batch_bytes: int = BIN_STREAM_DEFAULT_BATCH_BYTES,
+    max_flush_ms: int = 20,
+    ap_index: int = 0,
+    csw_base: int = 0,
+) -> bytes:
+    if not 1 <= len(variables) <= STREAM_MAX_VARS:
+        raise ValueError(f"variables must contain 1..{STREAM_MAX_VARS} entries")
+    if not 1 <= sample_rate_hz <= 50_000:
+        raise ValueError("sample_rate_hz must be in 1..50000")
+    if not 64 <= max_batch_bytes <= BIN_STREAM_MAX_PAYLOAD:
+        raise ValueError(f"max_batch_bytes must be in 64..{BIN_STREAM_MAX_PAYLOAD}")
+    out = bytearray(
+        _STREAM_START_HDR.pack(
+            STREAM_SUBCMD_START,
+            STREAM_PROTO_VERSION,
+            flags & 0xFF,
+            len(variables),
+            sample_rate_hz,
+            swd_clock_hz,
+            max_batch_bytes,
+            max_flush_ms,
+            ap_index & 0xFF,
+            b"\x00\x00\x00",
+            csw_base & 0xFFFFFFFF,
+        )
+    )
+    for var in variables:
+        if var.size not in (1, 2, 4):
+            raise ValueError(f"Unsupported variable size: {var.size}")
+        vflags = STREAM_VAR_FLAG_DP_REG if var.is_dp_reg else 0
+        out.extend(_STREAM_VAR_ENTRY.pack(var.addr & 0xFFFFFFFF, var.size, vflags, 0))
+    return bytes(out)
+
+
+def parse_stream_start_rsp(payload: bytes) -> dict:
+    if len(payload) < STREAM_START_RSP_SIZE:
+        raise ValueError(f"Short stream start response: {len(payload)} < {STREAM_START_RSP_SIZE}")
+    (
+        subcmd,
+        status,
+        record_bytes,
+        _reserved,
+        samples_per_batch,
+        batch_payload_bytes,
+        session_id,
+        _reserved2,
+        dpidr,
+        timer_clock_hz,
+        timer_load_ticks,
+        actual_rate_milli_hz,
+        csw_used,
+    ) = _STREAM_START_RSP.unpack_from(payload, 0)
+    return {
+        "subcmd": subcmd,
+        "status": status,
+        "record_bytes": record_bytes,
+        "samples_per_batch": samples_per_batch,
+        "batch_payload_bytes": batch_payload_bytes,
+        "session_id": session_id,
+        "dpidr": dpidr,
+        "timer_clock_hz": timer_clock_hz,
+        "timer_load_ticks": timer_load_ticks,
+        "actual_rate_hz": actual_rate_milli_hz / 1000.0,
+        "csw_used": csw_used,
+    }
+
+
+def parse_stream_target_stats(payload: bytes) -> dict:
+    if len(payload) < STREAM_STATS_RSP_SIZE:
+        raise ValueError(f"Short stream stats response: {len(payload)} < {STREAM_STATS_RSP_SIZE}")
+    (
+        subcmd,
+        status,
+        running,
+        var_count,
+        session_id,
+        _reserved,
+        samples_captured,
+        samples_dropped_overrun,
+        batches_built,
+        batches_sent,
+        batches_dropped_tx,
+        swd_errors,
+        swd_read_us_min,
+        swd_read_us_max,
+        swd_read_us_avg,
+        sle_credit_waits,
+        start_ts_us,
+        last_ts_us,
+    ) = _STREAM_STATS_RSP.unpack_from(payload, 0)
+    return {
+        "subcmd": subcmd,
+        "status": status,
+        "running": bool(running),
+        "var_count": var_count,
+        "session_id": session_id,
+        "samples_captured": samples_captured,
+        "samples_dropped_overrun": samples_dropped_overrun,
+        "batches_built": batches_built,
+        "batches_sent": batches_sent,
+        "batches_dropped_tx": batches_dropped_tx,
+        "swd_errors": swd_errors,
+        "swd_read_us_min": swd_read_us_min,
+        "swd_read_us_max": swd_read_us_max,
+        "swd_read_us_avg": swd_read_us_avg,
+        "sle_credit_waits": sle_credit_waits,
+        "start_ts_us": start_ts_us,
+        "last_ts_us": last_ts_us,
+    }
+
+
+def parse_stream_host_stats(payload: bytes) -> dict:
+    if len(payload) < BIN_HOST_STATS_PAYLOAD_SIZE:
+        raise ValueError(f"Short host stream stats: {len(payload)} < {BIN_HOST_STATS_PAYLOAD_SIZE}")
+    (
+        sink_only,
+        ring_used,
+        session_id,
+        sle_rx_frames,
+        sle_rx_bytes,
+        sle_rx_seq_gaps,
+        uart_tx_frames,
+        uart_tx_drops,
+        sle_rx_last_frame_len,
+        _reserved2,
+        sle_rx_first_us,
+        sle_rx_last_us,
+    ) = _STREAM_HOST_STATS.unpack_from(payload, 0)
+    elapsed_us = max(0, sle_rx_last_us - sle_rx_first_us)
+    # Use (sle_rx_bytes - first_frame_len) or total bytes when frames > 1 for exact interval rate
+    sle_kib_s = 0.0
+    if elapsed_us > 0 and sle_rx_frames > 1:
+        sle_kib_s = (sle_rx_bytes / (elapsed_us / 1e6)) / 1024.0
+    return {
+        "sink_only": bool(sink_only),
+        "ring_used": ring_used,
+        "session_id": session_id,
+        "sle_rx_frames": sle_rx_frames,
+        "sle_rx_bytes": sle_rx_bytes,
+        "sle_rx_seq_gaps": sle_rx_seq_gaps,
+        "uart_tx_frames": uart_tx_frames,
+        "uart_tx_drops": uart_tx_drops,
+        "sle_rx_last_frame_len": sle_rx_last_frame_len,
+        "sle_rx_first_us": sle_rx_first_us,
+        "sle_rx_last_us": sle_rx_last_us,
+        "sle_rx_elapsed_us": elapsed_us,
+        "sle_rx_KiB_per_s": round(sle_kib_s, 2),
+    }
+
+
+def parse_stream_batch(
+    payload: bytes, var_sizes: Optional[Sequence[int]] = None, *, received_ns: int = 0
+) -> StreamBatch:
+    if len(payload) < STREAM_BATCH_HDR_SIZE:
+        raise ValueError(f"Short stream batch payload: {len(payload)} < {STREAM_BATCH_HDR_SIZE}")
+    (
+        version,
+        flags,
+        session_id,
+        frame_seq,
+        first_sample_idx,
+        base_ts_us,
+        sample_count,
+        record_bytes,
+        var_count,
+    ) = _STREAM_BATCH_HDR.unpack_from(payload, 0)
+    expected_len = STREAM_BATCH_HDR_SIZE + sample_count * record_bytes
+    if len(payload) < expected_len:
+        raise ValueError(f"Truncated stream batch: {len(payload)} < {expected_len}")
+
+    delta_ts = bool(flags & STREAM_BATCH_FLAG_DELTA_TS)
+    if var_sizes is None:
+        sizes = tuple(4 for _ in range(var_count))
+    else:
+        sizes = tuple(var_sizes)
+        if len(sizes) != var_count:
+            raise ValueError(f"var_sizes length {len(sizes)} != var_count {var_count}")
+
+    ts_fmt = "H" if delta_ts else "I"
+    rec_struct = struct.Struct("<" + ts_fmt + "".join(_SIZE_FMT[s] for s in sizes))
+    if rec_struct.size != record_bytes:
+        raise ValueError(f"Record size mismatch: struct={rec_struct.size} header={record_bytes}")
+
+    samples: list[Tuple[int, Tuple[int, ...]]] = []
+    offset = STREAM_BATCH_HDR_SIZE
+    if delta_ts:
+        cur_ts = base_ts_us
+        for idx in range(sample_count):
+            fields = rec_struct.unpack_from(payload, offset)
+            offset += record_bytes
+            if idx > 0:
+                cur_ts += fields[0]
+            samples.append((cur_ts, fields[1:]))
+    else:
+        hi_base = base_ts_us & ~0xFFFFFFFF
+        lo_base = base_ts_us & 0xFFFFFFFF
+        for _ in range(sample_count):
+            fields = rec_struct.unpack_from(payload, offset)
+            offset += record_bytes
+            ts_lo = fields[0]
+            ts_full = hi_base + ts_lo
+            if ts_lo < lo_base:
+                ts_full += 0x100000000
+            samples.append((ts_full, fields[1:]))
+
+    return StreamBatch(
+        version=version,
+        flags=flags,
+        session_id=session_id,
+        frame_seq=frame_seq,
+        first_sample_idx=first_sample_idx,
+        base_ts_us=base_ts_us,
+        sample_count=sample_count,
+        record_bytes=record_bytes,
+        var_count=var_count,
+        raw_len=expected_len,
+        samples=samples,
+        received_ns=received_ns,
+    )
