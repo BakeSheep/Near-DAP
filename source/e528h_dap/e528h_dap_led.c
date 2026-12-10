@@ -19,7 +19,7 @@
 #define LED_BIT_NS 1260U
 #define LED_ZERO_HIGH_NS 350U
 #define LED_ONE_HIGH_NS 900U
-#define LED_CALIBRATION_US 100U
+#define LED_CALIBRATION_US 1000U
 #define LED_ACTIVITY_US 1500000ULL
 #define LED_BOOT_PULSE_US 300000ULL
 #define LED_IDENTIFY_MAX_MS 10000U
@@ -37,7 +37,6 @@
 #define LED_SLEW_SLOW 24U
 #define LED_SLEW_FAST 48U
 #define LED_CURVE_SEGMENTS 32U
-#define LED_HIGH_RATE_STREAM_HZ 5000U
 
 #define LED_COLOR_WIRED_IDLE 0x060000U
 #define LED_COLOR_SLE_ADV 0x000006U
@@ -114,7 +113,8 @@ void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool 
 
 void e528h_dap_led_note_stream(e528h_stream_sink_t sink)
 {
-    note_activity(sink, LED_FAST);
+    /* Hold steady bright during autonomous streaming to eliminate 30 us IRQ-off jitter on Host and Target. */
+    note_activity(sink, LED_SOLID);
 }
 
 void e528h_dap_led_clear_activity(e528h_stream_sink_t sink)
@@ -159,11 +159,17 @@ static void calibrate_pixel_timing(void)
     uint32_t samples[3] = {0};
     uint32_t valid = 0U;
     for (uint32_t i = 0U; i < 3U; i++) {
+        unsigned int irq = osal_irq_lock();
         uint64_t start_us = uapi_tcxo_get_us();
         uint32_t start_cycles = (uint32_t)rdcycle();
+        osal_irq_restore(irq);
         uapi_tcxo_delay_us(LED_CALIBRATION_US);
-        uint32_t elapsed_cycles = (uint32_t)rdcycle() - start_cycles;
-        uint32_t elapsed_us = (uint32_t)(uapi_tcxo_get_us() - start_us);
+        irq = osal_irq_lock();
+        uint64_t end_us = uapi_tcxo_get_us();
+        uint32_t end_cycles = (uint32_t)rdcycle();
+        osal_irq_restore(irq);
+        uint32_t elapsed_cycles = end_cycles - start_cycles;
+        uint32_t elapsed_us = (uint32_t)(end_us - start_us);
         if (elapsed_us > 0U && elapsed_cycles >= elapsed_us) {
             samples[valid++] = (elapsed_cycles + elapsed_us / 2U) / elapsed_us;
         }
@@ -298,8 +304,8 @@ static int led_task(void *arg)
                 osal_irq_restore(irq);
                 base = g_colors[sink];
                 if (sink == stream) {
-                    /* Hold steady bright during >=5 kHz streaming to eliminate 30 us IRQ-off jitter. */
-                    pattern = (e528h_dap_stream_rate_hz() >= LED_HIGH_RATE_STREAM_HZ) ? LED_SOLID : LED_FAST;
+                    /* Hold steady bright across all streaming rates so 30 us IRQ-off LED writes never inject jitter. */
+                    pattern = LED_SOLID;
                 } else if (now < activity.until_us) {
                     pattern = activity.pattern;
                 }

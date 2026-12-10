@@ -204,6 +204,7 @@ bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], 
 bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
                                uint32_t *credit_waits_out, const volatile bool *abort_flag);
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots);
+void e528h_dap_sle_set_stream_interval_boost(bool active);
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist);
 bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist);
 bool e528h_dap_sle_unpair_all(void);

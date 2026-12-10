@@ -245,12 +245,22 @@ static void calibrate_cycles_per_us(void)
     if (g_cycles_calibrated) {
         return;
     }
+    /* Take (tcxo, rdcycle) in the same order under brief IRQ lock at both ends so TCXO call latency cancels out. */
+    unsigned int irq = osal_irq_lock();
     uint64_t t0 = uapi_tcxo_get_us();
     uint32_t c0 = (uint32_t)rdcycle();
-    uapi_tcxo_delay_us(250U);
-    uint32_t elapsed_cyc = (uint32_t)rdcycle() - c0;
-    uint32_t elapsed_us = (uint32_t)(uapi_tcxo_get_us() - t0);
-    if (elapsed_us >= 200U) {
+    osal_irq_restore(irq);
+
+    uapi_tcxo_delay_us(2000U);
+
+    irq = osal_irq_lock();
+    uint64_t t1 = uapi_tcxo_get_us();
+    uint32_t c1 = (uint32_t)rdcycle();
+    osal_irq_restore(irq);
+
+    uint32_t elapsed_cyc = c1 - c0;
+    uint32_t elapsed_us = (uint32_t)(t1 - t0);
+    if (elapsed_us >= 1500U) {
         uint32_t mhz = (elapsed_cyc + (elapsed_us / 2U)) / elapsed_us;
         if (mhz >= 40U && mhz <= 480U) {
             g_cycles_per_us = mhz;
@@ -1973,7 +1983,8 @@ void e528h_dap_stream_start_tasks(void)
     osal_task *tx_task = osal_kthread_create(stream_tx_task, NULL, "E528hStrmTx", 0x1400);
     if (samp_task != NULL && tx_task != NULL) {
         osal_kthread_set_priority(samp_task, 10);
-        osal_kthread_set_priority(tx_task, 16);
+        /* Drain TX batches right below E528hSamp and above bt_sdk(12)/bth_sdk(13)/interactive DAP(14). */
+        osal_kthread_set_priority(tx_task, 11);
         g_stream_ready = true;
         osal_kfree(samp_task);
         osal_kfree(tx_task);

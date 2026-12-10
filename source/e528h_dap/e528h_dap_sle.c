@@ -4,6 +4,7 @@
  * See LICENSE and LICENSE-EXCEPTION for full terms.
  */
 
+#include <stddef.h>
 #include <string.h>
 #include "e528h_dap_transport.h"
 #include "DAP.h"
@@ -14,13 +15,18 @@
 #include "sle_device_discovery.h"
 #include "sle_ssap_client.h"
 #include "sle_ssap_server.h"
+#include "sle_transmition_manager.h"
 #include "soc_osal.h"
 #include "tcxo.h"
+#include "timer.h"
 
 /* 1500-byte MTU + DLE lets 512-byte CMSIS-DAP packets travel in a single SLE air frame. */
 #define SLE_DAP_MTU 1500U
 #define SLE_DAP_MIN_MTU (DAP_PACKET_SIZE + sizeof(uint32_t) + 8U)
 #define SLE_DAP_INTERVAL 0x0CU
+#define SLE_DAP_STREAM_INTERVAL 0x20U /* 4.00 ms high-throughput autonomous streaming interval */
+#define SLE_CREDIT_WAIT_STEP_US 400U
+#define SLE_STREAM_LED_REFRESH_US 500000ULL
 #define SLE_DAP_QUEUE_DEPTH 8U
 #define SLE_DAP_SUPERVISION_TIMEOUT 0x96U /* 1.5 s (150 * 10 ms) */
 #define SLE_DAP_RSSI_POLL_US 2000000ULL
@@ -172,15 +178,100 @@ static volatile int8_t g_link_rssi;
 static volatile bool g_phy_fallback_tried;
 static volatile uint32_t g_intv_update_seq;
 static volatile errcode_t g_intv_update_status = ERRCODE_SUCC;
+static osal_semaphore g_intv_update_sem;
+static bool g_intv_update_sem_ready;
+static bool g_stream_intv_boosted;
+static uint16_t g_pre_stream_interval = SLE_DAP_INTERVAL;
+static uint64_t g_last_stream_led_us;
+
+static osal_semaphore g_sle_credit_sem;
+static bool g_sle_credit_sem_ready;
+static timer_handle_t g_sle_credit_timer;
+static bool g_sle_credit_timer_ready;
+static volatile bool g_sle_credit_timer_armed;
+static volatile uint32_t g_sle_credit_waiters;
+
+static void sle_credit_wake_waiters(void)
+{
+    if (!g_sle_credit_sem_ready) {
+        return;
+    }
+    unsigned int irq = osal_irq_lock();
+    uint32_t waiters = g_sle_credit_waiters;
+    g_sle_credit_waiters = 0U;
+    osal_irq_restore(irq);
+    while (waiters-- > 0U) {
+        osal_sem_up(&g_sle_credit_sem);
+    }
+}
+
+static void sle_credit_timer_cb(uintptr_t data)
+{
+    (void)data;
+    unsigned int irq = osal_irq_lock();
+    g_sle_credit_timer_armed = false;
+    uint32_t waiters = g_sle_credit_waiters;
+    g_sle_credit_waiters = 0U;
+    osal_irq_restore(irq);
+    while (waiters-- > 0U) {
+        osal_sem_up(&g_sle_credit_sem);
+    }
+}
+
+static void sle_send_data_cbk(uint16_t conn_id, sle_link_qos_state_t link_state)
+{
+    if (conn_id == g_connection && link_state != SLE_QOS_BUSY) {
+        sle_credit_wake_waiters();
+    }
+}
+
+static void sle_wait_credit_step(uint32_t step_us)
+{
+    if (!g_sle_credit_sem_ready || !g_sle_credit_timer_ready) {
+        osal_msleep(1U);
+        return;
+    }
+    unsigned int irq = osal_irq_lock();
+    bool need_arm = !g_sle_credit_timer_armed;
+    if (need_arm) {
+        g_sle_credit_timer_armed = true;
+    }
+    g_sle_credit_waiters++;
+    osal_irq_restore(irq);
+
+    if (need_arm) {
+        if (uapi_timer_start(g_sle_credit_timer, step_us, sle_credit_timer_cb, 0U) != ERRCODE_SUCC) {
+            sle_credit_timer_cb(0U);
+            osal_msleep(1U);
+            return;
+        }
+    }
+    if (osal_sem_down_timeout(&g_sle_credit_sem, 10U) != OSAL_SUCCESS) {
+        irq = osal_irq_lock();
+        if (g_sle_credit_waiters > 0U) {
+            g_sle_credit_waiters--;
+        }
+        osal_irq_restore(irq);
+    }
+}
 
 static bool wait_sle_tx_credit(uint32_t max_ms)
 {
+    if (gle_tx_acb_data_num_get() != 0U) {
+        return true;
+    }
     uint64_t deadline = uapi_tcxo_get_us() + (uint64_t)max_ms * 1000ULL;
     while (gle_tx_acb_data_num_get() == 0U) {
-        if (uapi_tcxo_get_us() >= deadline) {
+        uint64_t now = uapi_tcxo_get_us();
+        if (now >= deadline) {
             return false;
         }
-        uapi_tcxo_delay_us(150U);
+        uint64_t rem = deadline - now;
+        uint32_t step = (rem < SLE_CREDIT_WAIT_STEP_US) ? (uint32_t)rem : SLE_CREDIT_WAIT_STEP_US;
+        if (step < 100U) {
+            step = 100U;
+        }
+        sle_wait_credit_step(step);
     }
     return true;
 }
@@ -599,7 +690,7 @@ static void start_scan(void)
 static void notify_target_release(void)
 {
     static sle_dap_request_t release = {0};
-    (void)osal_msg_queue_write_copy(g_target_requests, &release, sizeof(release), 0);
+    (void)osal_msg_queue_write_copy(g_target_requests, &release, (uint32_t)offsetof(sle_dap_request_t, frame), 0);
 }
 
 static void advertising_started(uint32_t announce_id, errcode_t status)
@@ -801,6 +892,9 @@ static void conn_param_updated(uint16_t conn_id, errcode_t status, const sle_con
                     (unsigned)param->interval, (unsigned)param->latency);
         }
         g_intv_update_seq++;
+        if (g_intv_update_sem_ready) {
+            osal_sem_up(&g_intv_update_sem);
+        }
     }
 }
 
@@ -849,6 +943,9 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
             g_tx_phy = SLE_PHY_1M;
             g_mcs = SLE_MCS_04;
             g_conn_interval = SLE_DAP_INTERVAL;
+            g_stream_intv_boosted = false;
+            g_pre_stream_interval = SLE_DAP_INTERVAL;
+            g_last_stream_led_us = 0ULL;
             g_mtu_size = 0U;
             g_link_rssi = 0;
             g_phy_fallback_tried = false;
@@ -929,6 +1026,9 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
             g_tx_phy = SLE_PHY_1M;
             g_mcs = SLE_MCS_04;
             g_conn_interval = SLE_DAP_INTERVAL;
+            g_stream_intv_boosted = false;
+            g_pre_stream_interval = SLE_DAP_INTERVAL;
+            g_last_stream_led_us = 0ULL;
             g_mtu_size = 0U;
             g_link_rssi = 0;
             g_phy_fallback_tried = false;
@@ -938,6 +1038,7 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
         osal_irq_restore(irq);
 
         if (was_active) {
+            sle_credit_wake_waiters();
             e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
             if (role == E528H_ROLE_TARGET) {
                 e528h_dap_abort_transfer(session);
@@ -1081,7 +1182,11 @@ static void received_reply(uint8_t client_id, uint16_t conn_id, ssapc_handle_val
         uint16_t payload_len = (uint16_t)(data->data_len - sizeof(uint32_t));
         if (payload_len <= E528H_STREAM_MAX_PAYLOAD) {
             if (e528h_dap_bin_push_stream_data((uint16_t)(tag & 0xFFFFU), data->data + sizeof(uint32_t), payload_len)) {
-                e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
+                uint64_t now = g_last_sle_rx_us;
+                if (g_last_stream_led_us == 0ULL || (now - g_last_stream_led_us) >= SLE_STREAM_LED_REFRESH_US) {
+                    g_last_stream_led_us = now;
+                    e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
+                }
             }
         }
         return;
@@ -1114,7 +1219,8 @@ static void received_request(uint8_t server_id, uint16_t conn_id, ssaps_req_writ
         e528h_dap_abort_transfer(session);
         return;
     }
-    (void)osal_msg_queue_write_copy(g_target_requests, &g_rx_req_scratch, sizeof(g_rx_req_scratch), 0);
+    uint32_t copy_len = (uint32_t)(offsetof(sle_dap_request_t, frame) + data->length);
+    (void)osal_msg_queue_write_copy(g_target_requests, &g_rx_req_scratch, copy_len, 0);
 }
 
 static int serve_requests_task(void *arg)
@@ -1124,7 +1230,8 @@ static int serve_requests_task(void *arg)
     bool first_reply = true;
     for (;;) {
         uint32_t length = sizeof(g_tgt_req_buf);
-        if (osal_msg_queue_read_copy(g_target_requests, &g_tgt_req_buf, &length, OSAL_WAIT_FOREVER) != OSAL_SUCCESS) {
+        if (osal_msg_queue_read_copy(g_target_requests, &g_tgt_req_buf, &length, OSAL_WAIT_FOREVER) != OSAL_SUCCESS ||
+            length < offsetof(sle_dap_request_t, frame)) {
             continue;
         }
         unsigned int irq = osal_irq_lock();
@@ -1140,7 +1247,9 @@ static int serve_requests_task(void *arg)
             first_reply = true;
         }
         if (role != E528H_ROLE_TARGET || g_tgt_req_buf.packet_size == 0 || g_tgt_req_buf.connection_epoch != epoch ||
-            g_tgt_req_buf.conn_id != conn_id) {
+            g_tgt_req_buf.conn_id != conn_id ||
+            length < (offsetof(sle_dap_request_t, frame) + sizeof(g_tgt_req_buf.frame.sequence) +
+                      g_tgt_req_buf.packet_size)) {
             continue;
         }
 
@@ -1790,7 +1899,6 @@ bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *paylo
 
     uint64_t deadline = uapi_tcxo_get_us() + 80000ULL;
     for (uint8_t attempt = 0U; attempt < 16U; attempt++) {
-        uint64_t spin_until = uapi_tcxo_get_us() + 2000ULL;
         while (gle_tx_acb_data_num_get() == 0U) {
             if ((abort_flag != NULL && *abort_flag) || g_connection_epoch != epoch ||
                 g_connection != conn_id || g_active_role != E528H_ROLE_TARGET) {
@@ -1803,11 +1911,12 @@ bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *paylo
             if (now >= deadline) {
                 return false;
             }
-            if (now < spin_until) {
-                uapi_tcxo_delay_us(120U);
-            } else {
-                osal_msleep(1U);
+            uint64_t rem = deadline - now;
+            uint32_t step = (rem < SLE_CREDIT_WAIT_STEP_US) ? (uint32_t)rem : SLE_CREDIT_WAIT_STEP_US;
+            if (step < 100U) {
+                step = 100U;
             }
+            sle_wait_credit_step(step);
         }
 
         if ((abort_flag != NULL && *abort_flag) || g_connection_epoch != epoch ||
@@ -1828,9 +1937,46 @@ bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *paylo
         if (uapi_tcxo_get_us() >= deadline) {
             return false;
         }
-        osal_msleep(1U);
+        sle_wait_credit_step(SLE_CREDIT_WAIT_STEP_US);
     }
     return false;
+}
+
+void e528h_dap_sle_set_stream_interval_boost(bool active)
+{
+    uint16_t conn_id = SLE_DAP_NO_CONNECTION;
+    uint16_t target_slots = 0U;
+    unsigned int irq = osal_irq_lock();
+    if (active) {
+        if (g_active_role == E528H_ROLE_HOST && g_connection != SLE_DAP_NO_CONNECTION && !g_switching &&
+            !g_stream_intv_boosted && g_conn_interval < SLE_DAP_STREAM_INTERVAL) {
+            g_pre_stream_interval = (g_conn_interval >= 2U) ? g_conn_interval : SLE_DAP_INTERVAL;
+            g_stream_intv_boosted = true;
+            conn_id = g_connection;
+            target_slots = SLE_DAP_STREAM_INTERVAL;
+        }
+    } else if (g_stream_intv_boosted) {
+        g_stream_intv_boosted = false;
+        uint16_t restore = (g_pre_stream_interval >= 2U) ? g_pre_stream_interval : SLE_DAP_INTERVAL;
+        g_pre_stream_interval = SLE_DAP_INTERVAL;
+        if (g_active_role == E528H_ROLE_HOST && g_connection != SLE_DAP_NO_CONNECTION && !g_switching &&
+            g_conn_interval != restore) {
+            conn_id = g_connection;
+            target_slots = restore;
+        }
+    }
+    osal_irq_restore(irq);
+
+    if (conn_id != SLE_DAP_NO_CONNECTION && target_slots >= 2U) {
+        sle_connection_param_update_t param = {
+            .conn_id = conn_id,
+            .interval_min = target_slots,
+            .interval_max = target_slots,
+            .max_latency = 0U,
+            .supervision_timeout = SLE_DAP_SUPERVISION_TIMEOUT,
+        };
+        (void)sle_update_connect_param(&param);
+    }
 }
 
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots)
@@ -1841,9 +1987,15 @@ bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots)
     unsigned int irq = osal_irq_lock();
     uint16_t conn_id = g_connection;
     uint32_t prev_seq = g_intv_update_seq;
+    /* Explicit user interval overrides any automatic streaming boost/restore. */
+    g_stream_intv_boosted = false;
     osal_irq_restore(irq);
     if (conn_id == SLE_DAP_NO_CONNECTION) {
         return false;
+    }
+    if (g_intv_update_sem_ready) {
+        while (osal_sem_down_timeout(&g_intv_update_sem, 0U) == OSAL_SUCCESS) {
+        }
     }
 
     sle_connection_param_update_t param = {
@@ -1859,7 +2011,11 @@ bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots)
 
     uint64_t deadline = uapi_tcxo_get_us() + 500000ULL;
     while (g_intv_update_seq == prev_seq && uapi_tcxo_get_us() < deadline) {
-        osal_msleep(10);
+        if (g_intv_update_sem_ready) {
+            (void)osal_sem_down_timeout(&g_intv_update_sem, 50U);
+        } else {
+            osal_msleep(10);
+        }
     }
     return g_intv_update_seq != prev_seq && g_intv_update_status == ERRCODE_SUCC;
 }
@@ -2010,6 +2166,10 @@ static bool register_ssap_callbacks(void)
         .mtu_changed_cb = server_mtu_changed,
         .write_request_cb = received_request,
     };
+    sle_transmission_callbacks_t trans_callbacks = {
+        .send_data_cb = sle_send_data_cbk,
+    };
+    (void)sle_transmission_register_callbacks(&trans_callbacks);
     return check_status("register client callbacks", ssapc_register_callbacks(&client_callbacks)) &&
            check_status("register server callbacks", ssaps_register_callbacks(&server_callbacks));
 }
@@ -2188,6 +2348,15 @@ void e528h_dap_sle_start(void)
     }
     if (osal_mutex_init(&g_target_tx_mutex) == OSAL_SUCCESS) {
         g_target_tx_mutex_ready = true;
+    }
+    if (osal_sem_init(&g_sle_credit_sem, 0) == OSAL_SUCCESS) {
+        g_sle_credit_sem_ready = true;
+    }
+    if (osal_sem_init(&g_intv_update_sem, 0) == OSAL_SUCCESS) {
+        g_intv_update_sem_ready = true;
+    }
+    if (uapi_timer_create(TIMER_INDEX_1, &g_sle_credit_timer) == ERRCODE_SUCC) {
+        g_sle_credit_timer_ready = true;
     }
     load_nv_config();
     init_local_address(false);

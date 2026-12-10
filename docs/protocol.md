@@ -110,7 +110,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`1.5 s` connect / `2.0 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
   - Restored NV bonds (`SLE_PAIR_PAIRED`) explicitly trigger `sle_pair_remote_device()` to re-enable link encryption before MTU exchange, and `auth_complete_cb` clears stale/mismatched keys automatically.
   - While single-board Wi-Fi DAP is `READY`, while a wired USB-UART DAP session holds the local SWD port, or throughout an active wired binary session (`BIN_SESSION_FLAG_WIRED` / wired DAP traffic until exit or role switch), `TARGET` SLE radio is paused so nearby unpinned SLE hosts cannot hijack the target board between debug operations.
-- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, `1.5 s` (`0x96`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
+- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) interactive connection interval (automatically boosted to `0x20` / `4.00 ms` while SLE autonomous streaming runs and restored on stop unless overridden by `SET_INTV`), `1.5 s` (`0x96`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
 - **Air Frame**:
   - `[tag (u32le), dap_payload (1..512 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
     The two high bits of binary DAP tags are `10` for standard clients and `11` for the native backend. SLE targets echo the tag.
@@ -178,10 +178,10 @@ All patterns use a smooth gamma-shaped breathing curve and one-time startup timi
 | --- | --- |
 | Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) | Bright fast-pulsing white (overrides all states) |
 | Boot alive (`300 ms` on power-up) | Soft white pulse |
-| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native/stream, steady bright at `>=5 kHz` stream to avoid IRQ jitter; dim green idle while wired binary active) |
-| SLE `READY` / active / streaming | Blue (gentle idle breath, slow breath = CMSIS-DAP, fast breath = native/stream) |
+| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native DAP, steady bright during autonomous streaming to eliminate 30 µs IRQ-off jitter; dim green idle while wired binary active) |
+| SLE `READY` / active / streaming | Blue (gentle idle breath, slow breath = CMSIS-DAP, fast breath = native DAP, steady bright during autonomous streaming on both Host and Target) |
 | SLE `ADV` / `SCAN` / `CONNECTING` | Dim blue very slow breath (`ADV`), medium blue breath (`SCAN`), blue double-pulse (`CONNECTING`) |
-| Wi-Fi `READY` / active / streaming | Warm amber (gentle idle breath, slow/fast breath on activity) |
+| Wi-Fi `READY` / active / streaming | Warm amber (gentle idle breath, slow/fast breath on DAP activity, steady bright during autonomous streaming) |
 | Wi-Fi `JOINING` / `DHCP` | Amber medium breath |
 | Wi-Fi error / `RETRY` / unauthorized peer denied | Red double-pulse |
 

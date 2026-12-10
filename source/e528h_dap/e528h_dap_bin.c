@@ -664,6 +664,7 @@ static void signal_tx_ready(void)
     }
 }
 
+__attribute__((section(".patch.text.on.sram")))
 static uint32_t frame_stream_slot_inplace(bin_stream_slot_t *s)
 {
     uint16_t slen = s->len;
@@ -1120,15 +1121,20 @@ static void bin_uart_rx_cb(const void *buffer, uint16_t length, bool error)
     const uint8_t *src = (const uint8_t *)buffer;
     uint32_t head = g_rx_head;
     uint32_t tail = g_rx_tail;
-    for (uint16_t i = 0; i < length; i++) {
-        uint32_t next = (head + 1U) & BIN_RX_RING_MASK;
-        if (next == tail) {
-            break;
+    uint32_t free_space = (tail - head - 1U) & BIN_RX_RING_MASK;
+    uint32_t to_copy = ((uint32_t)length < free_space) ? (uint32_t)length : free_space;
+    if (to_copy > 0U) {
+        uint32_t first = BIN_RX_RING_SIZE - head;
+        if (first > to_copy) {
+            first = to_copy;
         }
-        g_rx_ring[head] = src[i];
-        head = next;
+        (void)memcpy(g_rx_ring + head, src, first);
+        if (to_copy > first) {
+            (void)memcpy(g_rx_ring, src + first, to_copy - first);
+        }
+        __asm__ volatile("" ::: "memory");
+        g_rx_head = (head + to_copy) & BIN_RX_RING_MASK;
     }
-    g_rx_head = head;
     if (!g_rx_sem_signaled && g_bin_sem_ready) {
         g_rx_sem_signaled = true;
         osal_sem_up(&g_bin_sem);
@@ -1340,6 +1346,7 @@ static bool retire_bin_session(void)
     g_stream_host_sink_only = false;
     osal_irq_restore(irq);
     e528h_dap_bin_abort_stream_tx();
+    e528h_dap_sle_set_stream_interval_boost(false);
     if (g_sle_session_used) {
         e528h_dap_sle_restart_host_link();
         g_sle_session_used = false;
@@ -1389,8 +1396,10 @@ static int bin_sle_reply_task(void *arg)
                 osal_irq_restore(irq);
                 if (g_async_rsp[0] == STREAM_SUBCMD_START && rsp_len >= 10U) {
                     e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
+                    e528h_dap_sle_set_stream_interval_boost(true);
                 } else if (g_async_rsp[0] == STREAM_SUBCMD_STOP) {
                     e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
+                    e528h_dap_sle_set_stream_interval_boost(false);
                 }
                 if (g_async_rsp[0] == STREAM_SUBCMD_STOP && !drain_stream_tx(BIN_STREAM_DRAIN_TIMEOUT_US)) {
                     g_async_rsp[1] = STREAM_STATUS_STOP_TIMEOUT;
@@ -1436,6 +1445,12 @@ static uint16_t build_scan_payload(uint8_t *out, bool active_scan)
         offset = (uint16_t)(offset + BIN_SCAN_ENTRY_SIZE);
     }
     return offset;
+}
+
+static bool is_fast_inline_wired_dap(uint8_t cmd)
+{
+    return cmd == ID_DAP_Info || cmd == ID_DAP_HostStatus || cmd == ID_DAP_SWJ_Clock ||
+           cmd == ID_DAP_TransferConfigure || cmd == ID_DAP_SWD_Configure;
 }
 
 static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uint16_t len, bool native)
@@ -1520,6 +1535,20 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                     send_bin_frame(type, BIN_STATUS_CRC_ERR, g_expected_seq, NULL, 0U);
                 }
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            if (g_wired_pending == 0U && is_fast_inline_wired_dap(payload[0])) {
+                if (payload[0] != ID_DAP_Info) {
+                    g_bin_wired_used = true;
+                    if (!g_sle_session_used && !g_bin_wired_session_paused) {
+                        g_bin_wired_session_paused = true;
+                        e528h_dap_sle_set_wired_session_busy(true);
+                    }
+                }
+                bin_seq_advance(seq);
+                uint16_t rsp_len = e528h_dap_execute(payload, len, g_wired_dap_rsp, wired_session, native);
+                store_reply_cache(BIN_CMD_DAP_WIRED, seq, BIN_STATUS_OK, g_wired_dap_rsp, rsp_len);
+                send_bin_frame(BIN_CMD_DAP_WIRED, BIN_STATUS_OK, seq, g_wired_dap_rsp, rsp_len);
                 return BIN_ACTION_CONTINUE;
             }
             if (queue_wired_command(seq, payload, len, native)) {
@@ -1875,6 +1904,7 @@ static void check_sle_stream_keepalive(void)
         g_sle_stream_pending_keepalive_us = 0ULL;
         osal_irq_restore(irq);
         e528h_dap_bin_abort_stream_tx();
+        e528h_dap_sle_set_stream_interval_boost(false);
         e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
         const uint8_t stop_cmd[] = { STREAM_SUBCMD_STOP };
         uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
@@ -1924,6 +1954,81 @@ static int bin_worker_task(void *arg)
 
         bool exited = false;
         while (g_resync_pos < g_resync_len || g_rx_tail != g_rx_head) {
+            if (state == BIN_PARSE_BODY) {
+                uint16_t rem = (uint16_t)(body_len - idx);
+                if (g_resync_pos < g_resync_len) {
+                    uint16_t avail = (uint16_t)(g_resync_len - g_resync_pos);
+                    uint16_t chunk = (rem < avail) ? rem : avail;
+                    (void)memcpy(g_rx_body + idx, g_resync_buf + g_resync_pos, chunk);
+                    g_resync_pos = (uint16_t)(g_resync_pos + chunk);
+                    idx = (uint16_t)(idx + chunk);
+                } else {
+                    uint32_t head = g_rx_head;
+                    uint32_t tail = g_rx_tail;
+                    if (head != tail) {
+                        uint32_t avail = (head >= tail) ? (head - tail) : (BIN_RX_RING_SIZE - tail);
+                        uint16_t chunk = (rem < avail) ? rem : (uint16_t)avail;
+                        (void)memcpy(g_rx_body + idx, g_rx_ring + tail, chunk);
+                        __asm__ volatile("" ::: "memory");
+                        g_rx_tail = (tail + chunk) & BIN_RX_RING_MASK;
+                        idx = (uint16_t)(idx + chunk);
+                    }
+                }
+                if (idx < body_len) {
+                    continue;
+                }
+                uint8_t type = g_rx_hdr[0];
+                uint16_t seq = get_u16_le(g_rx_hdr + 2);
+                uint16_t payload_len = get_u16_le(g_rx_hdr + 4);
+                uint16_t rx_crc = get_u16_le(g_rx_body + payload_len);
+                uint16_t calc_crc = crc16_ccitt_update(0xFFFFU, g_rx_hdr, 6U);
+                calc_crc = crc16_ccitt_update(calc_crc, g_rx_body, payload_len);
+                state = BIN_PARSE_MAGIC_0;
+                idx = 0U;
+                if (rx_crc == calc_crc) {
+                    g_bin_last_valid_rx_us = uapi_tcxo_get_us();
+                    g_bin_rx_error_streak = 0U;
+                    bool native = (g_rx_hdr[1] & BIN_FLAG_NATIVE_DAP) != 0U;
+                    bin_dispatch_action_t action = dispatch_bin_frame(type, seq, g_rx_body, payload_len, native);
+                    if (action == BIN_ACTION_EXIT_AT) {
+                        switch_uart0_to_at();
+                        exited = true;
+                    } else if (action == BIN_ACTION_REBOOT) {
+                        switch_uart0_to_at();
+                        e528h_dap_reboot_now();
+                        exited = true;
+                    }
+                } else {
+                    if (type >= BIN_CMD_PING && type <= BIN_CMD_REBOOT && type != BIN_CMD_TRANSFER_ABORT) {
+                        if (g_seq_armed && seq == g_expected_seq) {
+                            g_gap_nacked = true;
+                        }
+                        send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
+                    }
+                    /* Recover any subsequent pipelined frame that bled into a truncated body. */
+                    uint16_t resync_at = body_len;
+                    for (uint16_t k = 0U; k + 1U < body_len; k++) {
+                        if (g_rx_body[k] == BIN_MAGIC_0 && g_rx_body[k + 1U] == BIN_MAGIC_1) {
+                            resync_at = k;
+                            break;
+                        }
+                    }
+                    if (resync_at == body_len && body_len > 0U && g_rx_body[body_len - 1U] == BIN_MAGIC_0) {
+                        resync_at = (uint16_t)(body_len - 1U);
+                    }
+                    if (resync_at < body_len && g_resync_pos == g_resync_len) {
+                        uint16_t rem_bytes = (uint16_t)(body_len - resync_at);
+                        (void)memcpy(g_resync_buf, g_rx_body + resync_at, rem_bytes);
+                        g_resync_pos = 0U;
+                        g_resync_len = rem_bytes;
+                    }
+                }
+                if (exited) {
+                    break;
+                }
+                continue;
+            }
+
             uint8_t byte;
             if (g_resync_pos < g_resync_len) {
                 byte = g_resync_buf[g_resync_pos++];
@@ -1968,57 +2073,6 @@ static int bin_worker_task(void *arg)
                             body_len = (uint16_t)(payload_len + BIN_CRC_SIZE);
                             idx = 0U;
                             state = BIN_PARSE_BODY;
-                        }
-                    }
-                    break;
-                case BIN_PARSE_BODY:
-                    g_rx_body[idx++] = byte;
-                    if (idx == body_len) {
-                        uint8_t type = g_rx_hdr[0];
-                        uint16_t seq = get_u16_le(g_rx_hdr + 2);
-                        uint16_t payload_len = get_u16_le(g_rx_hdr + 4);
-                        uint16_t rx_crc = get_u16_le(g_rx_body + payload_len);
-                        uint16_t calc_crc = crc16_ccitt_update(0xFFFFU, g_rx_hdr, 6U);
-                        calc_crc = crc16_ccitt_update(calc_crc, g_rx_body, payload_len);
-                        state = BIN_PARSE_MAGIC_0;
-                        idx = 0U;
-                        if (rx_crc == calc_crc) {
-                            g_bin_last_valid_rx_us = uapi_tcxo_get_us();
-                            g_bin_rx_error_streak = 0U;
-                            bool native = (g_rx_hdr[1] & BIN_FLAG_NATIVE_DAP) != 0U;
-                            bin_dispatch_action_t action = dispatch_bin_frame(type, seq, g_rx_body, payload_len, native);
-                            if (action == BIN_ACTION_EXIT_AT) {
-                                switch_uart0_to_at();
-                                exited = true;
-                            } else if (action == BIN_ACTION_REBOOT) {
-                                switch_uart0_to_at();
-                                e528h_dap_reboot_now();
-                                exited = true;
-                            }
-                        } else {
-                            if (type >= BIN_CMD_PING && type <= BIN_CMD_REBOOT && type != BIN_CMD_TRANSFER_ABORT) {
-                                if (g_seq_armed && seq == g_expected_seq) {
-                                    g_gap_nacked = true;
-                                }
-                                send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                            }
-                            /* Recover any subsequent pipelined frame that bled into a truncated body. */
-                            uint16_t resync_at = body_len;
-                            for (uint16_t k = 0U; k + 1U < body_len; k++) {
-                                if (g_rx_body[k] == BIN_MAGIC_0 && g_rx_body[k + 1U] == BIN_MAGIC_1) {
-                                    resync_at = k;
-                                    break;
-                                }
-                            }
-                            if (resync_at == body_len && body_len > 0U && g_rx_body[body_len - 1U] == BIN_MAGIC_0) {
-                                resync_at = (uint16_t)(body_len - 1U);
-                            }
-                            if (resync_at < body_len && g_resync_pos == g_resync_len) {
-                                uint16_t rem = (uint16_t)(body_len - resync_at);
-                                (void)memcpy(g_resync_buf, g_rx_body + resync_at, rem);
-                                g_resync_pos = 0U;
-                                g_resync_len = rem;
-                            }
                         }
                     }
                     break;
@@ -2147,21 +2201,22 @@ void e528h_dap_bin_start(void)
     }
     osal_task *rx_task = osal_kthread_create(bin_worker_task, NULL, "E528hDapBin", 0x2000);
     if (rx_task != NULL) {
-        osal_kthread_set_priority(rx_task, 18);
+        osal_kthread_set_priority(rx_task, 15);
         osal_kfree(rx_task);
     } else {
         osal_printk("E528H BIN DAP: could not start rx worker\r\n");
     }
     osal_task *tx_task = osal_kthread_create(bin_sle_reply_task, NULL, "E528hDapBinTx", 0x2000);
     if (tx_task != NULL) {
-        osal_kthread_set_priority(tx_task, 18);
+        osal_kthread_set_priority(tx_task, 15);
         osal_kfree(tx_task);
     } else {
         osal_printk("E528H BIN DAP: could not start tx worker\r\n");
     }
     osal_task *wired_task = osal_kthread_create(bin_wired_task, NULL, "E528hWired", 0x1000);
     if (wired_task != NULL) {
-        osal_kthread_set_priority(wired_task, 19);
+        /* Keep one level below E528hDapBin so TRANSFER_ABORT preempts busy wired SWD transfers immediately. */
+        osal_kthread_set_priority(wired_task, 16);
         osal_kfree(wired_task);
     } else {
         osal_printk("E528H BIN DAP: could not start wired command worker\r\n");

@@ -940,8 +940,8 @@ void e528h_dap_wifi_start(void)
     task = osal_kthread_create(wifi_worker, NULL, "E528hDapWifi", 0x2000);
     commands = osal_kthread_create(wifi_command_worker, NULL, "E528hWifiCmd", 0x1400);
     if (task != NULL && commands != NULL) {
-        osal_kthread_set_priority(task, 15);
-        osal_kthread_set_priority(commands, 15);
+        osal_kthread_set_priority(task, 14);
+        osal_kthread_set_priority(commands, 14);
         osal_kfree(task);
         osal_kfree(commands);
         g_wifi_ready = true;
