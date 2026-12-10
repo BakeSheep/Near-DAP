@@ -22,8 +22,11 @@ param(
 
     [switch]$PeerSave,
 
-    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair', 'PeerStatus', 'PeerSet', 'PeerAny', 'PeerAnySave', 'Scan')]
-    [string]$RoleAction = ''
+    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair', 'PeerStatus', 'PeerSet', 'PeerAny', 'PeerAnySave', 'Scan', 'ActiveScan', 'Identify')]
+    [string]$RoleAction = '',
+
+    [ValidateRange(0, 10000)]
+    [int]$ActionMs = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -101,8 +104,13 @@ function Invoke-PeerCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine
     return $null
 }
 
-function Invoke-ScanCommand([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs = 1500) {
-    $Serial.Write("AT+E5SCAN?`r`n")
+function Invoke-ScanCommand([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs = 1500, [switch]$Active, [int]$DurationMs = 0) {
+    $cmd = if ($Active) {
+        if ($DurationMs -gt 0) { "AT+E5SCAN=$DurationMs" } else { 'AT+E5SCAN' }
+    } else {
+        'AT+E5SCAN?'
+    }
+    $Serial.Write("$cmd`r`n")
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     $entries = @()
     $sawHeader = $false
@@ -125,13 +133,33 @@ function Invoke-ScanCommand([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs
         } elseif ($line -eq 'OK' -and $sawHeader) {
             return ,$entries
         } elseif ($line -eq 'ERROR') {
-            throw "$Port rejected AT+E5SCAN? with ERROR."
+            throw "$Port rejected $cmd with ERROR."
         }
     }
     if ($sawHeader) {
         return ,$entries
     }
     return $null
+}
+
+function Invoke-IdentifyCommand([System.IO.Ports.SerialPort]$Serial, [int]$DurationMs = 0, [int]$TimeoutMs = 1500) {
+    $cmd = if ($DurationMs -gt 0) { "AT+E5ID=$DurationMs" } else { 'AT+E5ID' }
+    $Serial.Write("$cmd`r`n")
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -eq 'OK') {
+            return $true
+        }
+        if ($line -eq 'ERROR') {
+            throw "$Port rejected $cmd with ERROR."
+        }
+    }
+    return $false
 }
 
 function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [string]$ExpectedPeer = '', [int]$WaitMs = 6000) {
@@ -282,10 +310,36 @@ try {
     }
 
     if ($RoleAction) {
-        if ($RoleAction -eq 'Scan') {
-            $entries = Invoke-ScanCommand $serial 1500
+        if ($RoleAction -eq 'Identify') {
+            $ok = Invoke-IdentifyCommand $serial $ActionMs 1000
+            if (-not $ok) {
+                Start-Sleep -Milliseconds 120
+                $serial.DiscardInBuffer()
+                $ok = Invoke-IdentifyCommand $serial $ActionMs 1500
+            }
+            if (-not $ok) {
+                throw "$Port did not reply to AT+E5ID. Make sure updated Near-DAP firmware is flashed."
+            }
+            $msLabel = if ($ActionMs -gt 0) { "${ActionMs}ms" } else { '3000ms' }
+            Write-Host "Flashing identify LED on $Port ($msLabel)."
+            return
+        }
+        if ($RoleAction -in @('Scan', 'ActiveScan')) {
+            $isActive = ($RoleAction -eq 'ActiveScan')
+            if ($isActive -and $ActionMs -gt 0 -and ($ActionMs -lt 200 -or $ActionMs -gt 3000)) {
+                throw '-ActionMs for ActiveScan must be between 200 and 3000.'
+            }
+            $baseScanMs = if ($ActionMs -gt 0) { $ActionMs } else { 1200 }
+            $scanTimeout = if ($isActive) { $baseScanMs + 2500 } else { 1500 }
+            $entries = Invoke-ScanCommand $serial $scanTimeout -Active:$isActive -DurationMs $ActionMs
             if ($null -eq $entries) {
-                throw "$Port did not reply to AT+E5SCAN?. Make sure updated Near-DAP firmware is flashed."
+                Start-Sleep -Milliseconds 120
+                $serial.DiscardInBuffer()
+                $entries = Invoke-ScanCommand $serial $scanTimeout -Active:$isActive -DurationMs $ActionMs
+            }
+            if ($null -eq $entries) {
+                $cmdName = if ($isActive) { 'AT+E5SCAN' } else { 'AT+E5SCAN?' }
+                throw "$Port did not reply to $cmdName. Make sure updated Near-DAP firmware is flashed."
             }
             if ($entries.Count -eq 0) {
                 Write-Host 'Nearby Near-DAP targets: NONE'

@@ -20,8 +20,11 @@ from .constants import (
     BIN_CMD_DAP_SLE,
     BIN_CMD_DAP_WIRED,
     BIN_CMD_EXIT_BIN,
+    BIN_CMD_IDENTIFY,
     BIN_CMD_NEW_SESSION,
     BIN_CMD_PING,
+    BIN_CMD_REBOOT,
+    BIN_CMD_SCAN,
     BIN_CMD_SET_INTV,
     BIN_CMD_SET_PEER,
     BIN_CMD_SET_ROLE,
@@ -34,6 +37,7 @@ from .constants import (
     BIN_HOST_CTRL_GET_STATS,
     BIN_HOST_CTRL_SET_SINK_ONLY,
     BIN_MAGIC,
+    BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
     BIN_STATUS_OK,
     BIN_STATUS_PAYLOAD_SIZE,
@@ -66,6 +70,8 @@ from .constants import (
     TCP_STREAM_CTRL_REQ_TYPE,
     TCP_STREAM_CTRL_RSP_TYPE,
     TCP_STREAM_DATA_TYPE,
+    WIFI_DISCOVERY_PORT,
+    WIFI_DISCOVERY_REQUEST,
 )
 from .protocol import (
     StreamBatch,
@@ -74,11 +80,13 @@ from .protocol import (
     encode_bin_frame,
     encode_stream_start_req,
     normalize_sle_mac,
+    parse_bin_scan_response,
     parse_bin_status,
     parse_stream_batch,
     parse_stream_host_stats,
     parse_stream_start_rsp,
     parse_stream_target_stats,
+    parse_wifi_discovery_reply,
     pop_bin_frame,
 )
 from .serial_win32 import Win32SerialPort
@@ -549,6 +557,7 @@ class SerialDapBackend(DapBackend):
 
     ROLE_RE = re.compile(r"^\+E5ROLE:([A-Z]+),([A-Z]+),([A-Z]+),([0-9A-F]{12}),([0-9A-F]{12})$")
     PEER_RE = re.compile(r"^\+E5PEER:(ANY|[0-9A-F]{12})$")
+    SCAN_RE = re.compile(r"^\+E5SCAN:([0-9A-F]{12}),(-?\d+),(ANY|[0-9A-F]{12}),(\d+)$")
     BIN_OK_RE = re.compile(r"^\+E5BIN:OK,(\d+),(\d+)$")
 
     def __init__(
@@ -964,6 +973,12 @@ class SerialDapBackend(DapBackend):
             time.sleep(0.02)
             self._serial.flush_input()
             at_status = self._query_role_unlocked()
+            if at_status is None:
+                # If the board was left in binary mode at another baudrate, the 115200 AT traffic
+                # above triggers framing-error auto-fallback back to 115200 AT.
+                time.sleep(0.08)
+                self._serial.flush_input()
+                at_status = self._query_role_unlocked()
             if at_status is not None:
                 boot_mode, active_role, link_state, local_mac, peer_mac = at_status
                 self._serial_number = f"NEARDAP-{local_mac}"
@@ -1179,6 +1194,86 @@ class SerialDapBackend(DapBackend):
             self.last_status = st
         return (status == BIN_STATUS_OK, st)
 
+    def _scan_targets_at_unlocked(self, active: bool, duration_ms: int) -> list[dict]:
+        cmd = f"AT+E5SCAN={duration_ms}\r\n" if active else "AT+E5SCAN?\r\n"
+        self._serial.write(cmd.encode("ascii"))
+        timeout_s = (duration_ms / 1000.0 + 2.0) if active else 1.5
+        deadline = time.monotonic() + timeout_s
+        targets: list[dict] = []
+        saw_reply = False
+        while time.monotonic() < deadline:
+            line = self._serial.readline(min(0.2, max(0.03, deadline - time.monotonic())))
+            if line is None:
+                continue
+            if line == "+E5SCAN:NONE":
+                saw_reply = True
+                continue
+            m = self.SCAN_RE.match(line)
+            if m:
+                saw_reply = True
+                pin_val = m.group(3)
+                targets.append(
+                    {
+                        "mac": m.group(1),
+                        "rssi": int(m.group(2)),
+                        "peer_pinned": pin_val != "ANY",
+                        "pinned_mac": None if pin_val == "ANY" else pin_val,
+                        "age_ms": int(m.group(4)),
+                    }
+                )
+                continue
+            if line == "OK" and saw_reply:
+                return targets
+            if line == "ERROR":
+                raise RuntimeError("Board rejected SLE scan command")
+        raise TimeoutError("Timed out waiting for AT+E5SCAN response")
+
+    def scan_targets(self, *, active: bool = False, duration_ms: int = 1200) -> list[dict]:
+        """Read nearby SLE target cache or trigger an active discovery scan (200..3000 ms)."""
+        if active and not (200 <= duration_ms <= 3000):
+            raise ValueError("duration_ms must be in 200..3000 for active scan")
+        if not self._binary_mode:
+            with self._at_lock:
+                return self._scan_targets_at_unlocked(active, duration_ms)
+        payload = struct.pack("<BH", 1, duration_ms) if active else b"\x00"
+        timeout_s = max(1.5, duration_ms / 1000.0 + 2.0) if active else 1.0
+        res = self._bin_command_active(BIN_CMD_SCAN, payload, timeout_s=timeout_s)
+        if res is None:
+            raise TimeoutError("BIN_CMD_SCAN timed out")
+        status, rsp = res
+        if status == BIN_STATUS_BUSY:
+            raise RuntimeError("Board is busy and cannot run an active SLE scan right now")
+        if status != BIN_STATUS_OK:
+            raise RuntimeError(f"BIN_CMD_SCAN failed with status 0x{status:02X}")
+        return parse_bin_scan_response(rsp)["targets"]
+
+    def identify(self, duration_ms: int = 3000) -> bool:
+        """Flash the board's WS2812 LED white for duration_ms (0..10000; 0 stops identify)."""
+        if not (0 <= duration_ms <= 10000):
+            raise ValueError("duration_ms must be in 0..10000")
+        if not self._binary_mode:
+            with self._at_lock:
+                self._serial.write(f"AT+E5ID={duration_ms}\r\n".encode("ascii"))
+                deadline = time.monotonic() + 1.0
+                while time.monotonic() < deadline:
+                    line = self._serial.readline(min(0.2, max(0.03, deadline - time.monotonic())))
+                    if line == "OK":
+                        return True
+                    if line == "ERROR":
+                        return False
+                return False
+        res = self._bin_command_active(BIN_CMD_IDENTIFY, struct.pack("<H", duration_ms), timeout_s=1.0)
+        return res is not None and res[0] == BIN_STATUS_OK
+
+    def reboot(self) -> bool:
+        """Request a clean chip reboot over binary UART (BIN_CMD_REBOOT) or AT+RST."""
+        if not self._binary_mode:
+            with self._at_lock:
+                self._serial.write(b"AT+RST\r\n")
+                return True
+        res = self._bin_command_active(BIN_CMD_REBOOT, b"", timeout_s=1.0)
+        return res is not None and res[0] == BIN_STATUS_OK
+
     # -- Autonomous onboard timed sampling & unidirectional streaming API --
     @property
     def stream_rx_stats(self) -> dict:
@@ -1277,6 +1372,7 @@ class SerialDapBackend(DapBackend):
         max_flush_ms: int = 20,
         ap_index: int = 0,
         csw_base: int = 0,
+        keepalive_ms: int = 0,
     ) -> dict:
         req = encode_stream_start_req(
             variables,
@@ -1287,6 +1383,7 @@ class SerialDapBackend(DapBackend):
             max_flush_ms=max_flush_ms,
             ap_index=ap_index,
             csw_base=csw_base,
+            keepalive_ms=keepalive_ms,
         )
         self.clear_stream_queue()
         self._stream_var_sizes = tuple(v.size for v in variables)
@@ -1896,6 +1993,7 @@ class WifiTcpDapBackend(DapBackend):
         max_flush_ms: int = 20,
         ap_index: int = 0,
         csw_base: int = 0,
+        keepalive_ms: int = 0,
     ) -> dict:
         req = encode_stream_start_req(
             variables,
@@ -1906,6 +2004,7 @@ class WifiTcpDapBackend(DapBackend):
             max_flush_ms=max_flush_ms,
             ap_index=ap_index,
             csw_base=csw_base,
+            keepalive_ms=keepalive_ms,
         )
         self.clear_stream_queue()
         self._stream_var_sizes = tuple(v.size for v in variables)
@@ -1962,6 +2061,41 @@ class WifiTcpDapBackend(DapBackend):
         with self._tx_lock:
             self._drop_socket(self._sock, "Backend closed")
         self._rx_thread.join(timeout=1.5)
+
+
+def discover_wifi_probes(
+    timeout_s: float = 1.0,
+    broadcast_addr: str = "255.255.255.255",
+    port: int = WIFI_DISCOVERY_PORT,
+) -> list[dict]:
+    """Broadcast a LAN UDP discovery probe; only Wi-Fi probes allowlisting this host reply."""
+    found: dict[Tuple[str, str], dict] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        sock.settimeout(min(0.15, max(0.05, timeout_s)))
+        sock.sendto(WIFI_DISCOVERY_REQUEST, (broadcast_addr, port))
+        deadline = time.monotonic() + max(0.05, timeout_s)
+        retransmit_at = time.monotonic() + timeout_s * 0.45 if timeout_s >= 0.4 else None
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                break
+            if retransmit_at is not None and now >= retransmit_at:
+                sock.sendto(WIFI_DISCOVERY_REQUEST, (broadcast_addr, port))
+                retransmit_at = None
+            sock.settimeout(min(0.15, max(0.02, deadline - now)))
+            try:
+                data, sender = sock.recvfrom(256)
+            except socket.timeout:
+                continue
+            parsed = parse_wifi_discovery_reply(data)
+            if parsed is not None:
+                parsed["sender_ip"] = sender[0]
+                found[(parsed["mac"], parsed["ipv4"])] = parsed
+    finally:
+        sock.close()
+    return sorted(found.values(), key=lambda item: (-item["rssi"], item["mac"]))
 
 
 TcpDapBackend = WifiTcpDapBackend

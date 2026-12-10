@@ -60,6 +60,7 @@
 #define STREAM_TX_RING_SLOTS 16U
 #define STREAM_TX_RING_MASK (STREAM_TX_RING_SLOTS - 1U)
 #define STREAM_STOP_TIMEOUT_US 800000ULL
+#define STREAM_KEEPALIVE_MIN_MS 500U
 #define STREAM_CONSEC_OVERRUN_YIELD 32U
 
 /* Hardware TIMER_2 registers (V150 timer block, dedicated to autonomous sampler) */
@@ -121,6 +122,7 @@ typedef struct {
     uint16_t samples_per_batch;
     uint16_t max_batch_bytes;
     uint32_t max_flush_us;
+    uint64_t keepalive_us;
     uint32_t sample_rate_hz;
     uint32_t swd_clock_hz;
     uint32_t csw_base;
@@ -168,6 +170,7 @@ static volatile bool g_stream_session_active;
 static volatile bool g_stream_tx_abort;
 static volatile uint32_t g_tick_pending;
 static volatile bool g_tick_sem_signaled;
+static volatile uint64_t g_last_keepalive_us;
 
 static uint16_t g_next_session_id;
 static uint32_t g_next_generation;
@@ -667,6 +670,31 @@ STREAM_HOT_FUNC static void append_sample_to_batch(uint8_t *dst, const stream_cf
     }
 }
 
+static void stop_sampling(bool abort);
+
+static bool stream_keepalive_expired(uint64_t now)
+{
+    uint64_t ka_us = g_cfg.keepalive_us;
+    if (ka_us == 0ULL) {
+        return false;
+    }
+    unsigned int irq = osal_irq_lock();
+    uint64_t latest = g_last_keepalive_us;
+    osal_irq_restore(irq);
+    uint64_t transport_rx = 0ULL;
+    if (g_cfg.transport.sink == E528H_STREAM_SINK_UART) {
+        transport_rx = e528h_dap_bin_last_rx_us();
+    } else if (g_cfg.transport.sink == E528H_STREAM_SINK_WIFI) {
+        transport_rx = e528h_dap_wifi_last_rx_us();
+    } else if (g_cfg.transport.sink == E528H_STREAM_SINK_SLE) {
+        transport_rx = e528h_dap_sle_last_rx_us();
+    }
+    if (transport_rx > latest) {
+        latest = transport_rx;
+    }
+    return now >= latest && (now - latest) >= ka_us;
+}
+
 STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
 {
     (void)arg;
@@ -701,7 +729,14 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                 g_tick_sem_signaled = false;
                 osal_irq_restore(irq);
                 consec_overrun = 0U;
-                if (count_in_batch > 0U && (uapi_tcxo_get_us() - base_ts_us) >= g_cfg.max_flush_us) {
+                uint64_t idle_now = uapi_tcxo_get_us();
+                if (stream_keepalive_expired(idle_now)) {
+                    irq = osal_irq_lock();
+                    stop_sampling(true);
+                    osal_irq_restore(irq);
+                    break;
+                }
+                if (count_in_batch > 0U && (idle_now - base_ts_us) >= g_cfg.max_flush_us) {
                     commit_batch(g_cfg.session_id, frame_seq++, first_idx, base_ts_us, count_in_batch,
                                  g_cfg.record_bytes, g_cfg.var_count, batch_flags, write_pos);
                     count_in_batch = 0U;
@@ -785,6 +820,12 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                 count_in_batch = 0U;
                 write_pos = STREAM_BATCH_HDR_SIZE;
                 batch_flags = base_batch_flags;
+                if (stream_keepalive_expired(t0)) {
+                    irq = osal_irq_lock();
+                    stop_sampling(true);
+                    osal_irq_restore(irq);
+                    break;
+                }
             }
 
             /* Guardrail: if requested rate saturates 100% CPU, briefly yield to keep SLE & WDT healthy. */
@@ -898,6 +939,7 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     uint16_t max_batch_bytes = rd_u16_le(req + 12U);
     uint16_t max_flush_ms = rd_u16_le(req + 14U);
     uint8_t ap_index = req[16];
+    uint16_t keepalive_ms = rd_u16_le(req + 18U);
     uint32_t csw_base = rd_u32_le(req + 20U);
 
     if (version != STREAM_PROTO_VERSION || var_count == 0U || var_count > E528H_STREAM_MAX_VARS ||
@@ -937,6 +979,10 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     cfg->csw_base = (csw_base == 0U) ? AP_CSW_DEFAULT_BASE : csw_base;
     cfg->max_batch_bytes = max_batch_bytes;
     cfg->max_flush_us = (uint32_t)max_flush_ms * 1000U;
+    if (keepalive_ms != 0U && keepalive_ms < STREAM_KEEPALIVE_MIN_MS) {
+        keepalive_ms = STREAM_KEEPALIVE_MIN_MS;
+    }
+    cfg->keepalive_us = (uint64_t)keepalive_ms * 1000ULL;
     cfg->transport = session;
 
     uint16_t data_bytes = 0U;
@@ -1044,6 +1090,7 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     g_tx_tail = 0U;
     g_tick_pending = 0U;
     g_tick_sem_signaled = false;
+    g_last_keepalive_us = uapi_tcxo_get_us();
     g_stream_tx_abort = false;
     g_stream_session_active = true;
     g_stream_running = true;
@@ -1101,6 +1148,11 @@ uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
             break;
         }
         case STREAM_SUBCMD_STATS:
+            if (g_stream_session_active && e528h_dap_same_session(g_cfg.transport, session)) {
+                unsigned int irq = osal_irq_lock();
+                g_last_keepalive_us = uapi_tcxo_get_us();
+                osal_irq_restore(irq);
+            }
             rsp_len = build_stats_rsp(STREAM_SUBCMD_STATS, STREAM_STATUS_OK, rsp);
             break;
         default:

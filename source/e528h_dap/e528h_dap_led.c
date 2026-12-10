@@ -21,10 +21,15 @@
 #define LED_ONE_HIGH_NS 900U
 #define LED_CALIBRATION_US 100U
 #define LED_ACTIVITY_US 1500000ULL
+#define LED_BOOT_PULSE_US 300000ULL
+#define LED_IDENTIFY_MAX_MS 10000U
 #define LED_POLL_MS 16U
 #define LED_IDLE_HALF_PERIOD_US 1200000U
+#define LED_WAIT_ADV_HALF_PERIOD_US 1800000U
+#define LED_WAIT_SCAN_HALF_PERIOD_US 750000U
 #define LED_SLOW_HALF_PERIOD_US 500000U
 #define LED_FAST_HALF_PERIOD_US 130000U
+#define LED_IDENTIFY_HALF_PERIOD_US 90000U
 #define LED_IDLE_MIN_SCALE 42U
 #define LED_FP_SHIFT 4U
 #define LED_FP_SCALE (1U << LED_FP_SHIFT)
@@ -33,10 +38,24 @@
 #define LED_SLEW_FAST 48U
 #define LED_CURVE_SEGMENTS 32U
 
+#define LED_COLOR_WIRED_IDLE 0x060000U
+#define LED_COLOR_SLE_ADV 0x000006U
+#define LED_COLOR_SLE_SCAN 0x00000AU
+#define LED_COLOR_SLE_CONN 0x000010U
+#define LED_COLOR_WIFI_CONN 0x040B00U
+#define LED_COLOR_ALERT 0x001600U
+#define LED_COLOR_BOOT 0x0E0E0EU
+#define LED_COLOR_IDENTIFY 0x282828U
+
 typedef enum {
     LED_STEADY,
     LED_SLOW,
     LED_FAST,
+    LED_WAIT_ADV,
+    LED_WAIT_SCAN,
+    LED_DOUBLE,
+    LED_BOOT,
+    LED_IDENTIFY,
 } led_pattern_t;
 
 typedef struct {
@@ -56,6 +75,10 @@ static const uint8_t g_breath_lut[LED_CURVE_SEGMENTS + 1U] = {
     98U,  112U, 126U, 141U, 156U, 171U, 185U, 198U, 210U, 221U, 231U, 240U, 246U, 251U, 254U, 255U,
 };
 static led_activity_t g_activity[E528H_STREAM_SINK_WIFI + 1];
+static volatile uint64_t g_identify_until_us;
+static uint32_t g_bit_ticks;
+static uint32_t g_zero_ticks;
+static uint32_t g_one_ticks;
 
 static void note_activity(e528h_stream_sink_t sink, led_pattern_t pattern)
 {
@@ -98,6 +121,17 @@ void e528h_dap_led_clear_activity(e528h_stream_sink_t sink)
     osal_irq_restore(irq);
 }
 
+void e528h_dap_led_identify(uint32_t duration_ms)
+{
+    if (duration_ms > LED_IDENTIFY_MAX_MS) {
+        duration_ms = LED_IDENTIFY_MAX_MS;
+    }
+    uint64_t until = (duration_ms == 0U) ? 0ULL : (uapi_tcxo_get_us() + (uint64_t)duration_ms * 1000ULL);
+    unsigned int irq = osal_irq_lock();
+    g_identify_until_us = until;
+    osal_irq_restore(irq);
+}
+
 /* Keep the timed GPIO writes in SRAM and mask interrupts only for the 24-bit frame. */
 __attribute__((section(".patch.text.on.sram"), noinline))
 static void write_pixel(uint32_t color, uint32_t bit_ticks, uint32_t zero_ticks, uint32_t one_ticks)
@@ -117,19 +151,52 @@ static void write_pixel(uint32_t color, uint32_t bit_ticks, uint32_t zero_ticks,
     osal_irq_restore(irq);
 }
 
+static void calibrate_pixel_timing(void)
+{
+    uint32_t samples[3] = {0};
+    uint32_t valid = 0U;
+    for (uint32_t i = 0U; i < 3U; i++) {
+        uint64_t start_us = uapi_tcxo_get_us();
+        uint32_t start_cycles = (uint32_t)rdcycle();
+        uapi_tcxo_delay_us(LED_CALIBRATION_US);
+        uint32_t elapsed_cycles = (uint32_t)rdcycle() - start_cycles;
+        uint32_t elapsed_us = (uint32_t)(uapi_tcxo_get_us() - start_us);
+        if (elapsed_us > 0U && elapsed_cycles >= elapsed_us) {
+            samples[valid++] = (elapsed_cycles + elapsed_us / 2U) / elapsed_us;
+        }
+    }
+    uint32_t cycles_per_us = CPU_CLOCK / 1000000U;
+    if (valid == 3U) {
+        if (samples[0] > samples[1]) {
+            uint32_t t = samples[0];
+            samples[0] = samples[1];
+            samples[1] = t;
+        }
+        if (samples[1] > samples[2]) {
+            uint32_t t = samples[1];
+            samples[1] = samples[2];
+            samples[2] = t;
+        }
+        if (samples[0] > samples[1]) {
+            uint32_t t = samples[0];
+            samples[0] = samples[1];
+            samples[1] = t;
+        }
+        cycles_per_us = samples[1];
+    } else if (valid > 0U) {
+        cycles_per_us = samples[0];
+    }
+    g_bit_ticks = cycles_per_us * LED_BIT_NS / 1000U;
+    g_zero_ticks = cycles_per_us * LED_ZERO_HIGH_NS / 1000U;
+    g_one_ticks = cycles_per_us * LED_ONE_HIGH_NS / 1000U;
+}
+
 static bool set_pixel(uint32_t color)
 {
-    uint64_t start_us = uapi_tcxo_get_us();
-    uint32_t start_cycles = (uint32_t)rdcycle();
-    uapi_tcxo_delay_us(LED_CALIBRATION_US);
-    uint32_t elapsed_cycles = (uint32_t)rdcycle() - start_cycles;
-    uint32_t elapsed_us = (uint32_t)(uapi_tcxo_get_us() - start_us);
-    if (elapsed_us == 0U || elapsed_cycles < elapsed_us) {
-        return false;
+    if (g_bit_ticks == 0U) {
+        calibrate_pixel_timing();
     }
-    uint32_t cycles_per_us = (elapsed_cycles + elapsed_us / 2U) / elapsed_us;
-    write_pixel(color, cycles_per_us * LED_BIT_NS / 1000U, cycles_per_us * LED_ZERO_HIGH_NS / 1000U,
-                cycles_per_us * LED_ONE_HIGH_NS / 1000U);
+    write_pixel(color, g_bit_ticks, g_zero_ticks, g_one_ticks);
     return true;
 }
 
@@ -161,6 +228,18 @@ static uint32_t slew_channel(uint32_t current, uint32_t target, uint32_t step)
     return current;
 }
 
+static uint32_t double_pulse_scale(uint64_t elapsed_us)
+{
+    uint32_t pos = (uint32_t)(elapsed_us % 1200000ULL);
+    if (pos < 160000U) {
+        return breath_curve(pos, 80000U);
+    }
+    if (pos >= 240000U && pos < 400000U) {
+        return breath_curve(pos - 240000U, 80000U);
+    }
+    return 0U;
+}
+
 static int led_task(void *arg)
 {
     (void)arg;
@@ -169,46 +248,89 @@ static int led_task(void *arg)
         uapi_gpio_set_val(LED_PIN, GPIO_LEVEL_LOW) != ERRCODE_SUCC) {
         return -1;
     }
+    calibrate_pixel_timing();
 
+    uint64_t boot_until = uapi_tcxo_get_us() + LED_BOOT_PULSE_US;
     uint32_t shown = UINT32_MAX;
     uint32_t cur_g = 0U;
     uint32_t cur_r = 0U;
     uint32_t cur_b = 0U;
     uint64_t phase_start = 0U;
-    e528h_stream_sink_t last_sink = E528H_DAP_NONE;
+    uint32_t last_base = UINT32_MAX;
     led_pattern_t last_pattern = LED_STEADY;
     for (;;) {
         /* Each sleep also leaves DIN low for the pixel's reset interval. */
         osal_msleep(LED_POLL_MS);
-        e528h_stream_sink_t sink = e528h_dap_port_owner();
-        e528h_stream_sink_t stream = e528h_dap_stream_running_sink();
-        if (e528h_dap_higher_priority(stream, sink)) {
-            sink = stream;
-        }
-        if (sink == E528H_DAP_NONE) {
-            if (e528h_dap_sle_link_ready()) {
-                sink = E528H_STREAM_SINK_SLE;
-            } else if (e528h_dap_wifi_ready()) {
-                sink = E528H_STREAM_SINK_WIFI;
-            }
-        }
-
         uint64_t now = uapi_tcxo_get_us();
+
+        unsigned int irq = osal_irq_lock();
+        uint64_t identify_until = g_identify_until_us;
+        osal_irq_restore(irq);
+
+        uint32_t base = 0U;
         led_pattern_t pattern = LED_STEADY;
-        if (sink != E528H_DAP_NONE) {
-            unsigned int irq = osal_irq_lock();
-            led_activity_t activity = g_activity[sink];
-            osal_irq_restore(irq);
-            if (sink == stream) {
-                pattern = LED_FAST;
-            } else if (now < activity.until_us) {
-                pattern = activity.pattern;
+
+        if (identify_until != 0ULL && now < identify_until) {
+            base = LED_COLOR_IDENTIFY;
+            pattern = LED_IDENTIFY;
+        } else if (now < boot_until) {
+            base = LED_COLOR_BOOT;
+            pattern = LED_BOOT;
+        } else {
+            e528h_stream_sink_t sink = e528h_dap_port_owner();
+            e528h_stream_sink_t stream = e528h_dap_stream_running_sink();
+            if (e528h_dap_higher_priority(stream, sink)) {
+                sink = stream;
+            }
+            if (sink == E528H_DAP_NONE) {
+                if (e528h_dap_sle_link_ready()) {
+                    sink = E528H_STREAM_SINK_SLE;
+                } else if (e528h_dap_wifi_ready() && e528h_dap_wifi_led_state() != E528H_WIFI_LED_ALERT) {
+                    sink = E528H_STREAM_SINK_WIFI;
+                }
+            }
+            if (sink != E528H_DAP_NONE) {
+                irq = osal_irq_lock();
+                led_activity_t activity = g_activity[sink];
+                osal_irq_restore(irq);
+                base = g_colors[sink];
+                if (sink == stream) {
+                    pattern = LED_FAST;
+                } else if (now < activity.until_us) {
+                    pattern = activity.pattern;
+                }
+            } else {
+                e528h_wifi_led_state_t wifi_led = e528h_dap_wifi_led_state();
+                e528h_sle_status_t sle;
+                e528h_dap_sle_get_status(&sle);
+                if (wifi_led == E528H_WIFI_LED_ALERT) {
+                    base = LED_COLOR_ALERT;
+                    pattern = LED_DOUBLE;
+                } else if (e528h_dap_bin_wired_active()) {
+                    base = LED_COLOR_WIRED_IDLE;
+                    pattern = LED_STEADY;
+                } else if (wifi_led == E528H_WIFI_LED_CONNECTING) {
+                    base = LED_COLOR_WIFI_CONN;
+                    pattern = LED_WAIT_SCAN;
+                } else if (sle.sle_enabled && (sle.connecting || sle.connected)) {
+                    base = LED_COLOR_SLE_CONN;
+                    pattern = LED_DOUBLE;
+                } else if (sle.sle_enabled && sle.scanning) {
+                    base = LED_COLOR_SLE_SCAN;
+                    pattern = LED_WAIT_SCAN;
+                } else if (sle.sle_enabled && sle.advertising) {
+                    base = LED_COLOR_SLE_ADV;
+                    pattern = LED_WAIT_ADV;
+                } else if (e528h_dap_bin_is_active()) {
+                    base = LED_COLOR_WIRED_IDLE;
+                    pattern = LED_STEADY;
+                }
             }
         }
 
-        if (sink != last_sink || pattern != last_pattern) {
+        if (base != last_base || pattern != last_pattern) {
             phase_start = now;
-            last_sink = sink;
+            last_base = base;
             last_pattern = pattern;
         }
 
@@ -216,15 +338,29 @@ static int led_task(void *arg)
         uint32_t tgt_r = 0U;
         uint32_t tgt_b = 0U;
         uint32_t slew = LED_SLEW_SMOOTH;
-        if (sink != E528H_DAP_NONE) {
-            uint32_t base = g_colors[sink];
+        if (base != 0U) {
             uint32_t scale;
-            if (pattern == LED_FAST) {
+            if (pattern == LED_IDENTIFY) {
+                scale = breath_curve(now - phase_start, LED_IDENTIFY_HALF_PERIOD_US);
+                slew = LED_SLEW_FAST;
+            } else if (pattern == LED_BOOT) {
+                scale = 255U;
+                slew = LED_SLEW_SLOW;
+            } else if (pattern == LED_FAST) {
                 scale = breath_curve(now - phase_start, LED_FAST_HALF_PERIOD_US);
                 slew = LED_SLEW_FAST;
             } else if (pattern == LED_SLOW) {
                 scale = breath_curve(now - phase_start, LED_SLOW_HALF_PERIOD_US);
                 slew = LED_SLEW_SLOW;
+            } else if (pattern == LED_DOUBLE) {
+                scale = double_pulse_scale(now - phase_start);
+                slew = LED_SLEW_FAST;
+            } else if (pattern == LED_WAIT_SCAN) {
+                scale = breath_curve(now - phase_start, LED_WAIT_SCAN_HALF_PERIOD_US);
+                slew = LED_SLEW_SLOW;
+            } else if (pattern == LED_WAIT_ADV) {
+                scale = breath_curve(now - phase_start, LED_WAIT_ADV_HALF_PERIOD_US);
+                slew = LED_SLEW_SMOOTH;
             } else {
                 uint32_t wave = breath_curve(now - phase_start, LED_IDLE_HALF_PERIOD_US);
                 scale = LED_IDLE_MIN_SCALE + ((255U - LED_IDLE_MIN_SCALE) * wave + 127U) / 255U;

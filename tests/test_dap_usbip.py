@@ -2379,6 +2379,259 @@ class TestNearDapUsbip(unittest.TestCase):
                 peer="E266778899AA",
             )
 
+    def test_p0_bin_scan_identify_reboot_and_keepalive_codec(self) -> None:
+        # 1. Verify STREAM_START keepalive_ms backward compatibility (0 == legacy zero reserved bytes)
+        vars_spec = [near_dap.StreamVar(addr=0x20000100, size=4)]
+        req_default = near_dap.encode_stream_start_req(vars_spec, 1000)
+        self.assertEqual(len(req_default), 32)
+        self.assertEqual(req_default[17:20], b"\x00\x00\x00")
+        req_ka = near_dap.encode_stream_start_req(vars_spec, 1000, keepalive_ms=2500)
+        self.assertEqual(req_ka[17], 0)
+        self.assertEqual(struct.unpack_from("<H", req_ka, 18)[0], 2500)
+        self.assertEqual(req_ka[:17], req_default[:17])
+        self.assertEqual(req_ka[20:], req_default[20:])
+        with self.assertRaises(ValueError):
+            near_dap.encode_stream_start_req(vars_spec, 1000, keepalive_ms=70000)
+
+        # 2. Verify parse_bin_scan_response codec
+        entry_pinned = bytes.fromhex("E20000000011") + struct.pack("<bB", -42, 1) + bytes.fromhex("E20000000001") + struct.pack("<I", 120)
+        entry_any = bytes.fromhex("E20000000022") + struct.pack("<bB", -68, 0) + b"\x00" * 6 + struct.pack("<I", 350)
+        parsed = near_dap.parse_bin_scan_response(bytes([2, 1]) + entry_pinned + entry_any)
+        self.assertTrue(parsed["active"])
+        self.assertEqual(len(parsed["targets"]), 2)
+        self.assertEqual(parsed["targets"][0]["mac"], "E20000000011")
+        self.assertEqual(parsed["targets"][0]["rssi"], -42)
+        self.assertTrue(parsed["targets"][0]["peer_pinned"])
+        self.assertEqual(parsed["targets"][0]["pinned_mac"], "E20000000001")
+        self.assertEqual(parsed["targets"][0]["age_ms"], 120)
+        self.assertEqual(parsed["targets"][1]["mac"], "E20000000022")
+        self.assertEqual(parsed["targets"][1]["rssi"], -68)
+        self.assertFalse(parsed["targets"][1]["peer_pinned"])
+        self.assertIsNone(parsed["targets"][1]["pinned_mac"])
+        with self.assertRaises(ValueError):
+            near_dap.parse_bin_scan_response(b"\x01")
+        with self.assertRaises(ValueError):
+            near_dap.parse_bin_scan_response(b"\x02\x01" + entry_pinned)
+
+        # 3. Verify SerialDapBackend binary scan_targets / identify / reboot and BUSY handling
+        class ControlBinFakeSerial:
+            def __init__(self) -> None:
+                self.in_buf = bytearray()
+                self.out_buf = bytearray()
+                self.lock = threading.Lock()
+                self.ev = threading.Event()
+                self.commands: list[tuple[int, bytes]] = []
+                self.scan_busy = False
+                self.rebooted = False
+
+            def _status_payload(self) -> bytes:
+                return (
+                    struct.pack("<BBHIBBBBBHH", 2, 0xC7, 512, 921600, 0, 1, 5, 2, 10, 0x0C, 1500)
+                    + bytes.fromhex("E20000000001")
+                    + bytes.fromhex("E20000000011")
+                    + b"\x00" * 6
+                )
+
+            def set_baudrate(self, _baud: int) -> None:
+                pass
+
+            def flush_input(self) -> None:
+                with self.lock:
+                    self.out_buf.clear()
+                    self.ev.clear()
+
+            def cancel_io(self) -> None:
+                self.ev.set()
+
+            def _reply(self, mtype: int, seq: int, payload: bytes = b"", status: int = near_dap.BIN_STATUS_OK) -> None:
+                with self.lock:
+                    self.out_buf.extend(near_dap.encode_bin_frame(mtype, seq, payload, flags=status))
+                    self.ev.set()
+
+            def write(self, data: bytes) -> None:
+                self.in_buf.extend(data)
+                while True:
+                    frame = near_dap.pop_bin_frame(self.in_buf)
+                    if frame is None:
+                        return
+                    mtype, _flags, seq, payload = frame
+                    self.commands.append((mtype, payload))
+                    if mtype == near_dap.BIN_CMD_PING:
+                        self._reply(mtype, seq, self._status_payload())
+                    elif mtype == near_dap.BIN_CMD_NEW_SESSION:
+                        self._reply(mtype, seq, payload)
+                    elif mtype == near_dap.BIN_CMD_SCAN:
+                        active = len(payload) >= 1 and payload[0] == 1
+                        if active and self.scan_busy:
+                            self._reply(mtype, seq, b"", status=near_dap.BIN_STATUS_BUSY)
+                        else:
+                            rsp = bytes([2, 1 if active else 0]) + entry_pinned + entry_any
+                            self._reply(mtype, seq, rsp)
+                    elif mtype == near_dap.BIN_CMD_IDENTIFY:
+                        self._reply(mtype, seq, b"")
+                    elif mtype == near_dap.BIN_CMD_REBOOT:
+                        self.rebooted = True
+                        self._reply(mtype, seq, b"")
+                    elif mtype == near_dap.BIN_CMD_EXIT_BIN:
+                        self._reply(mtype, seq, b"")
+
+            def read_some(self, max_bytes: int = 2048) -> bytes:
+                self.ev.wait(timeout=0.02)
+                with self.lock:
+                    chunk = bytes(self.out_buf[:max_bytes])
+                    del self.out_buf[:max_bytes]
+                    if not self.out_buf:
+                        self.ev.clear()
+                    return chunk
+
+            def readline(self, _timeout_s: float = 0.2):
+                return None
+
+            def close(self) -> None:
+                self.ev.set()
+
+        fake = ControlBinFakeSerial()
+        backend = near_dap.SerialDapBackend(
+            "COM99", wireless=True, high_baud=921600, link_wait_s=1.0, port_factory=lambda *_a, **_kw: fake
+        )
+        try:
+            cached = backend.scan_targets(active=False)
+            self.assertEqual([t["mac"] for t in cached], ["E20000000011", "E20000000022"])
+            self.assertIn((near_dap.BIN_CMD_SCAN, b"\x00"), fake.commands)
+
+            active_targets = backend.scan_targets(active=True, duration_ms=800)
+            self.assertEqual(len(active_targets), 2)
+            self.assertIn((near_dap.BIN_CMD_SCAN, struct.pack("<BH", 1, 800)), fake.commands)
+
+            with self.assertRaises(ValueError):
+                backend.scan_targets(active=True, duration_ms=50)
+
+            fake.scan_busy = True
+            with self.assertRaises(RuntimeError):
+                backend.scan_targets(active=True, duration_ms=500)
+
+            self.assertTrue(backend.identify(2500))
+            self.assertIn((near_dap.BIN_CMD_IDENTIFY, struct.pack("<H", 2500)), fake.commands)
+            with self.assertRaises(ValueError):
+                backend.identify(20000)
+
+            self.assertTrue(backend.reboot())
+            self.assertTrue(fake.rebooted)
+            self.assertIn((near_dap.BIN_CMD_REBOOT, b""), fake.commands)
+        finally:
+            backend.close()
+
+    def test_p0_at_fallback_wake_retry_and_at_scan_identify(self) -> None:
+        # Simulate a board left in high-speed binary mode: the first 115200 AT+E5ROLE? triggers
+        # framing-error auto-fallback (no reply), and the automatic second retry succeeds.
+        class WakingAtFakeSerial:
+            def __init__(self) -> None:
+                self.lines: list[str] = []
+                self.cmds: list[str] = []
+                self.role_queries = 0
+
+            def set_baudrate(self, _baud: int) -> None:
+                pass
+
+            def flush_input(self) -> None:
+                self.lines.clear()
+
+            def read_some(self, _max_bytes: int = 2048) -> bytes:
+                return b""
+
+            def write(self, data: bytes) -> None:
+                cmd = data.decode("ascii", errors="ignore").strip()
+                if not cmd:
+                    return
+                self.cmds.append(cmd)
+                if cmd == "AT+E5ROLE?":
+                    self.role_queries += 1
+                    if self.role_queries >= 2:
+                        self.lines.extend(["+E5ROLE:AUTO,HOST,READY,E20000000001,E20000000011", "OK"])
+                elif cmd == "AT+E5SCAN=600":
+                    self.lines.extend(
+                        [
+                            "+E5SCAN:E20000000011,-45,E20000000001,80",
+                            "+E5SCAN:E20000000022,-60,ANY,210",
+                            "OK",
+                        ]
+                    )
+                elif cmd == "AT+E5ID=1500":
+                    self.lines.append("OK")
+
+            def readline(self, _timeout_s: float = 0.2):
+                return self.lines.pop(0) if self.lines else None
+
+            def close(self) -> None:
+                pass
+
+        waking = WakingAtFakeSerial()
+        backend = near_dap.SerialDapBackend(
+            "COM99", wireless=True, high_baud=0, link_wait_s=1.0, port_factory=lambda *_a, **_kw: waking
+        )
+        try:
+            self.assertEqual(backend.get_serial_number(), "NEARDAP-E20000000001")
+            self.assertGreaterEqual(waking.role_queries, 2)
+            targets = backend.scan_targets(active=True, duration_ms=600)
+            self.assertEqual(len(targets), 2)
+            self.assertEqual(targets[0]["pinned_mac"], "E20000000001")
+            self.assertIsNone(targets[1]["pinned_mac"])
+            self.assertTrue(backend.identify(1500))
+            self.assertIn("AT+E5ID=1500", waking.cmds)
+        finally:
+            backend.close()
+
+    def test_p0_wifi_udp_discovery_parser_and_loopback(self) -> None:
+        parsed = near_dap.parse_wifi_discovery_reply(b"NEARDAP!1,E2BB006329A6,192.0.2.10,4441,-52,6,0\n")
+        self.assertEqual(
+            parsed,
+            {
+                "version": 1,
+                "mac": "E2BB006329A6",
+                "ipv4": "192.0.2.10",
+                "port": 4441,
+                "rssi": -52,
+                "channel": 6,
+                "busy": False,
+            },
+        )
+        self.assertIsNone(near_dap.parse_wifi_discovery_reply(b"NEARDAP!2,E2BB006329A6,192.0.2.10,4441,-52,6,0\n"))
+        self.assertIsNone(near_dap.parse_wifi_discovery_reply(b"NEARDAP!1,BADMAC,192.0.2.10,4441,-52,6,0\n"))
+        self.assertIsNone(near_dap.parse_wifi_discovery_reply(b"NEARDAP!1,E2BB006329A6,999.0.0.1,4441,-52,6,0\n"))
+
+        # Loopback UDP responder simulating a Wi-Fi DAP probe on ephemeral port
+        responder = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        responder.bind(("127.0.0.1", 0))
+        udp_port = responder.getsockname()[1]
+        responder.settimeout(2.0)
+        stop_ev = threading.Event()
+
+        def _serve_udp() -> None:
+            while not stop_ev.is_set():
+                try:
+                    data, addr = responder.recvfrom(64)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    break
+                if data.startswith(b"NEARDAP?"):
+                    responder.sendto(b"NEARDAP!1,E2AA11223344,192.0.2.42,4441,-48,11,1\n", addr)
+
+        t = threading.Thread(target=_serve_udp, daemon=True)
+        t.start()
+        try:
+            probes = near_dap.discover_wifi_probes(timeout_s=0.3, broadcast_addr="127.0.0.1", port=udp_port)
+            self.assertEqual(len(probes), 1)
+            self.assertEqual(probes[0]["mac"], "E2AA11223344")
+            self.assertEqual(probes[0]["ipv4"], "192.0.2.42")
+            self.assertEqual(probes[0]["rssi"], -48)
+            self.assertEqual(probes[0]["channel"], 11)
+            self.assertTrue(probes[0]["busy"])
+        finally:
+            stop_ev.set()
+            responder.close()
+            t.join(timeout=1.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

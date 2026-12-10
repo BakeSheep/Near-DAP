@@ -13,12 +13,14 @@ This document summarizes the control and transport protocols implemented by the 
 | `AT+E5ROLE=UNPAIR` | Clear all SLE bonding keys and restart the active role. Returns `ERROR` when SLE is unavailable or the SDK fails to remove the records. |
 | `AT+E5PEER?` | Query peer MAC filter (`+E5PEER:ANY` or `+E5PEER:<12HEX>`) |
 | `AT+E5PEER=ANY\|<12HEX>[,SAVE]` | Pin SLE peer MAC in both roles: `HOST` only connects to `<12HEX>`, while `TARGET` advertises the pinned-peer hint and rejects incoming connections from other hosts. Rejects all-zero, multicast/broadcast, and local self-MAC values; optional `,SAVE` persists to NV. |
-| `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
+| `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning, sorted by priority (`pinned-to-us > unpinned > pinned-to-other`) then RSSI (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
+| `AT+E5SCAN[=<MS>]` | Run an active multi-target SLE discovery scan without auto-connecting (`200..3000 ms`, default `1200 ms`, `1` = default), then restore the previous role and print sorted `+E5SCAN:` entries. Returns `ERROR` while an SLE stream or target session is active. |
+| `AT+E5ID[=<MS>]` | Flash the onboard WS2812 LED fast-pulsing white to locate the physical board (`0..10000 ms`, default `3000 ms`; `0` cancels). |
 | `AT+E5BIN[=<BAUD>]` | Upgrade UART0 to echo-free binary framing (`115200`, `460800`, `921600`, `1500000`, `2000000`; default `2000000` if omitted) |
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
-| `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>` (RAM-only) |
-| `AT+E5WIFI?` | Query Wi-Fi DAP state: `+E5WIFI:<OFF\|JOINING\|DHCP\|READY\|RETRY\|UNAVAILABLE>,<IPV4>,<PORT>` |
-| `AT+E5WIFI` | Stop the Wi-Fi DAP server, disconnect STA, and clear Near-DAP's configured key. See [SECURITY.md](../SECURITY.md) for SDK and worker copies. |
+| `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>[,SAVE]` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>`. RAM-only by default; append `,SAVE` to persist into WS63 NV Key `0x5281` for auto-reconnect on boot. |
+| `AT+E5WIFI?` | Query Wi-Fi DAP state: line 1 `+E5WIFI:<OFF\|JOINING\|DHCP\|READY\|RETRY\|UNAVAILABLE>,<IPV4>,<PORT>`, followed by line 2 `+E5WIFIINFO:<REASON>,<RSSI>,<CHANNEL>,<PEER_IPV4>,<CLIENT_CONNECTED>,<DENIED_COUNT>,<SAVED>` where `<REASON>` is `NONE`, `AP_NOT_FOUND`, `AUTH_FAIL`, `ASSOC_FAIL`, `DHCP_TIMEOUT`, `LINK_LOST`, or `PEER_DENIED`. |
+| `AT+E5WIFI` | Stop the Wi-Fi DAP server, disconnect STA, wipe any NV-saved Wi-Fi config (`0x5281`), and clear Near-DAP's configured key. See [SECURITY.md](../SECURITY.md) for SDK and worker copies. |
 | `AT+E5DAP=<TAG4><HEX>` | Execute a legacy 64B CMSIS-DAP command over local wired SWD |
 | `AT+E5SLE=<TAG4><HEX>` | Forward a legacy 64B CMSIS-DAP command over SLE (`AUTO` mode promotes to `HOST`) |
 
@@ -54,7 +56,11 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - `0x0B` `STREAM_HOST_CTRL` — queries/resets Host WS63 SLE RX + UART TX stream counters (`op=0/2`) or toggles Host-only SLE sink benchmark mode (`op=1, sink_only=0/1`).
   - `0x0C` `NEW_SESSION` — sends and echoes an 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
   - `0x0D` `TRANSFER_ABORT` — sends a one-byte route (`0x02` wired or `0x03` SLE) with sequence `0`. The original transfer carries the result.
+  - `0x0E` `SCAN` — `[]` or `[0]` reads the sorted SLE target scan cache; `[1]` or `[1, duration_ms(u16le)]` runs an active discovery scan (`200..3000 ms`, default `1200 ms`, returns `BUSY` if an SLE stream/session is active). Response: `[count(u8), active(u8), count * 18B entries]` where each entry is `[mac(6B), rssi(i8), peer_pinned(u8), pinned_mac(6B), age_ms(u32le)]`.
+  - `0x0F` `IDENTIFY` — `[]` (default `3000 ms`) or `[duration_ms(u16le)]` (`0..10000 ms`; `0` cancels) flashes the WS2812 LED fast white to locate the board.
+  - `0x10` `REBOOT` — retires the binary session, replies `OK`, drains UART TX, and performs a clean chip reboot.
 - **Response status** is `0x00` OK, `0x01` SLE link unavailable, `0x02` parameter error or failed management action, `0x03` CRC/ordering NACK, `0x04` unknown command, or `0x05` busy.
+- **UART Self-Recovery**: If UART0 is in high-speed binary mode (`>115200` baud) and receives `4+` UART framing/break errors after at least `250 ms` without valid binary frames (for example, when a tool opens the port at 115200 AT after a crashed bridge), or receives ASCII `AT+E5` / `AT+RST` while quiet (`>=250 ms` since the last valid binary frame), firmware cleanly retires the binary session and falls back to `115200` AT mode automatically.
 - **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 25 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
 
 ### 35-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC)
@@ -85,6 +91,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - **Board Address & Identity**: Deterministic locally-administered unicast address (`E2:xx:xx:xx:xx:xx`) derived via FNV-1a 64-bit hash of the WS63 eFuse Die-ID. Also exposed as `NEARDAP-<12HEX>` via CMSIS-DAP `DAP_Info(ID_SER_NUM)`.
 - **Mutual Peer Pinning & Multi-Board Resilience**:
   - When a `TARGET` is pinned (`AT+E5PEER=<HOST_MAC>[,SAVE]`), it appends an optional manufacturer-specific AD TLV (`0xFF`, length `8`: `0xE5, 0x28, <6B HOST_MAC>`) to its SLE advertisement so other hosts skip it at scan time, and also rejects any unauthorized incoming host connection in `connection_changed()`.
+  - In `PEER=ANY` mode, a `HOST` immediately connects to any target explicitly pinned to the host's local MAC; otherwise it runs a short `250 ms` candidate selection window after hearing the first unpinned target and connects to the strongest RSSI board.
   - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`2.5 s` connect / `3.5 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
   - Restored NV bonds (`SLE_PAIR_PAIRED`) explicitly trigger `sle_pair_remote_device()` to re-enable link encryption before MTU exchange, and `auth_complete_cb` clears stale/mismatched keys automatically.
   - While single-board Wi-Fi DAP is `READY`, idle/target SLE advertising is paused so nearby unpinned SLE hosts cannot hijack the target board.
@@ -111,7 +118,9 @@ Instead of issuing per-sample round-trips from PC, the host sends one `STREAM_ST
   - `version (u8=1)`, `flags (u8: bit0=delta16_ts, bit1=final, bit2=overrun, bit3=swd_err)`, `session_id (u16le)`, `frame_seq (u32le)`, `first_sample_idx (u32le)`, `base_ts_us (u64le)`, `sample_count (u16le)`, `record_bytes (u8)`, `var_count (u8)`.
   - Followed by `sample_count` packed records: `[ts_us_lo32 (u32le) | dt_us (u16le)]` + `[var_0 .. var_{K-1}]`.
 - SWD ownership follows wired, SLE, then Wi-Fi priority. A higher-priority session can take over after the current SWD command completes or the sampler and its sender release the port. A real `STREAM_START` on the same or a lower-priority transport returns `BUSY` (`3`) while another debugger owns the port. `DAP_Info` remains available. A preempted client reestablishes its context with `DAP_Connect` or starts a new stream. After a normal `STREAM_STOP`, `KEEP_CONNECTED` retains SWD ownership for the starting session until it disconnects, sends `DAP_Disconnect`, or is preempted.
-- **Stop and readiness** are reported in the stream status byte. `STOP_TIMEOUT` (`5`) means sampling was asked to stop and the workers are still draining. A subsequent `STREAM_STOP` or `STREAM_STATS` can query the result. `UNAVAILABLE` (`6`) means that required sampler resources or worker tasks failed to initialize.
+- **Stop, keepalive, and readiness**:
+  - `STREAM_START` bytes `18..19` (`u16le`, previously reserved zero) carry an optional `keepalive_ms` timeout (`0` = disabled for backward compatibility; non-zero clamped to `>= 500 ms`). When enabled, any incoming control/DAP traffic (such as periodic `STREAM_STATS` or `BIN_CMD_PING`) refreshes the timer; if the PC crashes silently, wired/Wi-Fi targets stop sampling and release SWD automatically, and an SLE Host sends `STREAM_STOP` to the Target.
+  - Stream status `STOP_TIMEOUT` (`5`) means sampling was asked to stop and the workers are still draining; a subsequent `STREAM_STOP` or `STREAM_STATS` can query the result. `UNAVAILABLE` (`6`) means that required sampler resources or worker tasks failed to initialize.
 - **Benchmark throughput** uses the PC monotonic interval from the `STREAM_START` request to delivery of the last counted batch. Target sample rates and sample-spacing statistics use board timestamps.
 
 ---
@@ -137,12 +146,29 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
 - **OpenOCD Compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. Both the Wi-Fi firmware and host `OpenOcdTcpBridge` report `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility (`near_dap`'s `WifiTcpDapBackend` / `TcpDapBackend` restores pipeline depth `6` for USB/IP v2 clients).
 - A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host checks `DAP_Info(Product Firmware Version) = Near-DAP 2` before using this behavior with a remote endpoint.
 - The host retires the TCP connection when a stream control reply times out or carries the wrong subcommand. The same connection carries all bytes of a frame. The probe closes the connection when a send fails.
-- **Low-Latency Wi-Fi Firmware Optimizations**:
+- **Low-Latency Wi-Fi Firmware Optimizations & Resilience**:
   - Disables small-packet TX A-MSDU while Wi-Fi DAP is active (`hwifi_set_amsdu_tx_active(0)`).
   - Registers a lightweight HMAC TX netbuf hook (`WIFI_HMAC_HOOK_TX_BRIDGE_IN`) tagging TCP `sport == 4441` frames to bypass 8-MPDU aggregation holds.
   - Coalesces pipelined TCP requests/responses up to `DAP_PACKET_COUNT` (`6`).
+  - Tight TCP keepalive (`3 s` idle, `1 s` interval, `3` probes) and `2.5 s` stale-client handover: if the allowlisted IPv4 opens a replacement connection after the previous idle non-streaming client stops sending for `>= 2.5 s`, the probe retires the stale socket and hands off cleanly. Unauthorized peers are closed immediately, counted in `DENIED_COUNT`, and trigger a 4-second red double-pulse LED alert.
+  - **Allowlist-Gated UDP LAN Discovery (Port `4441`)**: When `READY`, the probe listens on UDP `4441` for datagrams starting with `NEARDAP?` from the configured allowlisted IPv4 only, replying `NEARDAP!1,<MAC>,<IPV4>,<PORT>,<RSSI>,<CHANNEL>,<BUSY>\n`. Unauthorized senders receive no response.
 
-## 5. USB/IP and TCP Access to a Shared Backend
+## 5. WS2812 RGB Status LED (GPIO 05)
+
+All patterns use a smooth gamma-shaped breathing curve and one-time startup timing calibration:
+
+| State | Color & Pattern |
+| --- | --- |
+| Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) | Bright fast-pulsing white (overrides all states) |
+| Boot alive (`300 ms` on power-up) | Soft white pulse |
+| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native/stream; dim green idle while wired binary active) |
+| SLE `READY` / active / streaming | Blue (gentle idle breath, slow breath = CMSIS-DAP, fast breath = native/stream) |
+| SLE `ADV` / `SCAN` / `CONNECTING` | Dim blue very slow breath (`ADV`), medium blue breath (`SCAN`), blue double-pulse (`CONNECTING`) |
+| Wi-Fi `READY` / active / streaming | Warm amber (gentle idle breath, slow/fast breath on activity) |
+| Wi-Fi `JOINING` / `DHCP` | Amber medium breath |
+| Wi-Fi error / `RETRY` / unauthorized peer denied | Red double-pulse |
+
+## 6. USB/IP and TCP Access to a Shared Backend
 
 USB/IP enumeration and `DAP_Info` queries can run alongside another client's session. The first client to submit a stateful DAP command or start streaming holds the shared backend until its frontend connection closes. To switch from USB/IP to the OpenOCD TCP bridge, close the USB/IP session first.
 

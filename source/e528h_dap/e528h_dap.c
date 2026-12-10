@@ -11,12 +11,19 @@
 #include "e528h_dap_transport.h"
 #include "DAP.h"
 #include "soc_osal.h"
+#include "tcxo.h"
+#include "watchdog.h"
 
 #define DAP_MAX_RETRIES 100U
 #define DAP_TAG_HEX_SIZE 4U
 #define DAP_MAX_HEX_SIZE (DAP_TAG_HEX_SIZE + 2U * DAP_AT_MAX_PACKET_SIZE)
 #define DAP_ROLE_ARG_MAX_SIZE 24U
 #define DAP_BIN_DEFAULT_BAUD 2000000U
+#define DAP_SCAN_DEFAULT_MS 1200U
+#define DAP_SCAN_MIN_MS 200U
+#define DAP_SCAN_MAX_MS 3000U
+#define DAP_IDENTIFY_DEFAULT_MS 3000U
+#define DAP_IDENTIFY_MAX_MS 10000U
 #define DAP_AT_COMMAND_ID 0x7DEAU
 #define DAP_SLE_AT_COMMAND_ID 0x7DEBU
 #define DAP_ROLE_AT_COMMAND_ID 0x7DECU
@@ -24,8 +31,10 @@
 #define DAP_BIN_AT_COMMAND_ID 0x7DEEU
 #define DAP_WIFI_AT_COMMAND_ID 0x7DEFU
 #define DAP_SCAN_AT_COMMAND_ID 0x7DF0U
+#define DAP_ID_AT_COMMAND_ID 0x7DF1U
 
 extern uint16_t at_proc_get_current_channel_id(void);
+extern void hal_reboot_chip(void);
 
 typedef struct {
     uint32_t args_map;
@@ -43,6 +52,7 @@ typedef struct {
     const char *ssid_hex;
     const char *key_hex;
     const char *peer_ipv4;
+    const char *save;
 } e528h_wifi_args_t;
 
 typedef struct {
@@ -520,6 +530,15 @@ uint8_t e528h_dap_get_serial_string(char *str)
     return (uint8_t)(sizeof(prefix) - 1U + 2U * sizeof(status.local_addr) + 1U);
 }
 
+static bool parse_u32_decimal(const char *str, uint32_t *out);
+
+void e528h_dap_reboot_now(void)
+{
+    (void)uapi_watchdog_disable();
+    osal_msleep(10U);
+    hal_reboot_chip();
+}
+
 static at_ret_t scan_read_command(void)
 {
     e528h_scan_entry_t entries[E528H_SCAN_CACHE_MAX];
@@ -542,6 +561,57 @@ static at_ret_t scan_read_command(void)
                        addr_hex, (int)entries[i].rssi, pin_str, (unsigned)entries[i].age_ms);
         uapi_at_report(line);
     }
+    return AT_RET_OK;
+}
+
+static at_ret_t scan_active_with_duration(uint32_t duration_ms)
+{
+    if (!e528h_dap_sle_active_scan(duration_ms)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    return scan_read_command();
+}
+
+static at_ret_t scan_cmd_command(void)
+{
+    return scan_active_with_duration(DAP_SCAN_DEFAULT_MS);
+}
+
+static at_ret_t scan_set_command(const void *arg)
+{
+    const e528h_role_args_t *args = arg;
+    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    uint32_t duration_ms = 0U;
+    if (!parse_u32_decimal(args->first, &duration_ms)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    if (duration_ms == 1U) {
+        duration_ms = DAP_SCAN_DEFAULT_MS;
+    } else if (duration_ms < DAP_SCAN_MIN_MS || duration_ms > DAP_SCAN_MAX_MS) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    return scan_active_with_duration(duration_ms);
+}
+
+static at_ret_t id_cmd_command(void)
+{
+    e528h_dap_led_identify(DAP_IDENTIFY_DEFAULT_MS);
+    return AT_RET_OK;
+}
+
+static at_ret_t id_set_command(const void *arg)
+{
+    const e528h_role_args_t *args = arg;
+    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    uint32_t duration_ms = 0U;
+    if (!parse_u32_decimal(args->first, &duration_ms) || duration_ms > DAP_IDENTIFY_MAX_MS) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    e528h_dap_led_identify(duration_ms);
     return AT_RET_OK;
 }
 
@@ -814,11 +884,19 @@ static at_ret_t bin_set_command(const void *arg)
 static at_ret_t wifi_set_command(const void *arg)
 {
     const e528h_wifi_args_t *args = arg;
+    bool persist = false;
+    if (args != NULL && (args->args_map & 8U) != 0U && args->save != NULL) {
+        if (ascii_eq_nocase(args->save, "SAVE")) {
+            persist = true;
+        } else {
+            return AT_RET_CMD_PARA_ERROR;
+        }
+    }
     char ssid[E528H_WIFI_SSID_MAX + 1U];
     char key[E528H_WIFI_KEY_MAX + 1U];
     bool configured = args != NULL && decode_wifi_arg(args->ssid_hex, ssid, sizeof(ssid)) &&
                       decode_wifi_arg(args->key_hex, key, sizeof(key)) &&
-                      e528h_dap_wifi_configure(ssid, key, args->peer_ipv4);
+                      e528h_dap_wifi_configure(ssid, key, args->peer_ipv4, persist);
     (void)memset_s(key, sizeof(key), 0, sizeof(key));
     return configured ? AT_RET_OK : AT_RET_CMD_PARA_ERROR;
 }
@@ -877,10 +955,17 @@ static const at_para_parse_syntax_t g_wifi_syntax[] = {
     },
     {
         .type = AT_SYNTAX_TYPE_STRING,
-        .last = 1,
+        .last = 0,
         .attribute = AT_SYNTAX_ATTR_MAX_LENGTH,
         .offset = offsetof(e528h_wifi_args_t, peer_ipv4),
         .entry.string.max_length = E528H_WIFI_IPV4_MAX,
+    },
+    {
+        .type = AT_SYNTAX_TYPE_STRING,
+        .last = 1,
+        .attribute = AT_SYNTAX_ATTR_MAX_LENGTH | AT_SYNTAX_ATTR_OPTIONAL,
+        .offset = offsetof(e528h_wifi_args_t, save),
+        .entry.string.max_length = DAP_ROLE_ARG_MAX_SIZE,
     },
 };
 
@@ -930,7 +1015,17 @@ static const at_cmd_entry_t g_dap_commands[] = {
     {
         .name = "E5SCAN",
         .cmd_id = DAP_SCAN_AT_COMMAND_ID,
+        .syntax = g_role_syntax,
+        .cmd = scan_cmd_command,
+        .set = scan_set_command,
         .read = scan_read_command,
+    },
+    {
+        .name = "E5ID",
+        .cmd_id = DAP_ID_AT_COMMAND_ID,
+        .syntax = g_role_syntax,
+        .cmd = id_cmd_command,
+        .set = id_set_command,
     },
 };
 

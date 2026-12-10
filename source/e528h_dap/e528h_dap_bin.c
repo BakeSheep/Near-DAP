@@ -30,8 +30,22 @@
 #define BIN_CMD_STREAM_HOST_CTRL 0x0BU
 #define BIN_CMD_NEW_SESSION 0x0CU
 #define BIN_CMD_TRANSFER_ABORT 0x0DU
+#define BIN_CMD_SCAN 0x0EU
+#define BIN_CMD_IDENTIFY 0x0FU
+#define BIN_CMD_REBOOT 0x10U
 #define BIN_SESSION_NONCE_SIZE 8U
 #define BIN_FLAG_NATIVE_DAP 0x01U
+#define BIN_SCAN_ENTRY_SIZE 18U
+#define BIN_SCAN_DEFAULT_MS 1200U
+#define BIN_SCAN_MIN_MS 200U
+#define BIN_SCAN_MAX_MS 3000U
+#define BIN_IDENTIFY_DEFAULT_MS 3000U
+#define BIN_IDENTIFY_MAX_MS 10000U
+#define BIN_STREAM_KEEPALIVE_MIN_MS 500U
+#define BIN_RX_ERROR_FALLBACK_COUNT 4U
+#define BIN_RX_ERROR_QUIET_US 250000ULL
+#define BIN_UART_TX_MAX_TIMEOUTS 4U
+#define BIN_TX_BUSY_EXIT_TIMEOUT_US 1500000ULL
 
 #define BIN_HOST_CTRL_GET_STATS 0U
 #define BIN_HOST_CTRL_SET_SINK_ONLY 1U
@@ -68,6 +82,12 @@
 #define BIN_TX_RING_MASK (BIN_TX_RING_SLOTS - 1U)
 #define BIN_UART_TX_DONE_TIMEOUT_MS 250U
 #define BIN_TX_DRAIN_TIMEOUT_US 150000ULL
+
+typedef enum {
+    BIN_ACTION_CONTINUE = 0,
+    BIN_ACTION_EXIT_AT = 1,
+    BIN_ACTION_REBOOT = 2,
+} bin_dispatch_action_t;
 
 typedef enum {
     BIN_PARSE_MAGIC_0 = 0,
@@ -173,10 +193,15 @@ static volatile bool g_bin_active;
 static volatile uint32_t g_bin_baudrate = 115200U;
 static volatile uint32_t g_pending_enter_baud;
 static volatile uint32_t g_wired_generation;
+static volatile uint64_t g_bin_last_valid_rx_us;
+static volatile uint32_t g_bin_rx_error_streak;
+static volatile bool g_bin_wired_used;
 static uint8_t g_session_nonce[BIN_SESSION_NONCE_SIZE];
 static bool g_session_nonce_valid;
 static bool g_sle_session_used;
 static volatile uint16_t g_sle_stream_session_id;
+static volatile uint64_t g_sle_stream_keepalive_us;
+static volatile uint64_t g_sle_stream_pending_keepalive_us;
 static uint32_t g_sle_dap_sequence;
 static uint16_t g_sle_ctrl_sequence;
 static unsigned long g_wired_commands;
@@ -193,6 +218,7 @@ static uint8_t g_wired_rsp[DAP_PACKET_SIZE];
 static uint8_t g_wired_dap_rsp[DAP_PACKET_SIZE];
 static uint8_t g_cached_rsp_copy[DAP_PACKET_SIZE];
 static uint8_t g_async_rsp[DAP_PACKET_SIZE];
+static uint8_t g_sle_stream_req_copy[DAP_PACKET_SIZE];
 
 static bin_reply_cache_entry_t g_reply_cache[BIN_CACHE_SLOTS];
 static uint8_t g_reply_cache_next;
@@ -614,12 +640,19 @@ static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
         errcode_t ret = uapi_uart_write_int(UART_BUS_0, data, len, (void *)(uintptr_t)cookie, uart0_tx_done_cb);
         if (ret == ERRCODE_SUCC) {
             /* The driver owns this buffer until its callback, including after a timed-out wait. */
-            do {
-                (void)osal_sem_down_timeout(&g_uart_tx_done_sem, BIN_UART_TX_DONE_TIMEOUT_MS);
-            } while (g_uart_tx_completed != cookie);
+            uint8_t timeouts = 0U;
+            while (g_uart_tx_completed != cookie) {
+                if (osal_sem_down_timeout(&g_uart_tx_done_sem, BIN_UART_TX_DONE_TIMEOUT_MS) == OSAL_ETIME &&
+                    g_uart_tx_completed != cookie) {
+                    if (++timeouts >= BIN_UART_TX_MAX_TIMEOUTS && !uapi_uart_has_pending_transmissions(UART_BUS_0)) {
+                        break;
+                    }
+                }
+            }
+            bool ok = (g_uart_tx_completed == cookie);
             g_uart_tx_waiting = 0U;
             uart_porting_unlock(UART_BUS_0, tx_lock);
-            return true;
+            return ok;
         }
         g_uart_tx_waiting = 0U;
         uart_porting_unlock(UART_BUS_0, tx_lock);
@@ -848,6 +881,8 @@ static bool drain_stream_tx(uint32_t timeout_us)
 void e528h_dap_bin_sle_disconnected(void)
 {
     unsigned int irq = osal_irq_lock();
+    g_sle_stream_keepalive_us = 0ULL;
+    g_sle_stream_pending_keepalive_us = 0ULL;
     if (g_sle_stream_session_id != 0U) {
         g_sle_stream_session_id = 0U;
         e528h_dap_bin_abort_stream_tx();
@@ -911,7 +946,14 @@ static void send_bin_frame(uint8_t type, uint8_t status, uint16_t seq, const uin
 __attribute__((section(".patch.text.on.sram")))
 static void bin_uart_rx_cb(const void *buffer, uint16_t length, bool error)
 {
-    (void)error;
+    if (error) {
+        g_bin_rx_error_streak = g_bin_rx_error_streak + 1U;
+        if (!g_rx_sem_signaled && g_bin_sem_ready) {
+            g_rx_sem_signaled = true;
+            osal_sem_up(&g_bin_sem);
+        }
+        return;
+    }
     if (buffer == NULL || length == 0U) {
         return;
     }
@@ -973,6 +1015,11 @@ static void switch_uart0_to_binary(uint32_t baudrate)
     g_stream_ring_head = 0U;
     g_stream_ring_tail = 0U;
     g_sle_stream_session_id = 0U;
+    g_sle_stream_keepalive_us = 0ULL;
+    g_sle_stream_pending_keepalive_us = 0ULL;
+    g_bin_last_valid_rx_us = uapi_tcxo_get_us();
+    g_bin_rx_error_streak = 0U;
+    g_bin_wired_used = false;
     g_stream_tx_paused = false;
     g_stream_host_sink_only = false;
     (void)memset(&g_host_stream_stats, 0, sizeof(g_host_stream_stats));
@@ -1020,11 +1067,16 @@ static void switch_uart0_to_at(void)
     g_bin_active = false;
     osal_irq_restore(irq);
     /* Leave interrupts enabled until the UART task confirms its current buffer is free. */
-    while (g_tx_busy) {
+    uint64_t busy_deadline = uapi_tcxo_get_us() + BIN_TX_BUSY_EXIT_TIMEOUT_US;
+    while (g_tx_busy && uapi_tcxo_get_us() < busy_deadline) {
         osal_msleep(1U);
     }
     wait_uart0_tx_idle(50U);
     g_bin_baudrate = 115200U;
+    g_bin_rx_error_streak = 0U;
+    g_bin_wired_used = false;
+    g_sle_stream_keepalive_us = 0ULL;
+    g_sle_stream_pending_keepalive_us = 0ULL;
     g_tx_head = 0U;
     g_tx_tail = 0U;
     g_stream_ring_head = 0U;
@@ -1104,6 +1156,9 @@ static bool retire_bin_session(void)
 
     unsigned int irq = osal_irq_lock();
     g_sle_stream_session_id = 0U;
+    g_sle_stream_keepalive_us = 0ULL;
+    g_sle_stream_pending_keepalive_us = 0ULL;
+    g_bin_wired_used = false;
     g_stream_host_sink_only = false;
     osal_irq_restore(irq);
     e528h_dap_bin_abort_stream_tx();
@@ -1147,8 +1202,11 @@ static int bin_sle_reply_task(void *arg)
                 if (g_async_rsp[0] == STREAM_SUBCMD_START && rsp_len >= 10U) {
                     g_sle_stream_session_id = get_u16_le(g_async_rsp + 8U);
                     g_host_stream_stats.session_id = g_sle_stream_session_id;
+                    g_sle_stream_keepalive_us = g_sle_stream_pending_keepalive_us;
                 } else if (g_async_rsp[0] == STREAM_SUBCMD_STOP) {
                     g_sle_stream_session_id = 0U;
+                    g_sle_stream_keepalive_us = 0ULL;
+                    g_sle_stream_pending_keepalive_us = 0ULL;
                 }
                 osal_irq_restore(irq);
                 if (g_async_rsp[0] == STREAM_SUBCMD_START && rsp_len >= 10U) {
@@ -1180,34 +1238,57 @@ static void abort_bin_transfer(uint8_t route)
     }
 }
 
-static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uint16_t len, bool native)
+static uint16_t build_scan_payload(uint8_t *out, bool active_scan)
+{
+    e528h_scan_entry_t entries[E528H_SCAN_CACHE_MAX];
+    size_t count = e528h_dap_sle_get_scan_cache(entries, E528H_SCAN_CACHE_MAX);
+    out[0] = (uint8_t)count;
+    out[1] = active_scan ? 1U : 0U;
+    uint16_t offset = 2U;
+    for (size_t i = 0; i < count; i++) {
+        (void)memcpy(out + offset, entries[i].addr, 6U);
+        out[offset + 6U] = (uint8_t)entries[i].rssi;
+        out[offset + 7U] = entries[i].peer_pinned ? 1U : 0U;
+        if (entries[i].peer_pinned) {
+            (void)memcpy(out + offset + 8U, entries[i].pinned_addr, 6U);
+        } else {
+            (void)memset(out + offset + 8U, 0, 6U);
+        }
+        put_u32_le(out + offset + 14U, entries[i].age_ms);
+        offset = (uint16_t)(offset + BIN_SCAN_ENTRY_SIZE);
+    }
+    return offset;
+}
+
+static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uint16_t len, bool native)
 {
     uint8_t status_buf[BIN_STATUS_PAYLOAD_SIZE];
     const e528h_dap_session_t wired_session = { E528H_STREAM_SINK_UART, g_wired_generation };
-    if (g_wired_retiring && type != BIN_CMD_NEW_SESSION && type != BIN_CMD_EXIT_BIN && type != BIN_CMD_PING) {
+    if (g_wired_retiring && type != BIN_CMD_NEW_SESSION && type != BIN_CMD_EXIT_BIN &&
+        type != BIN_CMD_PING && type != BIN_CMD_REBOOT) {
         if (type != BIN_CMD_TRANSFER_ABORT) {
             send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
         }
-        return false;
+        return BIN_ACTION_CONTINUE;
     }
     if ((type == BIN_CMD_DAP_WIRED || type == BIN_CMD_DAP_SLE) && len == 1U && payload[0] == ID_DAP_TransferAbort) {
         if (!g_seq_armed || seq == g_expected_seq) {
             bin_seq_advance(seq);
         }
         abort_bin_transfer(type);
-        return false;
+        return BIN_ACTION_CONTINUE;
     }
     switch (type) {
         case BIN_CMD_NEW_SESSION:
             if (len != BIN_SESSION_NONCE_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (!g_session_nonce_valid || memcmp(g_session_nonce, payload, sizeof(g_session_nonce)) != 0 ||
                 g_wired_retiring) {
                 if (!retire_bin_session()) {
                     send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
-                    return false;
+                    return BIN_ACTION_CONTINUE;
                 }
                 g_wired_generation++;
                 (void)memcpy(g_session_nonce, payload, sizeof(g_session_nonce));
@@ -1218,12 +1299,12 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
                 bin_seq_advance(seq);
             }
             send_bin_frame(type, BIN_STATUS_OK, seq, payload, len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         case BIN_CMD_TRANSFER_ABORT:
             if (seq == 0U && len == 1U) {
                 abort_bin_transfer(payload[0]);
             }
-            return false;
+            return BIN_ACTION_CONTINUE;
         case BIN_CMD_PING: {
             bool can_resync = !g_session_nonce_valid || (int16_t)(seq - g_expected_seq) > 0;
             if (!g_seq_armed || seq == g_expected_seq ||
@@ -1232,18 +1313,18 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             uint16_t st_len = build_status_payload(status_buf);
             send_bin_frame(type, BIN_STATUS_OK, seq, status_buf, st_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_DAP_WIRED: {
             if (len == 0U || len > DAP_PACKET_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t c_status = BIN_STATUS_OK;
             uint16_t c_len = 0U;
             if (lookup_reply_cache(type, seq, &c_status, &c_len, g_cached_rsp_copy)) {
                 send_bin_frame(type, c_status, seq, c_len > 0U ? g_cached_rsp_copy : NULL, c_len);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (g_seq_armed && seq != g_expected_seq) {
                 int16_t delta = (int16_t)(seq - g_expected_seq);
@@ -1252,29 +1333,32 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
                     send_bin_frame(type, BIN_STATUS_CRC_ERR, g_expected_seq, NULL, 0U);
                 }
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (queue_wired_command(seq, payload, len, native)) {
+                if (payload[0] != ID_DAP_Info) {
+                    g_bin_wired_used = true;
+                }
                 bin_seq_advance(seq);
             } else {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
             }
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_DAP_SLE: {
             if (len == 0U || len > DAP_PACKET_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t c_status = BIN_STATUS_OK;
             uint16_t c_len = 0U;
             if (lookup_reply_cache(type, seq, &c_status, &c_len, g_cached_rsp_copy)) {
                 send_bin_frame(type, c_status, seq, c_len > 0U ? g_cached_rsp_copy : NULL, c_len);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (is_inflight(type, seq)) {
                 /* Already in flight on SLE; async reply task will transmit response once Target replies. */
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (g_seq_armed && seq != g_expected_seq) {
                 /* Enforce strict in-order Go-Back-N execution for stateful CMSIS-DAP commands. */
@@ -1284,12 +1368,12 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
                     send_bin_frame(type, BIN_STATUS_CRC_ERR, g_expected_seq, NULL, 0U);
                 }
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint32_t tag = next_sle_dap_tag(native);
             if (!mark_inflight(type, seq, tag, 0U)) {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             bin_seq_advance(seq);
             if (!e528h_dap_sle_send_async(tag, payload, len)) {
@@ -1298,7 +1382,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             } else if (payload[0] != ID_DAP_Info) {
                 g_sle_session_used = true;
             }
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_SET_ROLE: {
             if (!g_seq_armed || seq == g_expected_seq) {
@@ -1306,7 +1390,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             if (len < 1U) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t mode = payload[0];
             bool persist = (len >= 2U) && (payload[1] != 0U);
@@ -1318,7 +1402,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             uint16_t st_len = build_status_payload(status_buf);
             send_bin_frame(type, ok ? BIN_STATUS_OK : BIN_STATUS_PARAM_ERR, seq, status_buf, st_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_SET_PEER: {
             if (!g_seq_armed || seq == g_expected_seq) {
@@ -1326,7 +1410,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             if (len < 2U) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             bool pinned = payload[0] != 0U;
             bool persist = payload[1] != 0U;
@@ -1338,7 +1422,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             uint16_t st_len = build_status_payload(status_buf);
             send_bin_frame(type, ok ? BIN_STATUS_OK : BIN_STATUS_PARAM_ERR, seq, status_buf, st_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_SET_INTV: {
             if (!g_seq_armed || seq == g_expected_seq) {
@@ -1346,79 +1430,98 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             }
             if (len < 2U) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint16_t slots = get_u16_le(payload);
             bool ok = e528h_dap_sle_set_conn_interval(slots);
             uint16_t st_len = build_status_payload(status_buf);
             send_bin_frame(type, ok ? BIN_STATUS_OK : BIN_STATUS_PARAM_ERR, seq, status_buf, st_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_STREAM_CTRL_SLE: {
             if (len == 0U || len > DAP_PACKET_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t c_status = BIN_STATUS_OK;
             uint16_t c_len = 0U;
             if (lookup_reply_cache(type, seq, &c_status, &c_len, g_cached_rsp_copy)) {
                 send_bin_frame(type, c_status, seq, c_len > 0U ? g_cached_rsp_copy : NULL, c_len);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (is_inflight(type, seq)) {
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (g_seq_armed && seq != g_expected_seq) {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
+            const uint8_t *fwd_payload = payload;
             if (payload[0] == STREAM_SUBCMD_START && g_sle_stream_session_id == 0U) {
                 if (e528h_dap_stream_session_active(wired_session) || !e528h_dap_bin_stream_tx_idle()) {
                     bin_seq_advance(seq);
                     send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
-                    return false;
+                    return BIN_ACTION_CONTINUE;
                 }
                 e528h_dap_bin_reset_stream_tx();
+                uint64_t ka_us = 0ULL;
+                if (len >= 20U) {
+                    uint16_t ka_ms = get_u16_le(payload + 18U);
+                    if (ka_ms != 0U) {
+                        if (ka_ms < BIN_STREAM_KEEPALIVE_MIN_MS) {
+                            ka_ms = BIN_STREAM_KEEPALIVE_MIN_MS;
+                        }
+                        ka_us = (uint64_t)ka_ms * 1000ULL;
+                        /* Host monitors PC UART keepalive and stops Target over SLE on timeout. */
+                        (void)memcpy(g_sle_stream_req_copy, payload, len);
+                        g_sle_stream_req_copy[18] = 0U;
+                        g_sle_stream_req_copy[19] = 0U;
+                        fwd_payload = g_sle_stream_req_copy;
+                    }
+                }
+                g_sle_stream_pending_keepalive_us = ka_us;
             }
             uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
             if (!mark_inflight(type, seq, tag, payload[0])) {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             bin_seq_advance(seq);
-            if (!e528h_dap_sle_send_async(tag, payload, len)) {
+            if (!e528h_dap_sle_send_async(tag, fwd_payload, len)) {
                 clear_inflight(tag);
+                g_sle_stream_pending_keepalive_us = 0ULL;
                 send_bin_frame(type, BIN_STATUS_SLE_LINK, seq, NULL, 0U);
             } else if (payload[0] == STREAM_SUBCMD_START) {
                 g_sle_session_used = true;
             }
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_STREAM_CTRL_WIRED: {
             if (len == 0U || len > DAP_PACKET_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t c_status = BIN_STATUS_OK;
             uint16_t c_len = 0U;
             if (lookup_reply_cache(type, seq, &c_status, &c_len, g_cached_rsp_copy)) {
                 send_bin_frame(type, c_status, seq, c_len > 0U ? g_cached_rsp_copy : NULL, c_len);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             if (g_seq_armed && seq != g_expected_seq) {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
+            g_bin_wired_used = true;
             bin_seq_advance(seq);
             wait_wired_commands();
             uint16_t rsp_len = e528h_dap_stream_handle_ctrl(payload, len, g_wired_rsp, wired_session);
             if (rsp_len == 0U || rsp_len > DAP_PACKET_SIZE) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             store_reply_cache(type, seq, BIN_STATUS_OK, g_wired_rsp, rsp_len);
             send_bin_frame(type, BIN_STATUS_OK, seq, g_wired_rsp, rsp_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_STREAM_HOST_CTRL: {
             if (!g_seq_armed || seq == g_expected_seq || !has_active_inflight()) {
@@ -1428,7 +1531,7 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
             if (op == BIN_HOST_CTRL_SET_SINK_ONLY) {
                 if (len < 2U) {
                     send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                    return false;
+                    return BIN_ACTION_CONTINUE;
                 }
                 g_stream_host_sink_only = (payload[1] != 0U);
             } else if (op == BIN_HOST_CTRL_RESET_STATS) {
@@ -1439,25 +1542,136 @@ static bool dispatch_bin_frame(uint8_t type, uint16_t seq, uint8_t *payload, uin
                 osal_irq_restore(irq);
             } else if (op != BIN_HOST_CTRL_GET_STATS) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             uint8_t host_stats[BIN_HOST_STATS_PAYLOAD_SIZE];
             uint16_t st_len = build_host_stream_stats_payload(host_stats);
             send_bin_frame(type, BIN_STATUS_OK, seq, host_stats, st_len);
-            return false;
+            return BIN_ACTION_CONTINUE;
+        }
+        case BIN_CMD_SCAN: {
+            if (!g_seq_armed || seq == g_expected_seq) {
+                bin_seq_advance(seq);
+            }
+            bool active = false;
+            uint32_t duration_ms = BIN_SCAN_DEFAULT_MS;
+            if (len == 0U || (len == 1U && payload[0] == 0U)) {
+                active = false;
+            } else if (payload[0] == 1U && (len == 1U || len == 3U)) {
+                active = true;
+                if (len == 3U) {
+                    duration_ms = get_u16_le(payload + 1U);
+                    if (duration_ms == 0U) {
+                        duration_ms = BIN_SCAN_DEFAULT_MS;
+                    } else if (duration_ms < BIN_SCAN_MIN_MS || duration_ms > BIN_SCAN_MAX_MS) {
+                        send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+                        return BIN_ACTION_CONTINUE;
+                    }
+                }
+            } else {
+                send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            if (active && (!e528h_dap_bin_stream_available() || !e528h_dap_sle_active_scan(duration_ms))) {
+                send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            uint8_t scan_rsp[2U + E528H_SCAN_CACHE_MAX * BIN_SCAN_ENTRY_SIZE];
+            uint16_t rsp_len = build_scan_payload(scan_rsp, active);
+            send_bin_frame(type, BIN_STATUS_OK, seq, scan_rsp, rsp_len);
+            return BIN_ACTION_CONTINUE;
+        }
+        case BIN_CMD_IDENTIFY: {
+            if (!g_seq_armed || seq == g_expected_seq) {
+                bin_seq_advance(seq);
+            }
+            uint32_t duration_ms = BIN_IDENTIFY_DEFAULT_MS;
+            if (len == 2U) {
+                duration_ms = get_u16_le(payload);
+            } else if (len != 0U) {
+                send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            if (duration_ms > BIN_IDENTIFY_MAX_MS) {
+                send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            e528h_dap_led_identify(duration_ms);
+            send_bin_frame(type, BIN_STATUS_OK, seq, NULL, 0U);
+            return BIN_ACTION_CONTINUE;
         }
         case BIN_CMD_EXIT_BIN: {
             if (!retire_bin_session()) {
                 send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
-                return false;
+                return BIN_ACTION_CONTINUE;
             }
             e528h_dap_sle_set_async_mode(false);
             send_bin_frame(type, BIN_STATUS_OK, seq, NULL, 0U);
-            return true;
+            return BIN_ACTION_EXIT_AT;
+        }
+        case BIN_CMD_REBOOT: {
+            if (len > 1U) {
+                send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            if (!retire_bin_session()) {
+                send_bin_frame(type, BIN_STATUS_BUSY, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            e528h_dap_sle_set_async_mode(false);
+            send_bin_frame(type, BIN_STATUS_OK, seq, NULL, 0U);
+            return BIN_ACTION_REBOOT;
         }
         default:
             send_bin_frame(type, BIN_STATUS_UNKNOWN_CMD, seq, NULL, 0U);
-            return false;
+            return BIN_ACTION_CONTINUE;
+    }
+}
+
+static uint8_t ascii_to_upper(uint8_t byte)
+{
+    return (byte >= (uint8_t)'a' && byte <= (uint8_t)'z') ? (uint8_t)(byte - (uint8_t)'a' + (uint8_t)'A') : byte;
+}
+
+static bool match_at_escape(uint8_t esc_win[6], uint8_t byte)
+{
+    (void)memmove(esc_win, esc_win + 1U, 5U);
+    esc_win[5] = ascii_to_upper(byte);
+    return memcmp(esc_win + 1U, "AT+E5", 5U) == 0 || memcmp(esc_win, "AT+RST", 6U) == 0;
+}
+
+static bool should_fallback_on_rx_errors(void)
+{
+    if (!g_bin_active || g_bin_baudrate == 115200U || g_bin_rx_error_streak < BIN_RX_ERROR_FALLBACK_COUNT) {
+        return false;
+    }
+    uint64_t now = uapi_tcxo_get_us();
+    uint64_t last_rx = g_bin_last_valid_rx_us;
+    return now >= last_rx && (now - last_rx) >= BIN_RX_ERROR_QUIET_US;
+}
+
+static void check_sle_stream_keepalive(void)
+{
+    unsigned int irq = osal_irq_lock();
+    uint16_t sid = g_sle_stream_session_id;
+    uint64_t ka_us = g_sle_stream_keepalive_us;
+    uint64_t last_rx = g_bin_last_valid_rx_us;
+    osal_irq_restore(irq);
+    if (sid == 0U || ka_us == 0ULL) {
+        return;
+    }
+    uint64_t now = uapi_tcxo_get_us();
+    if (now >= last_rx && (now - last_rx) >= ka_us) {
+        irq = osal_irq_lock();
+        g_sle_stream_session_id = 0U;
+        g_sle_stream_keepalive_us = 0ULL;
+        g_sle_stream_pending_keepalive_us = 0ULL;
+        osal_irq_restore(irq);
+        e528h_dap_bin_abort_stream_tx();
+        e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
+        const uint8_t stop_cmd[] = { STREAM_SUBCMD_STOP };
+        uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
+        (void)e528h_dap_sle_send_async(tag, stop_cmd, sizeof(stop_cmd));
     }
 }
 
@@ -1467,6 +1681,7 @@ static int bin_worker_task(void *arg)
     bin_parse_state_t state = BIN_PARSE_MAGIC_0;
     uint16_t idx = 0U;
     uint16_t body_len = 0U;
+    uint8_t esc_win[6] = {0};
 
     for (;;) {
         uint32_t enter_baud = g_pending_enter_baud;
@@ -1479,12 +1694,24 @@ static int bin_worker_task(void *arg)
             body_len = 0U;
             g_resync_pos = 0U;
             g_resync_len = 0U;
+            (void)memset(esc_win, 0, sizeof(esc_win));
             switch_uart0_to_binary(enter_baud);
             continue;
         }
 
         if (!g_bin_active) {
             (void)osal_sem_down_timeout(&g_bin_sem, 200U);
+            continue;
+        }
+
+        check_sle_stream_keepalive();
+        if (should_fallback_on_rx_errors()) {
+            (void)retire_bin_session();
+            e528h_dap_sle_set_async_mode(false);
+            switch_uart0_to_at();
+            state = BIN_PARSE_MAGIC_0;
+            idx = 0U;
+            (void)memset(esc_win, 0, sizeof(esc_win));
             continue;
         }
 
@@ -1502,6 +1729,17 @@ static int bin_worker_task(void *arg)
                 case BIN_PARSE_MAGIC_0:
                     if (byte == BIN_MAGIC_0) {
                         state = BIN_PARSE_MAGIC_1;
+                        (void)memset(esc_win, 0, sizeof(esc_win));
+                    } else if (match_at_escape(esc_win, byte)) {
+                        uint64_t now = uapi_tcxo_get_us();
+                        uint64_t last_rx = g_bin_last_valid_rx_us;
+                        if (now >= last_rx && (now - last_rx) >= BIN_RX_ERROR_QUIET_US) {
+                            (void)retire_bin_session();
+                            e528h_dap_sle_set_async_mode(false);
+                            switch_uart0_to_at();
+                            (void)memset(esc_win, 0, sizeof(esc_win));
+                            exited = true;
+                        }
                     }
                     break;
                 case BIN_PARSE_MAGIC_1:
@@ -1538,13 +1776,20 @@ static int bin_worker_task(void *arg)
                         state = BIN_PARSE_MAGIC_0;
                         idx = 0U;
                         if (rx_crc == calc_crc) {
+                            g_bin_last_valid_rx_us = uapi_tcxo_get_us();
+                            g_bin_rx_error_streak = 0U;
                             bool native = (g_rx_hdr[1] & BIN_FLAG_NATIVE_DAP) != 0U;
-                            if (dispatch_bin_frame(type, seq, g_rx_body, payload_len, native)) {
+                            bin_dispatch_action_t action = dispatch_bin_frame(type, seq, g_rx_body, payload_len, native);
+                            if (action == BIN_ACTION_EXIT_AT) {
                                 switch_uart0_to_at();
+                                exited = true;
+                            } else if (action == BIN_ACTION_REBOOT) {
+                                switch_uart0_to_at();
+                                e528h_dap_reboot_now();
                                 exited = true;
                             }
                         } else {
-                            if (type >= BIN_CMD_PING && type <= BIN_CMD_NEW_SESSION) {
+                            if (type >= BIN_CMD_PING && type <= BIN_CMD_REBOOT && type != BIN_CMD_TRANSFER_ABORT) {
                                 if (g_seq_armed && seq == g_expected_seq) {
                                     g_gap_nacked = true;
                                 }
@@ -1584,7 +1829,7 @@ static int bin_worker_task(void *arg)
         }
 
         unsigned int irq = osal_irq_lock();
-        if (g_rx_head != g_rx_tail || g_pending_enter_baud != 0U) {
+        if (g_rx_head != g_rx_tail || g_pending_enter_baud != 0U || should_fallback_on_rx_errors()) {
             osal_irq_restore(irq);
             continue;
         }
@@ -1595,7 +1840,7 @@ static int bin_worker_task(void *arg)
             if (state == BIN_PARSE_BODY) {
                 uint8_t type = g_rx_hdr[0];
                 uint16_t seq = get_u16_le(g_rx_hdr + 2);
-                if (type >= BIN_CMD_PING && type <= BIN_CMD_NEW_SESSION) {
+                if (type >= BIN_CMD_PING && type <= BIN_CMD_REBOOT && type != BIN_CMD_TRANSFER_ABORT) {
                     if (g_seq_armed && seq == g_expected_seq) {
                         g_gap_nacked = true;
                     }
@@ -1626,9 +1871,22 @@ bool e528h_dap_bin_is_active(void)
     return g_bin_active;
 }
 
+bool e528h_dap_bin_wired_active(void)
+{
+    return g_bin_active && g_bin_wired_used;
+}
+
 bool e528h_dap_bin_wired_session_is_current(uint32_t generation)
 {
     return g_bin_active ? !g_wired_retiring && generation == g_wired_generation : generation == 0U;
+}
+
+uint64_t e528h_dap_bin_last_rx_us(void)
+{
+    unsigned int irq = osal_irq_lock();
+    uint64_t ts = g_bin_last_valid_rx_us;
+    osal_irq_restore(irq);
+    return ts;
 }
 
 uint32_t e528h_dap_bin_get_baudrate(void)

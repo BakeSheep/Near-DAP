@@ -19,6 +19,7 @@ from .constants import (
     BIN_MAGIC,
     BIN_PHY_NAMES,
     BIN_ROLES,
+    BIN_SCAN_ENTRY_SIZE,
     BIN_STATUS_EXT_PAYLOAD_SIZE,
     BIN_STATUS_PAYLOAD_SIZE,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
@@ -177,6 +178,71 @@ def parse_bin_status(payload: bytes) -> dict:
     }
 
 
+def parse_bin_scan_response(payload: bytes) -> dict:
+    """Decode BIN_CMD_SCAN response: [count:u8][active:u8][entries:count*18B]."""
+    if len(payload) < 2:
+        raise ValueError(f"Short scan payload: {len(payload)} < 2")
+    count, active_flag = payload[0], payload[1]
+    expected_len = 2 + count * BIN_SCAN_ENTRY_SIZE
+    if len(payload) < expected_len:
+        raise ValueError(f"Truncated scan payload: {len(payload)} < {expected_len}")
+    targets: list[dict] = []
+    offset = 2
+    for _ in range(count):
+        mac = payload[offset : offset + 6].hex().upper()
+        rssi = struct.unpack_from("<b", payload, offset + 6)[0]
+        peer_pinned = bool(payload[offset + 7])
+        raw_pin = payload[offset + 8 : offset + 14].hex().upper()
+        pinned_mac = raw_pin if peer_pinned and raw_pin != "000000000000" else None
+        age_ms = struct.unpack_from("<I", payload, offset + 14)[0]
+        targets.append(
+            {
+                "mac": mac,
+                "rssi": rssi,
+                "peer_pinned": peer_pinned,
+                "pinned_mac": pinned_mac,
+                "age_ms": age_ms,
+            }
+        )
+        offset += BIN_SCAN_ENTRY_SIZE
+    return {"active": bool(active_flag), "targets": targets}
+
+
+def parse_wifi_discovery_reply(data: bytes) -> Optional[dict]:
+    """Parse a UDP LAN discovery reply: NEARDAP!1,<MAC>,<IPV4>,<PORT>,<RSSI>,<CHANNEL>,<BUSY>."""
+    try:
+        text = data.decode("ascii").strip()
+    except UnicodeDecodeError:
+        return None
+    if not text.startswith("NEARDAP!1,"):
+        return None
+    parts = text.split(",")
+    if len(parts) != 7:
+        return None
+    mac, ipv4, port_s, rssi_s, chan_s, busy_s = parts[1:]
+    if len(mac) != 12 or any(c not in "0123456789ABCDEFabcdef" for c in mac):
+        return None
+    try:
+        socket.inet_aton(ipv4)
+        port = int(port_s)
+        rssi = int(rssi_s)
+        channel = int(chan_s)
+        busy = int(busy_s)
+    except (OSError, ValueError):
+        return None
+    if not (1 <= port <= 65535) or busy not in (0, 1):
+        return None
+    return {
+        "version": 1,
+        "mac": mac.upper(),
+        "ipv4": ipv4,
+        "port": port,
+        "rssi": rssi,
+        "channel": channel,
+        "busy": bool(busy),
+    }
+
+
 def dap_command_length(packet: bytes, max_size: int = DAP_PACKET_SIZE) -> int:
     """Return the exact logical byte length of a CMSIS-DAP request packet."""
     n = len(packet)
@@ -295,7 +361,7 @@ class StreamBatch:
         return bool(self.flags & STREAM_BATCH_FLAG_SWD_ERR)
 
 
-_STREAM_START_HDR = struct.Struct("<BBBBIIHHB3sI")
+_STREAM_START_HDR = struct.Struct("<BBBBIIHHBBHI")
 _STREAM_VAR_ENTRY = struct.Struct("<IBBH")
 _STREAM_START_RSP = struct.Struct("<BBBBHHHHIIIII")
 _STREAM_STATS_RSP = struct.Struct("<BBBBHHIIIIIIIIIIQQ")
@@ -314,6 +380,7 @@ def encode_stream_start_req(
     max_flush_ms: int = 20,
     ap_index: int = 0,
     csw_base: int = 0,
+    keepalive_ms: int = 0,
 ) -> bytes:
     if not 1 <= len(variables) <= STREAM_MAX_VARS:
         raise ValueError(f"variables must contain 1..{STREAM_MAX_VARS} entries")
@@ -321,6 +388,8 @@ def encode_stream_start_req(
         raise ValueError("sample_rate_hz must be in 1..50000")
     if not 64 <= max_batch_bytes <= BIN_STREAM_MAX_PAYLOAD:
         raise ValueError(f"max_batch_bytes must be in 64..{BIN_STREAM_MAX_PAYLOAD}")
+    if not 0 <= keepalive_ms <= 0xFFFF:
+        raise ValueError("keepalive_ms must be in 0..65535")
     out = bytearray(
         _STREAM_START_HDR.pack(
             STREAM_SUBCMD_START,
@@ -332,7 +401,8 @@ def encode_stream_start_req(
             max_batch_bytes,
             max_flush_ms,
             ap_index & 0xFF,
-            b"\x00\x00\x00",
+            0,
+            keepalive_ms & 0xFFFF,
             csw_base & 0xFFFFFFFF,
         )
     )
