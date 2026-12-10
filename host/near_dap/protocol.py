@@ -22,20 +22,27 @@ from .constants import (
     BIN_SCAN_ENTRY_SIZE,
     BIN_STATUS_EXT_PAYLOAD_SIZE,
     BIN_STATUS_PAYLOAD_SIZE,
+    BIN_STATUS_V2_EXT_PAYLOAD_SIZE,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
     BIN_STREAM_MAX_PAYLOAD,
     DAP_PACKET_SIZE,
     STREAM_BATCH_FLAG_DELTA_TS,
     STREAM_BATCH_FLAG_FINAL,
     STREAM_BATCH_FLAG_OVERRUN,
+    STREAM_BATCH_FLAG_RING_DROP,
     STREAM_BATCH_FLAG_SWD_ERR,
     STREAM_BATCH_HDR_SIZE,
     STREAM_MAX_VARS,
+    STREAM_MEM_OP_READ,
+    STREAM_MEM_OP_RSP_SIZE,
+    STREAM_MEM_OP_WRITE,
     STREAM_PROTO_VERSION,
     STREAM_START_RSP_SIZE,
     STREAM_STATS_RSP_SIZE,
+    STREAM_SUBCMD_MEM_OP,
     STREAM_SUBCMD_START,
     STREAM_VAR_FLAG_DP_REG,
+    SWD_OWNER_NAMES,
 )
 
 # Precomputed CRC-16/CCITT-FALSE lookup table (poly 0x1021, init 0xFFFF)
@@ -151,6 +158,18 @@ def parse_bin_status(payload: bytes) -> dict:
     if len(payload) >= BIN_STATUS_EXT_PAYLOAD_SIZE:
         raw_pinned = payload[29:35].hex().upper()
         pinned_mac = raw_pinned if peer_pinned and raw_pinned != "000000000000" else None
+    fw_version: Optional[str] = None
+    max_stream_vars: Optional[int] = None
+    swd_owner: Optional[str] = None
+    sle_rssi: Optional[int] = None
+    features: Optional[int] = None
+    if len(payload) >= BIN_STATUS_V2_EXT_PAYLOAD_SIZE:
+        fw_maj, fw_min, fw_pat, max_vars, owner_code, rssi_val, feat_mask = struct.unpack_from("<BBBBBbH", payload, 35)
+        fw_version = f"{fw_maj}.{fw_min}.{fw_pat}"
+        max_stream_vars = max_vars
+        swd_owner = SWD_OWNER_NAMES.get(owner_code, str(owner_code))
+        sle_rssi = rssi_val
+        features = feat_mask
     return {
         "proto_ver": proto_ver,
         "flags": flags,
@@ -175,6 +194,11 @@ def parse_bin_status(payload: bytes) -> dict:
         "local_mac": local_mac,
         "peer_mac": peer_mac,
         "pinned_mac": pinned_mac,
+        "fw_version": fw_version,
+        "max_stream_vars": max_stream_vars,
+        "swd_owner": swd_owner,
+        "sle_rssi": sle_rssi,
+        "features": features,
     }
 
 
@@ -303,6 +327,19 @@ def dap_command_length(packet: bytes, max_size: int = DAP_PACKET_SIZE) -> int:
             if (op & 0x80) == 0:
                 idx += data_bytes
         return min(n, idx)
+    if cmd == 0x7F:  # DAP_ExecuteCommands
+        if n < 2:
+            return n
+        count = packet[1]
+        idx = 2
+        for _ in range(count):
+            if idx >= n:
+                return n
+            sub_len = dap_command_length(packet[idx:], max_size=n - idx)
+            if sub_len <= 0:
+                return n
+            idx += sub_len
+        return min(n, idx)
     return min(n, max_size)
 
 
@@ -360,11 +397,16 @@ class StreamBatch:
     def had_swd_error(self) -> bool:
         return bool(self.flags & STREAM_BATCH_FLAG_SWD_ERR)
 
+    @property
+    def had_ring_drop(self) -> bool:
+        return bool(self.flags & STREAM_BATCH_FLAG_RING_DROP)
+
 
 _STREAM_START_HDR = struct.Struct("<BBBBIIHHBBHI")
 _STREAM_VAR_ENTRY = struct.Struct("<IBBH")
 _STREAM_START_RSP = struct.Struct("<BBBBHHHHIIIII")
-_STREAM_STATS_RSP = struct.Struct("<BBBBHHIIIIIIIIIIQQ")
+_STREAM_STATS_RSP = struct.Struct("<BBBBHBBIIIIIIIIIIQQ")
+_STREAM_MEM_OP = struct.Struct("<BBBBII")
 _STREAM_HOST_STATS = struct.Struct("<BBHIIIIIIIQQ")
 _STREAM_BATCH_HDR = struct.Struct("<BBHIIQHBB")
 _SIZE_FMT = {1: "B", 2: "H", 4: "I"}
@@ -447,6 +489,45 @@ def parse_stream_start_rsp(payload: bytes) -> dict:
     }
 
 
+def encode_stream_mem_op_req(
+    addr: int,
+    *,
+    op: int = STREAM_MEM_OP_READ,
+    size: int = 4,
+    value: int = 0,
+    ap_index: int = 0,
+) -> bytes:
+    """Encode STREAM_SUBCMD_MEM_OP (0x04) inline memory read/write request during streaming."""
+    if op not in (STREAM_MEM_OP_READ, STREAM_MEM_OP_WRITE):
+        raise ValueError(f"Unsupported mem op: {op}")
+    if size not in (1, 2, 4):
+        raise ValueError(f"Unsupported mem op size: {size}")
+    if (size == 2 and (addr & 1) != 0) or (size == 4 and (addr & 3) != 0):
+        raise ValueError(f"Unaligned address 0x{addr:08X} for size {size}")
+    return _STREAM_MEM_OP.pack(
+        STREAM_SUBCMD_MEM_OP,
+        op & 0xFF,
+        size & 0xFF,
+        ap_index & 0xFF,
+        addr & 0xFFFFFFFF,
+        value & 0xFFFFFFFF,
+    )
+
+
+def parse_stream_mem_op_rsp(payload: bytes) -> dict:
+    if len(payload) < STREAM_MEM_OP_RSP_SIZE:
+        raise ValueError(f"Short stream mem_op response: {len(payload)} < {STREAM_MEM_OP_RSP_SIZE}")
+    subcmd, status, size, ack, addr, value = _STREAM_MEM_OP.unpack_from(payload, 0)
+    return {
+        "subcmd": subcmd,
+        "status": status,
+        "size": size,
+        "ack": ack,
+        "addr": addr,
+        "value": value,
+    }
+
+
 def parse_stream_target_stats(payload: bytes) -> dict:
     if len(payload) < STREAM_STATS_RSP_SIZE:
         raise ValueError(f"Short stream stats response: {len(payload)} < {STREAM_STATS_RSP_SIZE}")
@@ -456,7 +537,8 @@ def parse_stream_target_stats(payload: bytes) -> dict:
         running,
         var_count,
         session_id,
-        _reserved,
+        last_err_var_idx,
+        last_err_ack,
         samples_captured,
         samples_dropped_overrun,
         batches_built,
@@ -476,6 +558,8 @@ def parse_stream_target_stats(payload: bytes) -> dict:
         "running": bool(running),
         "var_count": var_count,
         "session_id": session_id,
+        "last_err_var_idx": None if last_err_var_idx == 0xFF else last_err_var_idx,
+        "last_err_ack": last_err_ack,
         "samples_captured": samples_captured,
         "samples_dropped_overrun": samples_dropped_overrun,
         "batches_built": batches_built,

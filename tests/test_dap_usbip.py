@@ -2632,6 +2632,114 @@ class TestNearDapUsbip(unittest.TestCase):
             responder.close()
             t.join(timeout=1.0)
 
+    def test_p1_extended_status_execute_commands_and_stream_mem_op(self) -> None:
+        # 1. Verify 43-byte BIN_CMD_PING status decoding (backward-compatible with 29B/35B)
+        base35 = (
+            struct.pack("<BBHIBBBBBHH", 2, 0xCF, 512, 921600, 0, 1, 5, 2, 10, 0x0C, 1500)
+            + bytes.fromhex("E20000000001")
+            + bytes.fromhex("E20000000002")
+            + bytes.fromhex("E20000000002")
+        )
+        st35 = near_dap.parse_bin_status(base35)
+        self.assertIsNone(st35["fw_version"])
+        self.assertIsNone(st35["sle_rssi"])
+
+        ext43 = base35 + struct.pack("<BBBBBbH", 0, 2, 0, 48, 2, -31, 0x003F)
+        st43 = near_dap.parse_bin_status(ext43)
+        self.assertEqual(st43["fw_version"], "0.2.0")
+        self.assertEqual(st43["max_stream_vars"], 48)
+        self.assertEqual(st43["swd_owner"], "SLE")
+        self.assertEqual(st43["sle_rssi"], -31)
+        self.assertEqual(st43["features"], 0x003F)
+
+        # 2. Verify dap_command_length for ID_DAP_ExecuteCommands (0x7F)
+        sub1 = bytes([0x04, 0x00, 0xF4, 0x01, 0x64, 0x00])  # TransferConfigure (6B)
+        sub2 = bytes([0x05, 0x00, 0x01, 0x02])  # Transfer read DPIDR (4B)
+        sub3 = bytes([0x09, 0xE8, 0x03])  # Delay 1000us (3B)
+        atomic_pkt = bytes([0x7F, 3]) + sub1 + sub2 + sub3 + b"\x00" * 40
+        self.assertEqual(near_dap.dap_command_length(atomic_pkt), 2 + 6 + 4 + 3)
+
+        # 3. Verify STREAM_SUBCMD_MEM_OP codec + alignment validation + RING_DROP + stats error fields
+        req_w = near_dap.encode_stream_mem_op_req(0x20001004, op=near_dap.STREAM_MEM_OP_WRITE, size=4, value=0x12345678)
+        self.assertEqual(len(req_w), 12)
+        with self.assertRaises(ValueError):
+            near_dap.encode_stream_mem_op_req(0x20001002, op=near_dap.STREAM_MEM_OP_WRITE, size=4, value=1)
+        with self.assertRaises(ValueError):
+            near_dap.encode_stream_mem_op_req(0x20001001, op=near_dap.STREAM_MEM_OP_READ, size=2)
+
+        stats_raw = struct.pack(
+            "<BBBBHBBIIIIIIIIIIQQ",
+            near_dap.STREAM_SUBCMD_STATS,
+            near_dap.STREAM_STATUS_OK,
+            1,
+            2,
+            7,
+            1,  # last_err_var_idx = 1
+            4,  # last_err_ack = FAULT (4)
+            100,
+            0,
+            5,
+            5,
+            0,
+            2,
+            20,
+            40,
+            25,
+            0,
+            1000,
+            2000,
+        )
+        parsed_stats = near_dap.parse_stream_target_stats(stats_raw)
+        self.assertEqual(parsed_stats["last_err_var_idx"], 1)
+        self.assertEqual(parsed_stats["last_err_ack"], 4)
+
+        batch_raw = (
+            struct.pack(
+                "<BBHIIQHBB",
+                1,
+                near_dap.STREAM_BATCH_FLAG_DELTA_TS | near_dap.STREAM_BATCH_FLAG_RING_DROP,
+                7,
+                1,
+                0,
+                100000,
+                1,
+                6,
+                1,
+            )
+            + struct.pack("<HI", 0, 0xCAFEBABE)
+        )
+        batch = near_dap.parse_stream_batch(batch_raw, var_sizes=(4,))
+        self.assertTrue(batch.had_ring_drop)
+        self.assertFalse(batch.had_swd_error)
+
+        # 4. Verify live inline stream_mem_write / stream_mem_read over Wi-Fi TCP bridge -> MockDapBackend
+        mock = near_dap.MockDapBackend("NEARDAP-P1TEST", packet_size=512)
+        bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, mock)
+        t_bridge = threading.Thread(target=bridge.serve_forever, daemon=True)
+        t_bridge.start()
+        wifi = near_dap.WifiTcpDapBackend("127.0.0.1", bridge.bound_port)
+        try:
+            # Before starting stream, inline mem op returns BUSY
+            busy_rsp = wifi.stream_mem_read(0x20001000, size=4)
+            self.assertEqual(busy_rsp["status"], near_dap.STREAM_STATUS_BUSY)
+
+            wifi.stream_start(
+                [near_dap.StreamVar(addr=0x20001000, size=4)],
+                sample_rate_hz=200,
+                flags=near_dap.STREAM_FLAG_AUTO_ATTACH | near_dap.STREAM_FLAG_DELTA_TS | near_dap.STREAM_FLAG_SKIP_SWD_ERR,
+            )
+            wr_rsp = wifi.stream_mem_write(0x20001004, 0xDEADBEEF, size=4)
+            self.assertEqual(wr_rsp["status"], near_dap.STREAM_STATUS_OK)
+            self.assertEqual(wr_rsp["ack"], 1)
+            rd_rsp = wifi.stream_mem_read(0x20001004, size=4)
+            self.assertEqual(rd_rsp["status"], near_dap.STREAM_STATUS_OK)
+            self.assertEqual(rd_rsp["value"], 0xDEADBEEF)
+            wifi.stream_stop()
+        finally:
+            wifi.close()
+            bridge.stop()
+            mock.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

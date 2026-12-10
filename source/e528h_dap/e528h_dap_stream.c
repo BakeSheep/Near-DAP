@@ -34,6 +34,7 @@
 #define STREAM_FLAG_AUTO_ATTACH (1U << 1U)
 #define STREAM_FLAG_KEEP_CONNECTED (1U << 2U)
 #define STREAM_FLAG_SYNTHETIC (1U << 3U)
+#define STREAM_FLAG_SKIP_SWD_ERR (1U << 4U)
 
 /* Per-variable flags */
 #define STREAM_VAR_FLAG_DP_REG (1U << 0U)
@@ -43,12 +44,18 @@
 #define STREAM_BATCH_FLAG_FINAL (1U << 1U)
 #define STREAM_BATCH_FLAG_OVERRUN (1U << 2U)
 #define STREAM_BATCH_FLAG_SWD_ERR (1U << 3U)
+#define STREAM_BATCH_FLAG_RING_DROP (1U << 4U)
 
 #define STREAM_START_REQ_HDR_SIZE 24U
 #define STREAM_VAR_DESC_SIZE 8U
 #define STREAM_START_RSP_SIZE 32U
 #define STREAM_STATS_RSP_SIZE 64U
 #define STREAM_BATCH_HDR_SIZE 24U
+#define STREAM_MEM_OP_REQ_SIZE 12U
+#define STREAM_MEM_OP_RSP_SIZE 12U
+#define STREAM_MEM_OP_READ 0U
+#define STREAM_MEM_OP_WRITE 1U
+#define STREAM_MEM_OP_TIMEOUT_MS 250U
 
 #define STREAM_MIN_BATCH_BYTES 64U
 #define STREAM_DEFAULT_FLUSH_MS 20U
@@ -62,6 +69,8 @@
 #define STREAM_STOP_TIMEOUT_US 800000ULL
 #define STREAM_KEEPALIVE_MIN_MS 500U
 #define STREAM_CONSEC_OVERRUN_YIELD 32U
+#define STREAM_RECONNECT_ERR_THRESH 3U
+#define STREAM_RECONNECT_MIN_INTERVAL_US 100000ULL
 
 /* Hardware TIMER_2 registers (V150 timer block, dedicated to autonomous sampler) */
 #define TIMER2_REG_LOAD_COUNT0 ((volatile uint32_t *)(uintptr_t)(TIMER_2_BASE_ADDR + 0x00U))
@@ -81,6 +90,7 @@
 
 #define SWD_REQ_AP_CSW_WR (0x00U | DAP_TRANSFER_APnDP)
 #define SWD_REQ_AP_TAR_WR (0x04U | DAP_TRANSFER_APnDP)
+#define SWD_REQ_AP_DRW_WR (0x0CU | DAP_TRANSFER_APnDP)
 #define SWD_REQ_AP_DRW_RD (0x0CU | DAP_TRANSFER_APnDP | DAP_TRANSFER_RnW)
 
 #define AP_CSW_DEFAULT_BASE 0x23000000U
@@ -156,12 +166,32 @@ typedef struct {
     uint32_t sle_credit_waits;
     uint64_t start_ts_us;
     uint64_t last_ts_us;
+    uint8_t last_err_var_idx;
+    uint8_t last_err_ack;
 } stream_stats_t;
+
+typedef enum {
+    MEM_OP_IDLE = 0,
+    MEM_OP_PENDING = 1,
+    MEM_OP_RUNNING = 2,
+    MEM_OP_DONE = 3,
+} mem_op_state_t;
+
+typedef struct {
+    uint8_t op;
+    uint8_t size;
+    uint8_t ap_index;
+    uint8_t ack;
+    uint32_t addr;
+    uint32_t value;
+    bool ok;
+} stream_mem_op_t;
 
 static osal_mutex g_stream_ctrl_mutex;
 static bool g_stream_ready;
 static osal_semaphore g_stream_tick_sem;
 static osal_semaphore g_stream_tx_sem;
+static osal_semaphore g_stream_mem_op_done;
 
 static bool g_timer2_irq_registered;
 static volatile bool g_stream_running;
@@ -171,6 +201,9 @@ static volatile bool g_stream_tx_abort;
 static volatile uint32_t g_tick_pending;
 static volatile bool g_tick_sem_signaled;
 static volatile uint64_t g_last_keepalive_us;
+static volatile bool g_ring_drop_pending;
+static volatile mem_op_state_t g_mem_op_state;
+static stream_mem_op_t g_mem_op;
 
 static uint16_t g_next_session_id;
 static uint32_t g_next_generation;
@@ -444,22 +477,34 @@ static void compile_read_plan(stream_cfg_t *cfg)
     }
 }
 
-STREAM_HOT_FUNC static bool sample_once_swd(const stream_cfg_t *cfg, uint32_t out_vals[E528H_STREAM_MAX_VARS])
+STREAM_HOT_FUNC static bool sample_once_swd(const stream_cfg_t *cfg, uint32_t out_vals[E528H_STREAM_MAX_VARS],
+                                            uint8_t *err_var_idx_out, uint8_t *err_ack_out)
 {
+    uint8_t ack = DAP_TRANSFER_OK;
+    uint8_t err_idx = 0U;
+
     if (cfg->single_mem_fast) {
         if (g_swd_tar_dirty) {
             uint32_t csw = cfg->single_mem_csw;
             uint32_t addr = cfg->single_mem_addr;
-            if (swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw) != DAP_TRANSFER_OK ||
-                swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr) != DAP_TRANSFER_OK) {
+            ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw);
+            if (ack != DAP_TRANSFER_OK) {
+                goto swd_err;
+            }
+            ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr);
+            if (ack != DAP_TRANSFER_OK) {
                 goto swd_err;
             }
             g_swd_last_csw = csw;
             g_swd_tar_dirty = false;
         }
         uint32_t raw = 0U;
-        if (swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL) != DAP_TRANSFER_OK ||
-            swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw) != DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL);
+        if (ack != DAP_TRANSFER_OK) {
+            goto swd_err;
+        }
+        ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw);
+        if (ack != DAP_TRANSFER_OK) {
             goto swd_err;
         }
         out_vals[0] = raw >> cfg->single_mem_shift;
@@ -468,10 +513,12 @@ STREAM_HOT_FUNC static bool sample_once_swd(const stream_cfg_t *cfg, uint32_t ou
 
     for (uint8_t r = 0U; r < cfg->run_count; r++) {
         const stream_read_run_t *run = &cfg->runs[r];
+        err_idx = run->start_idx;
         if (run->is_dp_reg) {
             uint32_t req = (run->base_addr & 0x0CU) | DAP_TRANSFER_RnW;
             uint32_t raw = 0U;
-            if (swd_xfer_retry(req, &raw) != DAP_TRANSFER_OK) {
+            ack = swd_xfer_retry(req, &raw);
+            if (ack != DAP_TRANSFER_OK) {
                 goto swd_err;
             }
             out_vals[run->start_idx] = raw;
@@ -480,28 +527,35 @@ STREAM_HOT_FUNC static bool sample_once_swd(const stream_cfg_t *cfg, uint32_t ou
 
         if (run->csw != g_swd_last_csw) {
             uint32_t csw = run->csw;
-            if (swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw) != DAP_TRANSFER_OK) {
+            ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw);
+            if (ack != DAP_TRANSFER_OK) {
                 goto swd_err;
             }
             g_swd_last_csw = csw;
         }
         uint32_t addr = run->base_addr;
-        if (swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr) != DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr);
+        if (ack != DAP_TRANSFER_OK) {
             goto swd_err;
         }
-        if (swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL) != DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL);
+        if (ack != DAP_TRANSFER_OK) {
             goto swd_err;
         }
         for (uint8_t j = 1U; j < run->count; j++) {
+            err_idx = (uint8_t)(run->start_idx + j - 1U);
             uint32_t raw = 0U;
-            if (swd_xfer_retry(SWD_REQ_AP_DRW_RD, &raw) != DAP_TRANSFER_OK) {
+            ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, &raw);
+            if (ack != DAP_TRANSFER_OK) {
                 goto swd_err;
             }
             uint32_t elem_addr = run->base_addr + (uint32_t)(j - 1U) * (uint32_t)run->size;
             out_vals[run->start_idx + j - 1U] = raw >> ((elem_addr & 3U) * 8U);
         }
+        err_idx = (uint8_t)(run->start_idx + run->count - 1U);
         uint32_t last_raw = 0U;
-        if (swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &last_raw) != DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &last_raw);
+        if (ack != DAP_TRANSFER_OK) {
             goto swd_err;
         }
         uint32_t last_addr = run->base_addr + (uint32_t)(run->count - 1U) * (uint32_t)run->size;
@@ -510,6 +564,12 @@ STREAM_HOT_FUNC static bool sample_once_swd(const stream_cfg_t *cfg, uint32_t ou
     return true;
 
 swd_err:
+    if (err_var_idx_out != NULL) {
+        *err_var_idx_out = err_idx;
+    }
+    if (err_ack_out != NULL) {
+        *err_ack_out = ack;
+    }
     {
         uint32_t abort_val = 0x1EU;
         (void)swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val);
@@ -517,6 +577,100 @@ swd_err:
         g_swd_tar_dirty = true;
     }
     return false;
+}
+
+static void service_inline_mem_op(void)
+{
+    unsigned int irq = osal_irq_lock();
+    if (g_mem_op_state != MEM_OP_PENDING) {
+        osal_irq_restore(irq);
+        return;
+    }
+    g_mem_op_state = MEM_OP_RUNNING;
+    stream_mem_op_t op = g_mem_op;
+    osal_irq_restore(irq);
+
+    uint8_t ack = DAP_TRANSFER_OK;
+    bool ok = false;
+    bool switched_ap = (op.ap_index != g_cfg.ap_index);
+    uint32_t shift = (op.addr & 3U) * 8U;
+    uint32_t csw = (g_cfg.csw_base & ~0x3FU) | AP_CSW_ADDRINC_OFF | csw_size_code(op.size);
+
+    if (switched_ap) {
+        uint32_t sel = ((uint32_t)op.ap_index << 24U);
+        ack = swd_xfer_retry(SWD_REQ_DP_SELECT_WR, &sel);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        g_swd_last_csw = UINT32_MAX;
+    }
+    if (csw != g_swd_last_csw) {
+        uint32_t csw_wr = csw;
+        ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw_wr);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        g_swd_last_csw = csw;
+    }
+    {
+        uint32_t addr = op.addr;
+        ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+    }
+    if (op.op == STREAM_MEM_OP_WRITE) {
+        uint32_t wval = op.value << shift;
+        ack = swd_xfer_retry(SWD_REQ_AP_DRW_WR, &wval);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        uint32_t dummy = 0U;
+        ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &dummy);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        ok = true;
+    } else {
+        ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        uint32_t raw = 0U;
+        ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        uint32_t val = raw >> shift;
+        if (op.size == 1U) {
+            val &= 0xFFU;
+        } else if (op.size == 2U) {
+            val &= 0xFFFFU;
+        }
+        op.value = val;
+        ok = true;
+    }
+
+done:
+    if (!ok) {
+        uint32_t abort_val = 0x1EU;
+        (void)swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val);
+        g_swd_last_csw = UINT32_MAX;
+    }
+    if (switched_ap) {
+        uint32_t restore_sel = ((uint32_t)g_cfg.ap_index << 24U);
+        (void)swd_xfer_retry(SWD_REQ_DP_SELECT_WR, &restore_sel);
+        g_swd_last_csw = UINT32_MAX;
+    }
+    g_swd_tar_dirty = true;
+    op.ack = ack;
+    op.ok = ok;
+
+    irq = osal_irq_lock();
+    g_mem_op = op;
+    g_mem_op_state = MEM_OP_DONE;
+    osal_irq_restore(irq);
+    osal_sem_up(&g_stream_mem_op_done);
 }
 
 static void signal_tx_task(void)
@@ -536,6 +690,17 @@ STREAM_HOT_FUNC static void commit_batch(uint16_t session_id, uint32_t frame_seq
                                          uint64_t base_ts_us, uint16_t sample_count, uint8_t record_bytes,
                                          uint8_t var_count, uint8_t batch_flags, uint16_t payload_len)
 {
+    uint32_t head = g_tx_head;
+    uint32_t tail = g_tx_tail;
+    if ((head - tail) >= STREAM_TX_RING_SLOTS) {
+        g_stats.batches_dropped_ring++;
+        g_ring_drop_pending = true;
+        return;
+    }
+    if (g_ring_drop_pending) {
+        batch_flags |= STREAM_BATCH_FLAG_RING_DROP;
+        g_ring_drop_pending = false;
+    }
     g_build_buf[0] = STREAM_PROTO_VERSION;
     g_build_buf[1] = batch_flags;
     wr_u16_le(g_build_buf + 2U, session_id);
@@ -548,12 +713,6 @@ STREAM_HOT_FUNC static void commit_batch(uint16_t session_id, uint32_t frame_seq
 
     g_stats.batches_built++;
 
-    uint32_t head = g_tx_head;
-    uint32_t tail = g_tx_tail;
-    if ((head - tail) >= STREAM_TX_RING_SLOTS) {
-        g_stats.batches_dropped_ring++;
-        return;
-    }
     stream_tx_slot_t *slot = &g_tx_ring[head & STREAM_TX_RING_MASK];
     slot->generation = g_cfg.generation;
     slot->len = payload_len;
@@ -717,9 +876,14 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
         uint8_t base_batch_flags = ((g_cfg.flags & STREAM_FLAG_DELTA_TS) != 0U) ? STREAM_BATCH_FLAG_DELTA_TS : 0U;
         uint8_t batch_flags = base_batch_flags;
         uint32_t consec_overrun = 0U;
+        uint32_t consec_swd_err = 0U;
+        uint64_t last_reconnect_us = 0ULL;
         uint32_t synth_seq = 0U;
 
         while (g_stream_running) {
+            if (g_mem_op_state == MEM_OP_PENDING) {
+                service_inline_mem_op();
+            }
             unsigned int irq = osal_irq_lock();
             uint32_t pending = g_tick_pending;
             if (pending > 0U) {
@@ -757,23 +921,62 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
 
             uint64_t t0 = uapi_tcxo_get_us();
             bool ok = true;
+            uint8_t err_var_idx = 0xFFU;
+            uint8_t err_ack = 0U;
             if ((g_cfg.flags & STREAM_FLAG_SYNTHETIC) != 0U) {
                 for (uint8_t i = 0U; i < g_cfg.var_count; i++) {
                     g_sample_vals[i] = synth_seq + ((uint32_t)i << 24U);
                 }
                 synth_seq++;
             } else {
-                ok = sample_once_swd(&g_cfg, g_sample_vals);
+                ok = sample_once_swd(&g_cfg, g_sample_vals, &err_var_idx, &err_ack);
             }
             uint64_t t1 = uapi_tcxo_get_us();
             uint32_t dur = (uint32_t)(t1 - t0);
 
             if (!ok) {
                 g_stats.swd_errors++;
+                g_stats.last_err_var_idx = err_var_idx;
+                g_stats.last_err_ack = err_ack;
                 batch_flags |= STREAM_BATCH_FLAG_SWD_ERR;
+                if (consec_swd_err < UINT32_MAX) {
+                    consec_swd_err++;
+                }
+                if ((g_cfg.flags & STREAM_FLAG_AUTO_ATTACH) != 0U &&
+                    consec_swd_err >= STREAM_RECONNECT_ERR_THRESH &&
+                    (t0 - last_reconnect_us) >= STREAM_RECONNECT_MIN_INTERVAL_US) {
+                    last_reconnect_us = t0;
+                    uint32_t new_dpidr = 0U;
+                    if (swd_prepare_target(&g_cfg, &new_dpidr)) {
+                        g_cfg.dpidr = new_dpidr;
+                        consec_swd_err = 0U;
+                    }
+                }
+                if ((g_cfg.flags & STREAM_FLAG_SKIP_SWD_ERR) != 0U) {
+                    if (count_in_batch > 0U && (t0 - base_ts_us) >= g_cfg.max_flush_us) {
+                        commit_batch(g_cfg.session_id, frame_seq++, first_idx, base_ts_us, count_in_batch,
+                                     g_cfg.record_bytes, g_cfg.var_count, batch_flags, write_pos);
+                        count_in_batch = 0U;
+                        write_pos = STREAM_BATCH_HDR_SIZE;
+                        batch_flags = base_batch_flags;
+                    }
+                    if (stream_keepalive_expired(t0)) {
+                        irq = osal_irq_lock();
+                        stop_sampling(true);
+                        osal_irq_restore(irq);
+                        break;
+                    }
+                    if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD) {
+                        consec_overrun = 0U;
+                        osal_msleep(1U);
+                    }
+                    continue;
+                }
                 for (uint8_t i = 0U; i < g_cfg.var_count; i++) {
                     g_sample_vals[i] = 0U;
                 }
+            } else {
+                consec_swd_err = 0U;
             }
 
             if (g_stats.samples_captured == 0U) {
@@ -826,12 +1029,29 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                     osal_irq_restore(irq);
                     break;
                 }
+                /* Yield briefly when TX ring is >=50% full so sender/SLE/Wi-Fi tasks do not starve. */
+                if ((g_tx_head - g_tx_tail) >= (STREAM_TX_RING_SLOTS / 2U)) {
+                    osal_msleep(1U);
+                }
             }
 
             /* Guardrail: if requested rate saturates 100% CPU, briefly yield to keep SLE & WDT healthy. */
             if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD) {
                 consec_overrun = 0U;
                 osal_msleep(1U);
+            }
+        }
+
+        if (g_mem_op_state == MEM_OP_PENDING) {
+            irq = osal_irq_lock();
+            if (g_mem_op_state == MEM_OP_PENDING) {
+                g_mem_op.ok = false;
+                g_mem_op.ack = 0U;
+                g_mem_op_state = MEM_OP_DONE;
+                osal_irq_restore(irq);
+                osal_sem_up(&g_stream_mem_op_done);
+            } else {
+                osal_irq_restore(irq);
             }
         }
 
@@ -859,7 +1079,8 @@ static uint16_t build_stats_rsp(uint8_t subcmd, uint8_t status, uint8_t rsp[DAP_
     rsp[2] = g_stream_running ? 1U : 0U;
     rsp[3] = g_cfg.var_count;
     wr_u16_le(rsp + 4U, g_cfg.session_id);
-    wr_u16_le(rsp + 6U, 0U);
+    rsp[6] = g_stats.last_err_var_idx;
+    rsp[7] = g_stats.last_err_ack;
     wr_u32_le(rsp + 8U, captured);
     wr_u32_le(rsp + 12U, g_stats.samples_dropped_overrun);
     wr_u32_le(rsp + 16U, g_stats.batches_built);
@@ -1079,6 +1300,7 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     }
 
     (void)memset(&g_stats, 0, sizeof(g_stats));
+    g_stats.last_err_var_idx = 0xFFU;
     g_cfg = *cfg;
     unsigned int irq = osal_irq_lock();
     if (!e528h_dap_session_is_current(session)) {
@@ -1091,6 +1313,8 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     g_tick_pending = 0U;
     g_tick_sem_signaled = false;
     g_last_keepalive_us = uapi_tcxo_get_us();
+    g_ring_drop_pending = false;
+    g_mem_op_state = MEM_OP_IDLE;
     g_stream_tx_abort = false;
     g_stream_session_active = true;
     g_stream_running = true;
@@ -1116,6 +1340,87 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     wr_u32_le(rsp + 24U, actual_rate_mhz);
     wr_u32_le(rsp + 28U, cfg->single_mem_fast ? cfg->single_mem_csw : cfg->csw_base);
     return STREAM_START_RSP_SIZE;
+}
+
+static uint16_t handle_mem_op_locked(const uint8_t *req, uint16_t req_len,
+                                      uint8_t rsp[DAP_PACKET_SIZE], e528h_dap_session_t session)
+{
+    (void)memset(rsp, 0, STREAM_MEM_OP_RSP_SIZE);
+    rsp[0] = STREAM_SUBCMD_MEM_OP;
+    if (req_len < STREAM_MEM_OP_REQ_SIZE) {
+        rsp[1] = STREAM_STATUS_PARAM_ERR;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    uint8_t op = req[1];
+    uint8_t size = req[2];
+    uint8_t ap_index = req[3];
+    uint32_t addr = rd_u32_le(req + 4U);
+    uint32_t value = rd_u32_le(req + 8U);
+    rsp[2] = size;
+    wr_u32_le(rsp + 4U, addr);
+    if ((op != STREAM_MEM_OP_READ && op != STREAM_MEM_OP_WRITE) ||
+        (size != 1U && size != 2U && size != 4U) ||
+        (size == 2U && (addr & 1U) != 0U) ||
+        (size == 4U && (addr & 3U) != 0U)) {
+        rsp[1] = STREAM_STATUS_PARAM_ERR;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    if (!g_stream_running || !g_stream_session_active || !e528h_dap_same_session(g_cfg.transport, session)) {
+        rsp[1] = STREAM_STATUS_BUSY;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    if ((g_cfg.flags & STREAM_FLAG_SYNTHETIC) != 0U) {
+        rsp[1] = STREAM_STATUS_PARAM_ERR;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+
+    while (osal_sem_down_timeout(&g_stream_mem_op_done, 0U) == OSAL_SUCCESS) {
+    }
+    unsigned int irq = osal_irq_lock();
+    if (!g_stream_running || g_mem_op_state != MEM_OP_IDLE) {
+        osal_irq_restore(irq);
+        rsp[1] = STREAM_STATUS_BUSY;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    g_last_keepalive_us = uapi_tcxo_get_us();
+    g_mem_op = (stream_mem_op_t){
+        .op = op, .size = size, .ap_index = ap_index, .ack = 0U, .addr = addr, .value = value, .ok = false,
+    };
+    g_mem_op_state = MEM_OP_PENDING;
+    osal_irq_restore(irq);
+
+    osal_sem_up(&g_stream_tick_sem);
+    (void)osal_sem_down_timeout(&g_stream_mem_op_done, STREAM_MEM_OP_TIMEOUT_MS);
+
+    irq = osal_irq_lock();
+    if (g_mem_op_state == MEM_OP_PENDING) {
+        g_mem_op_state = MEM_OP_IDLE;
+        osal_irq_restore(irq);
+        rsp[1] = STREAM_STATUS_STOP_TIMEOUT;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    osal_irq_restore(irq);
+
+    uint64_t wait_deadline = uapi_tcxo_get_us() + 50000ULL;
+    while (g_mem_op_state == MEM_OP_RUNNING && uapi_tcxo_get_us() < wait_deadline) {
+        osal_msleep(1U);
+    }
+    irq = osal_irq_lock();
+    stream_mem_op_t res = g_mem_op;
+    bool finished = (g_mem_op_state == MEM_OP_DONE);
+    if (finished) {
+        g_mem_op_state = MEM_OP_IDLE;
+    }
+    osal_irq_restore(irq);
+
+    if (!finished) {
+        rsp[1] = STREAM_STATUS_STOP_TIMEOUT;
+        return STREAM_MEM_OP_RSP_SIZE;
+    }
+    rsp[1] = res.ok ? STREAM_STATUS_OK : STREAM_STATUS_SWD_FAIL;
+    rsp[3] = res.ack;
+    wr_u32_le(rsp + 8U, res.value);
+    return STREAM_MEM_OP_RSP_SIZE;
 }
 
 uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
@@ -1154,6 +1459,9 @@ uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
                 osal_irq_restore(irq);
             }
             rsp_len = build_stats_rsp(STREAM_SUBCMD_STATS, STREAM_STATUS_OK, rsp);
+            break;
+        case STREAM_SUBCMD_MEM_OP:
+            rsp_len = handle_mem_op_locked(req, req_len, rsp, session);
             break;
         default:
             rsp[0] = req[0];
@@ -1207,6 +1515,14 @@ e528h_stream_sink_t e528h_dap_stream_running_sink(void)
     return sink;
 }
 
+uint32_t e528h_dap_stream_rate_hz(void)
+{
+    unsigned int irq = osal_irq_lock();
+    uint32_t rate = g_stream_running ? g_cfg.sample_rate_hz : 0U;
+    osal_irq_restore(irq);
+    return rate;
+}
+
 void e528h_dap_stream_start_tasks(void)
 {
     if (osal_mutex_init(&g_stream_ctrl_mutex) != OSAL_SUCCESS) {
@@ -1217,6 +1533,12 @@ void e528h_dap_stream_start_tasks(void)
         return;
     }
     if (osal_sem_init(&g_stream_tx_sem, 0) != OSAL_SUCCESS) {
+        osal_sem_destroy(&g_stream_tick_sem);
+        osal_mutex_destroy(&g_stream_ctrl_mutex);
+        return;
+    }
+    if (osal_sem_init(&g_stream_mem_op_done, 0) != OSAL_SUCCESS) {
+        osal_sem_destroy(&g_stream_tx_sem);
         osal_sem_destroy(&g_stream_tick_sem);
         osal_mutex_destroy(&g_stream_ctrl_mutex);
         return;
@@ -1238,6 +1560,7 @@ void e528h_dap_stream_start_tasks(void)
         if (tx_task != NULL) {
             osal_kthread_destroy(tx_task, 0U);
         }
+        osal_sem_destroy(&g_stream_mem_op_done);
         osal_sem_destroy(&g_stream_tx_sem);
         osal_sem_destroy(&g_stream_tick_sem);
         osal_mutex_destroy(&g_stream_ctrl_mutex);

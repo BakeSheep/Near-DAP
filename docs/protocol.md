@@ -16,6 +16,7 @@ This document summarizes the control and transport protocols implemented by the 
 | `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning, sorted by priority (`pinned-to-us > unpinned > pinned-to-other`) then RSSI (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
 | `AT+E5SCAN[=<MS>]` | Run an active multi-target SLE discovery scan without auto-connecting (`200..3000 ms`, default `1200 ms`, `1` = default), then restore the previous role and print sorted `+E5SCAN:` entries. Returns `ERROR` while an SLE stream or target session is active. |
 | `AT+E5ID[=<MS>]` | Flash the onboard WS2812 LED fast-pulsing white to locate the physical board (`0..10000 ms`, default `3000 ms`; `0` cancels). |
+| `AT+E5VER?` | Query firmware version and capabilities: `+E5VER:<FW_VER>,<PROTO_VER>,<PKT_SIZE>,<MAX_STREAM_VARS>,<SWD_OWNER>,<SLE_RSSI>,<FEATURES_HEX>` (e.g. `+E5VER:0.2.0,2,512,48,NONE,-31,003F`). |
 | `AT+E5BIN[=<BAUD>]` | Upgrade UART0 to echo-free binary framing (`115200`, `460800`, `921600`, `1500000`, `2000000`; default `2000000` if omitted) |
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
 | `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>[,SAVE]` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>`. RAM-only by default; append `,SAVE` to persist into WS63 NV Key `0x5281` for auto-reconnect on boot. |
@@ -63,7 +64,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - **UART Self-Recovery**: If UART0 is in high-speed binary mode (`>115200` baud) and receives `4+` UART framing/break errors after at least `250 ms` without valid binary frames (for example, when a tool opens the port at 115200 AT after a crashed bridge), or receives ASCII `AT+E5` / `AT+RST` while quiet (`>=250 ms` since the last valid binary frame), firmware cleanly retires the binary session and falls back to `115200` AT mode automatically.
 - **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 25 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
 
-### 35-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC)
+### 43-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC + 8B v0.2 extension)
 
 | Offset | Type | Field |
 | --- | --- | --- |
@@ -80,7 +81,18 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 | 15 | `u16le` | Negotiated SSAP MTU |
 | 17 | `6B` | Local SLE MAC address |
 | 23 | `6B` | Connected peer SLE MAC address |
-| 29 | `6B` | Optional (present in 35-byte payload): pinned peer SLE MAC address (`000000000000` when unpinned) |
+| 29 | `6B` | Optional (35B+ payload): pinned peer SLE MAC address (`000000000000` when unpinned) |
+| 35 | `3×u8` | Optional (43B payload): semantic firmware version (`major`, `minor`, `patch`) |
+| 38 | `u8` | Optional (43B payload): max onboard streaming variables (`48`) |
+| 39 | `u8` | Optional (43B payload): current SWD port owner (`0=NONE`, `1=UART`, `2=SLE`, `3=WIFI`) |
+| 40 | `i8` | Optional (43B payload): live SLE link RSSI in dBm (`0` when disconnected/unknown) |
+| 41 | `u16le` | Optional (43B payload): feature bitmask (`bit0=nRESET`, `bit1=TIMESTAMP_CLOCK`, `bit2=ExecuteCommands`, `bit3=STREAM_MEM_OP`, `bit4=WIFI_SAVE_DISC`, `bit5=BIN_SELF_RECOVERY`) |
+
+### CMSIS-DAP Capabilities & Hardware Pins
+
+- **SWD Pins**: `SWDIO = RX1 (GPIO_16)`, `SWCLK = IO12 (GPIO_12)`, optional 4th-wire open-drain `nRESET = IO13 (GPIO_13)` (pulled up internally while connected so 3-wire users leave `IO13` unconnected with zero impact; released high-Z with pull disabled on `DAP_Disconnect`).
+- **Timestamps, Delays & Retries**: `TIMESTAMP_CLOCK = 1 MHz` (`uapi_tcxo_get_us()`), non-blocking `DAP_Delay` (`>=2 ms` yields RTOS CPU), time-budgeted SWD `WAIT` (`80 ms`) / `MATCH` (`100 ms`) retries allowing up to `8000` counts for Flash programming while remaining immediately abortable via `DAP_TransferAbort`.
+- **Atomic Batches & Busy Connect**: Supports `ID_DAP_ExecuteCommands (0x7F)` (non-nested, excluding `Connect`/`Disconnect`/`TransferAbort`); `DAP_Connect` returns `[0x02, 0x00]` (`DAP_PORT_DISABLED`) when a higher-priority session holds the SWD port.
 
 ---
 
@@ -94,8 +106,8 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - In `PEER=ANY` mode, a `HOST` immediately connects to any target explicitly pinned to the host's local MAC; otherwise it runs a short `250 ms` candidate selection window after hearing the first unpinned target and connects to the strongest RSSI board.
   - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`2.5 s` connect / `3.5 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
   - Restored NV bonds (`SLE_PAIR_PAIRED`) explicitly trigger `sle_pair_remote_device()` to re-enable link encryption before MTU exchange, and `auth_complete_cb` clears stale/mismatched keys automatically.
-  - While single-board Wi-Fi DAP is `READY`, idle/target SLE advertising is paused so nearby unpinned SLE hosts cannot hijack the target board.
-- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, and zero slave latency.
+  - While single-board Wi-Fi DAP is `READY`, or while a wired USB-UART DAP session holds the local SWD port, idle `TARGET` SLE advertising is paused so nearby unpinned SLE hosts cannot hijack the target board.
+- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, `2.0 s` (`0xC8`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
 - **Air Frame**:
   - `[tag (u32le), dap_payload (1..512 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
     The two high bits of binary DAP tags are `10` for standard clients and `11` for the native backend. SLE targets echo the tag.
@@ -115,8 +127,10 @@ Instead of issuing per-sample round-trips from PC, the host sends one `STREAM_ST
 - **Hardware Timer**: Target WS63 drives dedicated `TIMER_2` in hardware periodic mode from the board TCXO (`24 MHz` or `40 MHz`, dynamically queried via `timer_porting_clock_value_get()`), eliminating LiteOS 10 ms tick jitter and cumulative drift.
 - **Direct SRAM SWD Plan**: Single-variable MEM-AP sampling writes `AP_CSW` (`AddrInc=Off`) and `AP_TAR` once at start, then takes each sample with only 2 SWD transactions (`AP_DRW` + `DP_RDBUFF`, ~15–25 µs). Contiguous runs within a 1 KiB page use `AddrInc=Single` pipelined `AP_DRW` reads (`L + 2` transactions for `L` variables).
 - **Stream Batch Header (24 bytes, `<BBHIIQHBB`)**:
-  - `version (u8=1)`, `flags (u8: bit0=delta16_ts, bit1=final, bit2=overrun, bit3=swd_err)`, `session_id (u16le)`, `frame_seq (u32le)`, `first_sample_idx (u32le)`, `base_ts_us (u64le)`, `sample_count (u16le)`, `record_bytes (u8)`, `var_count (u8)`.
+  - `version (u8=1)`, `flags (u8: bit0=delta16_ts, bit1=final, bit2=overrun, bit3=swd_err, bit4=ring_drop)`, `session_id (u16le)`, `frame_seq (u32le)`, `first_sample_idx (u32le)`, `base_ts_us (u64le)`, `sample_count (u16le)`, `record_bytes (u8)`, `var_count (u8)`.
   - Followed by `sample_count` packed records: `[ts_us_lo32 (u32le) | dt_us (u16le)]` + `[var_0 .. var_{K-1}]`.
+- **Inline Tuning (`STREAM_SUBCMD_MEM_OP = 0x04`)**: While a real SWD stream is running, the owning session can send `[0x04, op(0=READ/1=WRITE), size(1/2/4), ap_index, addr(u32le), value(u32le)]` over the stream control channel (`BIN_CMD_STREAM_CTRL_WIRED`, `BIN_CMD_STREAM_CTRL_SLE`, or `TCP_STREAM_CTRL_REQ`). The sampler executes the single SWD read/write in the gap between samples without stopping the stream and replies `[0x04, status, size, ack, addr(u32le), value(u32le)]`.
+- **Target Reset Auto-Recovery & Backpressure**: With `STREAM_FLAG_AUTO_ATTACH`, 3+ consecutive SWD errors trigger rate-limited (`10 Hz`) automatic SWD re-attach so the stream resumes after a target reset. Setting `STREAM_FLAG_SKIP_SWD_ERR` (`bit 4`) skips failed samples instead of emitting zero-filled records; `STREAM_STATS` bytes `6..7` expose `last_err_var_idx` (`0xFF` = none) and `last_err_ack`. When the TX ring reaches 50% occupancy, the sampler yields briefly to prevent starving the sender/wireless stack, and sets `STREAM_BATCH_FLAG_RING_DROP` (`bit 4`) on the next batch if any batch was dropped.
 - SWD ownership follows wired, SLE, then Wi-Fi priority. A higher-priority session can take over after the current SWD command completes or the sampler and its sender release the port. A real `STREAM_START` on the same or a lower-priority transport returns `BUSY` (`3`) while another debugger owns the port. `DAP_Info` remains available. A preempted client reestablishes its context with `DAP_Connect` or starts a new stream. After a normal `STREAM_STOP`, `KEEP_CONNECTED` retains SWD ownership for the starting session until it disconnects, sends `DAP_Disconnect`, or is preempted.
 - **Stop, keepalive, and readiness**:
   - `STREAM_START` bytes `18..19` (`u16le`, previously reserved zero) carry an optional `keepalive_ms` timeout (`0` = disabled for backward compatibility; non-zero clamped to `>= 500 ms`). When enabled, any incoming control/DAP traffic (such as periodic `STREAM_STATS` or `BIN_CMD_PING`) refreshes the timer; if the PC crashes silently, wired/Wi-Fi targets stop sampling and release SWD automatically, and an SLE Host sends `STREAM_STOP` to the Target.
@@ -161,7 +175,7 @@ All patterns use a smooth gamma-shaped breathing curve and one-time startup timi
 | --- | --- |
 | Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) | Bright fast-pulsing white (overrides all states) |
 | Boot alive (`300 ms` on power-up) | Soft white pulse |
-| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native/stream; dim green idle while wired binary active) |
+| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native/stream, steady bright at `>=5 kHz` stream to avoid IRQ jitter; dim green idle while wired binary active) |
 | SLE `READY` / active / streaming | Blue (gentle idle breath, slow breath = CMSIS-DAP, fast breath = native/stream) |
 | SLE `ADV` / `SCAN` / `CONNECTING` | Dim blue very slow breath (`ADV`), medium blue breath (`SCAN`), blue double-pulse (`CONNECTING`) |
 | Wi-Fi `READY` / active / streaming | Warm amber (gentle idle breath, slow/fast breath on activity) |

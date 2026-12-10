@@ -72,23 +72,64 @@ void e528h_dap_swdio_output(int enable)
     osal_irq_restore(irq);
 }
 
+void e528h_dap_nreset_out(uint32_t bit)
+{
+    unsigned int irq = osal_irq_lock();
+    if ((bit & 1U) == 0U) {
+        /* True open-drain active low: clear data latch before enabling output driver. */
+        DAP_NRESET_GPIO->gpio_data_clr = DAP_NRESET_BIT;
+        DAP_NRESET_GPIO->gpio_sw_oen &= ~DAP_NRESET_BIT;
+    } else {
+        /* Release to high-Z input (never drive active-high push-pull 3.3V onto target NRST). */
+        DAP_NRESET_GPIO->gpio_sw_oen |= DAP_NRESET_BIT;
+    }
+    osal_irq_restore(irq);
+}
+
+void e528h_dap_delay_us(uint32_t delay_us)
+{
+    if (delay_us >= 2000U) {
+        osal_msleep(delay_us / 1000U);
+        delay_us %= 1000U;
+    }
+    if (delay_us > 0U) {
+        uapi_tcxo_delay_us(delay_us);
+    }
+}
+
+void e528h_dap_yield_1ms(void)
+{
+    osal_msleep(1U);
+}
+
 void e528h_dap_port_off(void)
 {
     (void)set_tx1_input();
+    e528h_dap_nreset_out(1U);
     (void)uapi_gpio_set_dir(DAP_SWDIO_PIN, GPIO_DIRECTION_INPUT);
     (void)uapi_gpio_set_dir(DAP_SWCLK_PIN, GPIO_DIRECTION_INPUT);
+    (void)uapi_gpio_set_dir(DAP_NRESET_PIN, GPIO_DIRECTION_INPUT);
     (void)uapi_pin_set_mode(DAP_SWDIO_PIN, PIN_MODE_0);
     (void)uapi_pin_set_mode(DAP_SWCLK_PIN, PIN_MODE_0);
+    (void)uapi_pin_set_mode(DAP_NRESET_PIN, PIN_MODE_0);
     (void)uapi_pin_set_pull(DAP_SWDIO_PIN, PIN_PULL_TYPE_DISABLE);
     (void)uapi_pin_set_pull(DAP_SWCLK_PIN, PIN_PULL_TYPE_DISABLE);
+    (void)uapi_pin_set_pull(DAP_NRESET_PIN, PIN_PULL_TYPE_DISABLE);
     enable_pad_input(DAP_SWDIO_PIN);
     enable_pad_input(DAP_SWCLK_PIN);
+    enable_pad_input(DAP_NRESET_PIN);
 }
 
 void e528h_dap_port_setup(void)
 {
-    (void)uapi_gpio_set_dir(DAP_SWDIO_PIN, GPIO_DIRECTION_OUTPUT);
-    (void)uapi_gpio_set_dir(DAP_SWCLK_PIN, GPIO_DIRECTION_OUTPUT);
+    /* Preload SWDIO/SWCLK latches HIGH before enabling output drivers to prevent low attach glitches. */
     PIN_SWDIO_TMS_SET();
     PIN_SWCLK_TCK_SET();
+    (void)uapi_gpio_set_dir(DAP_SWDIO_PIN, GPIO_DIRECTION_OUTPUT);
+    (void)uapi_gpio_set_dir(DAP_SWCLK_PIN, GPIO_DIRECTION_OUTPUT);
+    /* Keep nRESET released in open-drain input with internal weak pull-up so 3-wire users read HIGH. */
+    e528h_dap_nreset_out(1U);
+    (void)uapi_pin_set_mode(DAP_NRESET_PIN, PIN_MODE_0);
+    (void)uapi_pin_set_pull(DAP_NRESET_PIN, PIN_PULL_TYPE_UP);
+    enable_pad_input(DAP_NRESET_PIN);
 }

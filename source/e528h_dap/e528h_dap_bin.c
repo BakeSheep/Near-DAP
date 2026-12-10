@@ -67,7 +67,7 @@
 #define BIN_HEADER_SIZE 8U
 #define BIN_CRC_SIZE 2U
 #define BIN_FRAME_MAX_SIZE (BIN_HEADER_SIZE + DAP_PACKET_SIZE + BIN_CRC_SIZE)
-#define BIN_STATUS_PAYLOAD_SIZE 35U
+#define BIN_STATUS_PAYLOAD_SIZE 43U
 
 #define BIN_UART_DRIVER_RX_SIZE 1024U
 #define BIN_RX_RING_SIZE 4096U
@@ -545,6 +545,22 @@ static uint16_t build_status_payload(uint8_t out[BIN_STATUS_PAYLOAD_SIZE])
     } else {
         (void)memset(out + 29, 0, 6U);
     }
+    e528h_stream_sink_t owner = e528h_dap_port_owner();
+    uint8_t owner_code = 0U;
+    if (owner == E528H_STREAM_SINK_UART) {
+        owner_code = 1U;
+    } else if (owner == E528H_STREAM_SINK_SLE) {
+        owner_code = 2U;
+    } else if (owner == E528H_STREAM_SINK_WIFI) {
+        owner_code = 3U;
+    }
+    out[35] = E528H_FW_VERSION_MAJOR;
+    out[36] = E528H_FW_VERSION_MINOR;
+    out[37] = E528H_FW_VERSION_PATCH;
+    out[38] = E528H_STREAM_MAX_VARS;
+    out[39] = owner_code;
+    out[40] = (uint8_t)st.link_rssi;
+    put_u16_le(out + 41, (uint16_t)E528H_FW_FEATURES);
     return BIN_STATUS_PAYLOAD_SIZE;
 }
 

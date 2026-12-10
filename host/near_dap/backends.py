@@ -57,10 +57,14 @@ from .constants import (
     STREAM_FLAG_AUTO_ATTACH,
     STREAM_FLAG_DELTA_TS,
     STREAM_MAX_VARS,
+    STREAM_MEM_OP_READ,
+    STREAM_MEM_OP_WRITE,
     STREAM_PROTO_VERSION,
     STREAM_START_RSP_SIZE,
+    STREAM_STATUS_BUSY,
     STREAM_STATUS_OK,
     STREAM_STATUS_PARAM_ERR,
+    STREAM_SUBCMD_MEM_OP,
     STREAM_SUBCMD_START,
     STREAM_SUBCMD_STATS,
     STREAM_SUBCMD_STOP,
@@ -78,12 +82,14 @@ from .protocol import (
     StreamVar,
     dap_command_length,
     encode_bin_frame,
+    encode_stream_mem_op_req,
     encode_stream_start_req,
     normalize_sle_mac,
     parse_bin_scan_response,
     parse_bin_status,
     parse_stream_batch,
     parse_stream_host_stats,
+    parse_stream_mem_op_rsp,
     parse_stream_start_rsp,
     parse_stream_target_stats,
     parse_wifi_discovery_reply,
@@ -272,6 +278,7 @@ class MockDapBackend(DapBackend):
         self._stream_batches_sent = 0
         self._stream_start_ts_us = 0
         self._stream_last_ts_us = 0
+        self._mock_mem: dict[int, int] = {}
 
     @property
     def supports_stream(self) -> bool:
@@ -466,6 +473,20 @@ class MockDapBackend(DapBackend):
                 return self._mock_stream_stats_rsp(subcmd, STREAM_STATUS_OK)
             if subcmd == STREAM_SUBCMD_STATS:
                 return self._mock_stream_stats_rsp(subcmd, STREAM_STATUS_OK)
+            if subcmd == STREAM_SUBCMD_MEM_OP:
+                if len(payload) < 12:
+                    return struct.pack("<BBBBII", subcmd, STREAM_STATUS_PARAM_ERR, 0, 0, 0, 0)
+                op, size, _ap, addr, val = struct.unpack_from("<BBBII", payload, 1)
+                if op not in (STREAM_MEM_OP_READ, STREAM_MEM_OP_WRITE) or size not in (1, 2, 4):
+                    return struct.pack("<BBBBII", subcmd, STREAM_STATUS_PARAM_ERR, size, 0, addr, 0)
+                if not self._stream_active:
+                    return struct.pack("<BBBBII", subcmd, STREAM_STATUS_BUSY, size, 0, addr, 0)
+                mask = (1 << (size * 8)) - 1
+                if op == STREAM_MEM_OP_WRITE:
+                    self._mock_mem[addr] = val & mask
+                    return struct.pack("<BBBBII", subcmd, STREAM_STATUS_OK, size, 1, addr, val & mask)
+                read_val = self._mock_mem.get(addr, 0) & mask
+                return struct.pack("<BBBBII", subcmd, STREAM_STATUS_OK, size, 1, addr, read_val)
             return bytes([subcmd, STREAM_STATUS_PARAM_ERR])
 
     def stop_stream_if_active(self) -> None:
@@ -1403,6 +1424,18 @@ class SerialDapBackend(DapBackend):
         rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STATS]), timeout_s=1.5)
         return parse_stream_target_stats(rsp)
 
+    def stream_mem_read(self, addr: int, *, size: int = 4, ap_index: int = 0) -> dict:
+        """Perform an inline SWD memory read between samples while streaming is active."""
+        req = encode_stream_mem_op_req(addr, op=STREAM_MEM_OP_READ, size=size, ap_index=ap_index)
+        rsp = self._stream_ctrl_exchange(req, timeout_s=1.5)
+        return parse_stream_mem_op_rsp(rsp)
+
+    def stream_mem_write(self, addr: int, value: int, *, size: int = 4, ap_index: int = 0) -> dict:
+        """Perform an inline SWD memory write between samples while streaming is active."""
+        req = encode_stream_mem_op_req(addr, op=STREAM_MEM_OP_WRITE, size=size, value=value, ap_index=ap_index)
+        rsp = self._stream_ctrl_exchange(req, timeout_s=1.5)
+        return parse_stream_mem_op_rsp(rsp)
+
     def read_stream_batch(
         self,
         timeout_s: float = 0.5,
@@ -2023,6 +2056,18 @@ class WifiTcpDapBackend(DapBackend):
     def stream_target_stats(self) -> dict:
         rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STATS]), timeout_s=2.0)
         return parse_stream_target_stats(rsp)
+
+    def stream_mem_read(self, addr: int, *, size: int = 4, ap_index: int = 0) -> dict:
+        """Perform an inline SWD memory read between samples while Wi-Fi streaming is active."""
+        req = encode_stream_mem_op_req(addr, op=STREAM_MEM_OP_READ, size=size, ap_index=ap_index)
+        rsp = self._stream_ctrl_exchange(req, timeout_s=2.0)
+        return parse_stream_mem_op_rsp(rsp)
+
+    def stream_mem_write(self, addr: int, value: int, *, size: int = 4, ap_index: int = 0) -> dict:
+        """Perform an inline SWD memory write between samples while Wi-Fi streaming is active."""
+        req = encode_stream_mem_op_req(addr, op=STREAM_MEM_OP_WRITE, size=size, value=value, ap_index=ap_index)
+        rsp = self._stream_ctrl_exchange(req, timeout_s=2.0)
+        return parse_stream_mem_op_rsp(rsp)
 
     def read_stream_batch(
         self,

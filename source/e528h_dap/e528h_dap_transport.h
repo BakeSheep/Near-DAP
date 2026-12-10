@@ -17,9 +17,33 @@
 #define E528H_STREAM_DEFAULT_BATCH_BYTES 1200U
 #define E528H_STREAM_MAX_VARS 48U
 
+#ifndef E528H_FW_VERSION_MAJOR
+#define E528H_FW_VERSION_MAJOR 0U
+#endif
+#ifndef E528H_FW_VERSION_MINOR
+#define E528H_FW_VERSION_MINOR 2U
+#endif
+#ifndef E528H_FW_VERSION_PATCH
+#define E528H_FW_VERSION_PATCH 0U
+#endif
+#ifndef E528H_FW_VERSION_STR
+#define E528H_FW_VERSION_STR "0.2.0"
+#endif
+
+#define E528H_FEAT_NRESET (1U << 0U)
+#define E528H_FEAT_TIMESTAMP (1U << 1U)
+#define E528H_FEAT_ATOMIC_CMD (1U << 2U)
+#define E528H_FEAT_STREAM_MEM_OP (1U << 3U)
+#define E528H_FEAT_WIFI_SAVE_DISC (1U << 4U)
+#define E528H_FEAT_BIN_SELF_RECOVERY (1U << 5U)
+#define E528H_FW_FEATURES \
+    (E528H_FEAT_NRESET | E528H_FEAT_TIMESTAMP | E528H_FEAT_ATOMIC_CMD | \
+     E528H_FEAT_STREAM_MEM_OP | E528H_FEAT_WIFI_SAVE_DISC | E528H_FEAT_BIN_SELF_RECOVERY)
+
 #define STREAM_SUBCMD_START 0x01U
 #define STREAM_SUBCMD_STOP 0x02U
 #define STREAM_SUBCMD_STATS 0x03U
+#define STREAM_SUBCMD_MEM_OP 0x04U
 
 #define STREAM_STATUS_OK 0U
 #define STREAM_STATUS_PARAM_ERR 1U
@@ -105,6 +129,7 @@ typedef struct {
     uint8_t mcs;
     uint16_t conn_interval;
     uint16_t mtu_size;
+    int8_t link_rssi;
     uint8_t local_addr[6];
     uint8_t peer_addr[6];
     uint8_t pinned_addr[6];
@@ -140,6 +165,7 @@ bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t
 
 void e528h_dap_sle_start(void);
 void e528h_dap_sle_set_wired_busy(bool busy);
+void e528h_dap_sle_set_wired_dap_busy(bool busy);
 void e528h_dap_sle_set_wifi_busy(bool busy);
 bool e528h_dap_sle_link_ready(void);
 bool e528h_dap_sle_target_session_is_current(uint32_t generation);
@@ -183,5 +209,6 @@ bool e528h_dap_stream_force_stop(e528h_dap_session_t session);
 bool e528h_dap_stream_is_ready(void);
 bool e528h_dap_stream_session_active(e528h_dap_session_t session);
 e528h_stream_sink_t e528h_dap_stream_running_sink(void);
+uint32_t e528h_dap_stream_rate_hz(void);
 
 #endif

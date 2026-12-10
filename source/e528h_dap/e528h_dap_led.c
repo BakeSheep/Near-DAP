@@ -37,6 +37,7 @@
 #define LED_SLEW_SLOW 24U
 #define LED_SLEW_FAST 48U
 #define LED_CURVE_SEGMENTS 32U
+#define LED_HIGH_RATE_STREAM_HZ 5000U
 
 #define LED_COLOR_WIRED_IDLE 0x060000U
 #define LED_COLOR_SLE_ADV 0x000006U
@@ -49,6 +50,7 @@
 
 typedef enum {
     LED_STEADY,
+    LED_SOLID,
     LED_SLOW,
     LED_FAST,
     LED_WAIT_ADV,
@@ -99,6 +101,7 @@ void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool 
         case ID_DAP_SWJ_Pins:
         case ID_DAP_SWJ_Sequence:
         case ID_DAP_SWD_Sequence:
+        case ID_DAP_ExecuteCommands:
             note_activity(sink, native ? LED_FAST : LED_SLOW);
             break;
         case ID_DAP_Disconnect:
@@ -295,7 +298,8 @@ static int led_task(void *arg)
                 osal_irq_restore(irq);
                 base = g_colors[sink];
                 if (sink == stream) {
-                    pattern = LED_FAST;
+                    /* Hold steady bright during >=5 kHz streaming to eliminate 30 us IRQ-off jitter. */
+                    pattern = (e528h_dap_stream_rate_hz() >= LED_HIGH_RATE_STREAM_HZ) ? LED_SOLID : LED_FAST;
                 } else if (now < activity.until_us) {
                     pattern = activity.pattern;
                 }
@@ -343,7 +347,7 @@ static int led_task(void *arg)
             if (pattern == LED_IDENTIFY) {
                 scale = breath_curve(now - phase_start, LED_IDENTIFY_HALF_PERIOD_US);
                 slew = LED_SLEW_FAST;
-            } else if (pattern == LED_BOOT) {
+            } else if (pattern == LED_BOOT || pattern == LED_SOLID) {
                 scale = 255U;
                 slew = LED_SLEW_SLOW;
             } else if (pattern == LED_FAST) {

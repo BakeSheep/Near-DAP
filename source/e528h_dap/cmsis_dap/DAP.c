@@ -22,7 +22,8 @@
  *
  * Project:      CMSIS-DAP Source
  * Title:        DAP.c CMSIS-DAP Commands
- * Modified in 2026 by Near-DAP Contributors to support asynchronous SWD aborts.
+ * Modified in 2026 by Near-DAP Contributors to support asynchronous SWD aborts,
+ * time-budgeted SWD WAIT/MATCH retries, non-blocking delays, and SWJ pin wait masking.
  *
  *---------------------------------------------------------------------------*/
 
@@ -186,8 +187,7 @@ static uint8_t DAP_Info(uint8_t id, uint8_t *info) {
 // Delay for specified time
 //    delay:  delay time in ms
 void Delayms(uint32_t delay) {
-  delay *= ((CPU_CLOCK/1000U) + (DELAY_SLOW_CYCLES-1U)) / DELAY_SLOW_CYCLES;
-  PIN_DELAY_SLOW(delay);
+  e528h_dap_delay_us(delay * 1000U);
 }
 
 
@@ -201,9 +201,7 @@ static uint32_t DAP_Delay(const uint8_t *request, uint8_t *response) {
 
   delay  = (uint32_t)(*(request+0)) |
            (uint32_t)(*(request+1) << 8);
-  delay *= ((CPU_CLOCK/1000000U) + (DELAY_SLOW_CYCLES-1U)) / DELAY_SLOW_CYCLES;
-
-  PIN_DELAY_SLOW(delay);
+  e528h_dap_delay_us(delay);
 
   *response = DAP_OK;
   return ((2U << 16) | 1U);
@@ -354,32 +352,47 @@ static uint32_t DAP_SWJ_Pins(const uint8_t *request, uint8_t *response) {
     timestamp = TIMESTAMP_GET();
     do {
       if ((select & (1U << DAP_SWJ_SWCLK_TCK)) != 0U) {
-        if ((value >> DAP_SWJ_SWCLK_TCK) ^ PIN_SWCLK_TCK_IN()) {
+        if (((value >> DAP_SWJ_SWCLK_TCK) & 1U) ^ PIN_SWCLK_TCK_IN()) {
+          if ((TIMESTAMP_GET() - timestamp) >= 2000U) {
+            e528h_dap_yield_1ms();
+          }
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_SWDIO_TMS)) != 0U) {
-        if ((value >> DAP_SWJ_SWDIO_TMS) ^ PIN_SWDIO_TMS_IN()) {
+        if (((value >> DAP_SWJ_SWDIO_TMS) & 1U) ^ PIN_SWDIO_TMS_IN()) {
+          if ((TIMESTAMP_GET() - timestamp) >= 2000U) {
+            e528h_dap_yield_1ms();
+          }
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_TDI)) != 0U) {
-        if ((value >> DAP_SWJ_TDI) ^ PIN_TDI_IN()) {
+        if (((value >> DAP_SWJ_TDI) & 1U) ^ PIN_TDI_IN()) {
+          if ((TIMESTAMP_GET() - timestamp) >= 2000U) {
+            e528h_dap_yield_1ms();
+          }
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nTRST)) != 0U) {
-        if ((value >> DAP_SWJ_nTRST) ^ PIN_nTRST_IN()) {
+        if (((value >> DAP_SWJ_nTRST) & 1U) ^ PIN_nTRST_IN()) {
+          if ((TIMESTAMP_GET() - timestamp) >= 2000U) {
+            e528h_dap_yield_1ms();
+          }
           continue;
         }
       }
       if ((select & (1U << DAP_SWJ_nRESET)) != 0U) {
-        if ((value >> DAP_SWJ_nRESET) ^ PIN_nRESET_IN()) {
+        if (((value >> DAP_SWJ_nRESET) & 1U) ^ PIN_nRESET_IN()) {
+          if ((TIMESTAMP_GET() - timestamp) >= 2000U) {
+            e528h_dap_yield_1ms();
+          }
           continue;
         }
       }
       break;
-    } while ((TIMESTAMP_GET() - timestamp) < wait);
+    } while (((TIMESTAMP_GET() - timestamp) < wait) && !DAP_TransferAbort);
   }
 
   value = (PIN_SWCLK_TCK_IN() << DAP_SWJ_SWCLK_TCK) |
@@ -680,6 +693,23 @@ static uint32_t DAP_TransferConfigure(const uint8_t *request, uint8_t *response)
 //   return:   number of bytes in response (lower 16 bits)
 //             number of bytes in request (upper 16 bits)
 #if (DAP_SWD != 0)
+#define DAP_WAIT_TIMEOUT_US  80000U
+#define DAP_MATCH_TIMEOUT_US 100000U
+
+static uint8_t SWD_TransferWait(uint32_t request, uint32_t *data) {
+  uint8_t response_value = SWD_Transfer(request, data);
+  if (response_value != DAP_TRANSFER_WAIT) {
+    return response_value;
+  }
+  uint32_t retry = DAP_Data.transfer.retry_count;
+  uint32_t start = TIMESTAMP_GET();
+  while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort &&
+         ((uint32_t)(TIMESTAMP_GET() - start) < DAP_WAIT_TIMEOUT_US)) {
+    response_value = SWD_Transfer(request, data);
+  }
+  return response_value;
+}
+
 static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
   const
   uint8_t  *request_head;
@@ -692,7 +722,6 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
   uint32_t  check_write;
   uint32_t  match_value;
   uint32_t  match_retry;
-  uint32_t  retry;
   uint32_t  data;
 #if (TIMESTAMP_CLOCK != 0U)
   uint32_t  timestamp;
@@ -719,17 +748,12 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
       // Read register
       if (post_read) {
         // Read was posted before
-        retry = DAP_Data.transfer.retry_count;
         if ((request_value & (DAP_TRANSFER_APnDP | DAP_TRANSFER_MATCH_VALUE)) == DAP_TRANSFER_APnDP) {
           // Read previous AP data and post next AP read
-          do {
-            response_value = SWD_Transfer(request_value, &data);
-          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+          response_value = SWD_TransferWait(request_value, &data);
         } else {
           // Read previous AP data
-          do {
-            response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
-          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+          response_value = SWD_TransferWait(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
           post_read = 0U;
         }
         if (response_value != DAP_TRANSFER_OK) {
@@ -763,24 +787,20 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
         match_retry = DAP_Data.transfer.match_retry;
         if ((request_value & DAP_TRANSFER_APnDP) != 0U) {
           // Post AP read
-          retry = DAP_Data.transfer.retry_count;
-          do {
-            response_value = SWD_Transfer(request_value, NULL);
-          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+          response_value = SWD_TransferWait(request_value, NULL);
           if (response_value != DAP_TRANSFER_OK) {
             break;
           }
         }
+        uint32_t match_start = TIMESTAMP_GET();
         do {
-          // Read register until its value matches or retry counter expires
-          retry = DAP_Data.transfer.retry_count;
-          do {
-            response_value = SWD_Transfer(request_value, &data);
-          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+          // Read register until its value matches or retry/time budget expires
+          response_value = SWD_TransferWait(request_value, &data);
           if (response_value != DAP_TRANSFER_OK) {
             break;
           }
-        } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort);
+        } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort &&
+                 ((uint32_t)(TIMESTAMP_GET() - match_start) < DAP_MATCH_TIMEOUT_US));
         if ((data & DAP_Data.transfer.match_mask) != match_value) {
           response_value |= DAP_TRANSFER_MISMATCH;
         }
@@ -789,14 +809,11 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
         }
       } else {
         // Normal read
-        retry = DAP_Data.transfer.retry_count;
         if ((request_value & DAP_TRANSFER_APnDP) != 0U) {
           // Read AP register
           if (post_read == 0U) {
             // Post AP read
-            do {
-              response_value = SWD_Transfer(request_value, NULL);
-            } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+            response_value = SWD_TransferWait(request_value, NULL);
             if (response_value != DAP_TRANSFER_OK) {
               break;
             }
@@ -814,9 +831,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
           }
         } else {
           // Read DP register
-          do {
-            response_value = SWD_Transfer(request_value, &data);
-          } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+          response_value = SWD_TransferWait(request_value, &data);
           if (response_value != DAP_TRANSFER_OK) {
             break;
           }
@@ -842,10 +857,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
       // Write register
       if (post_read) {
         // Read previous data
-        retry = DAP_Data.transfer.retry_count;
-        do {
-          response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
-        } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+        response_value = SWD_TransferWait(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
         if (response_value != DAP_TRANSFER_OK) {
           break;
         }
@@ -868,10 +880,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
         response_value = DAP_TRANSFER_OK;
       } else {
         // Write DP/AP register
-        retry = DAP_Data.transfer.retry_count;
-        do {
-          response_value = SWD_Transfer(request_value, &data);
-        } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+        response_value = SWD_TransferWait(request_value, &data);
         if (response_value != DAP_TRANSFER_OK) {
           break;
         }
@@ -913,10 +922,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
   if (response_value == DAP_TRANSFER_OK) {
     if (post_read) {
       // Read previous data
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(DP_RDBUFF | DAP_TRANSFER_RnW, &data);
       if (response_value != DAP_TRANSFER_OK) {
         if (DAP_TransferAbort) {
           response_count--;
@@ -930,10 +936,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
       *response++ = (uint8_t)(data >> 24);
     } else if (check_write) {
       // Check last write
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
     }
   }
 
@@ -1301,7 +1304,6 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
   uint32_t  response_count;
   uint32_t  response_value;
   uint8_t  *response_head;
-  uint32_t  retry;
   uint32_t  data;
 
   response_count = 0U;
@@ -1323,10 +1325,7 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
     // Read register block
     if ((request_value & DAP_TRANSFER_APnDP) != 0U) {
       // Post AP read
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(request_value, NULL);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(request_value, NULL);
       if (response_value != DAP_TRANSFER_OK) {
         goto end;
       }
@@ -1338,10 +1337,7 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
         // Last AP read
         request_value = DP_RDBUFF | DAP_TRANSFER_RnW;
       }
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(request_value, &data);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(request_value, &data);
       if (response_value != DAP_TRANSFER_OK) {
         goto end;
       }
@@ -1363,10 +1359,7 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
              (uint32_t)(*(request+3) << 24);
       request += 4;
       // Write DP/AP register
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(request_value, &data);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(request_value, &data);
       if (response_value != DAP_TRANSFER_OK) {
         goto end;
       }
@@ -1374,10 +1367,7 @@ static uint32_t DAP_SWD_TransferBlock(const uint8_t *request, uint8_t *response)
     }
     if (response_count != 0U) {
       // Check last write
-      retry = DAP_Data.transfer.retry_count;
-      do {
-        response_value = SWD_Transfer(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
-      } while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort);
+      response_value = SWD_TransferWait(DP_RDBUFF | DAP_TRANSFER_RnW, NULL);
     }
   }
 
@@ -1803,7 +1793,7 @@ void DAP_Setup(void) {
   // Default settings
   DAP_Data.debug_port  = 0U;
   DAP_Data.transfer.idle_cycles = 0U;
-  DAP_Data.transfer.retry_count = 100U;
+  DAP_Data.transfer.retry_count = 500U;
   DAP_Data.transfer.match_retry = 0U;
   DAP_Data.transfer.match_mask  = 0x00000000U;
 #if (DAP_SWD != 0)

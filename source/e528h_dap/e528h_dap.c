@@ -14,7 +14,9 @@
 #include "tcxo.h"
 #include "watchdog.h"
 
-#define DAP_MAX_RETRIES 100U
+#define DAP_MAX_RETRIES 8000U
+#define DAP_ATOMIC_MAX_COMMANDS 64U
+#define DAP_INFO_MAX_RESPONSE_SIZE 32U
 #define DAP_TAG_HEX_SIZE 4U
 #define DAP_MAX_HEX_SIZE (DAP_TAG_HEX_SIZE + 2U * DAP_AT_MAX_PACKET_SIZE)
 #define DAP_ROLE_ARG_MAX_SIZE 24U
@@ -32,6 +34,7 @@
 #define DAP_WIFI_AT_COMMAND_ID 0x7DEFU
 #define DAP_SCAN_AT_COMMAND_ID 0x7DF0U
 #define DAP_ID_AT_COMMAND_ID 0x7DF1U
+#define DAP_VER_AT_COMMAND_ID 0x7DF2U
 
 extern uint16_t at_proc_get_current_channel_id(void);
 extern void hal_reboot_chip(void);
@@ -86,89 +89,178 @@ static uint16_t get_u16(const uint8_t *bytes)
     return (uint16_t)bytes[0] | (uint16_t)((uint16_t)bytes[1] << 8U);
 }
 
-static bool validate_transfer(const uint8_t *packet, size_t size)
+static bool validate_transfer_len(const uint8_t *packet, size_t max_size, size_t *req_out, size_t *rsp_out)
 {
-    size_t index = 3;
-    size_t response_size = 3;
-    if (size < index) {
+    size_t index = 3U;
+    size_t response_size = 3U;
+    if (max_size < index) {
         return false;
     }
     for (uint8_t i = 0; i < packet[2]; i++) {
-        if (index >= size) {
+        if (index >= max_size) {
             return false;
         }
         uint8_t op = packet[index++];
         if ((op & DAP_TRANSFER_RnW) == 0U || (op & DAP_TRANSFER_MATCH_VALUE) != 0U) {
-            index += 4;
+            if (max_size - index < 4U) {
+                return false;
+            }
+            index += 4U;
         } else {
-            response_size += 4;
+            response_size += 4U;
+        }
+        if ((op & DAP_TRANSFER_TIMESTAMP) != 0U &&
+            (op & (DAP_TRANSFER_MATCH_VALUE | DAP_TRANSFER_MATCH_MASK)) == 0U) {
+            response_size += 4U;
         }
     }
-    return index == size && response_size <= DAP_PACKET_SIZE;
+    if (response_size > DAP_PACKET_SIZE) {
+        return false;
+    }
+    *req_out = index;
+    *rsp_out = response_size;
+    return true;
 }
 
-static bool validate_swd_sequence(const uint8_t *packet, size_t size)
+static bool validate_swd_sequence_len(const uint8_t *packet, size_t max_size, size_t *req_out, size_t *rsp_out)
 {
-    size_t index = 2;
-    size_t response_size = 2;
-    if (size < index) {
+    size_t index = 2U;
+    size_t response_size = 2U;
+    if (max_size < index) {
         return false;
     }
     for (uint8_t i = 0; i < packet[1]; i++) {
-        if (index >= size) {
+        if (index >= max_size) {
             return false;
         }
         uint8_t op = packet[index++];
         uint8_t count = op & SWD_SEQUENCE_CLK;
-        size_t bytes = count == 0 ? 8U : (count + 7U) / 8U;
+        size_t bytes = count == 0U ? 8U : (count + 7U) / 8U;
         if ((op & SWD_SEQUENCE_DIN) != 0U) {
             response_size += bytes;
         } else {
+            if (max_size - index < bytes) {
+                return false;
+            }
             index += bytes;
         }
     }
-    return index == size && response_size <= DAP_PACKET_SIZE;
+    if (response_size > DAP_PACKET_SIZE) {
+        return false;
+    }
+    *req_out = index;
+    *rsp_out = response_size;
+    return true;
 }
 
-/* The Arm dispatcher expects complete USB packets. Validate command lengths and
- * response capacity before handing a command to it. */
-static bool validate_command(const uint8_t *packet, size_t size)
+static bool validate_single_command(const uint8_t *packet, size_t max_size, bool in_atomic,
+                                    size_t *req_out, size_t *rsp_out, bool *abortable_out)
 {
+    if (max_size == 0U) {
+        return false;
+    }
     switch (packet[0]) {
         case ID_DAP_Info:
-        case ID_DAP_Connect:
-        case ID_DAP_SWD_Configure:
-            return size == 2;
-        case ID_DAP_Disconnect:
-        case ID_DAP_ResetTarget:
-            return size == 1;
-        case ID_DAP_HostStatus:
-        case ID_DAP_Delay:
-            return size == 3;
-        case ID_DAP_SWJ_Pins:
-            return size == 7;
-        case ID_DAP_SWJ_Clock:
-            return size == 5;
-        case ID_DAP_WriteABORT:
-            return size == 6;
-        case ID_DAP_TransferConfigure:
-            return size == 6;
-        case ID_DAP_SWJ_Sequence:
-            return size >= 2 && size == 2U + (packet[1] == 0U ? 32U : (packet[1] + 7U) / 8U);
-        case ID_DAP_Transfer:
-            return validate_transfer(packet, size);
-        case ID_DAP_TransferBlock: {
-            if (size < 5) {
+            if (max_size < 2U) {
                 return false;
             }
-            size_t data_size = 4U * get_u16(packet + 2);
-            if ((packet[4] & DAP_TRANSFER_RnW) != 0U) {
-                return size == 5 && data_size + 4U <= DAP_PACKET_SIZE;
+            *req_out = 2U;
+            *rsp_out = DAP_INFO_MAX_RESPONSE_SIZE;
+            return true;
+        case ID_DAP_Connect:
+            if (in_atomic || max_size < 2U) {
+                return false;
             }
-            return size == 5U + data_size;
+            *req_out = 2U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_SWD_Configure:
+            if (max_size < 2U) {
+                return false;
+            }
+            *req_out = 2U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_Disconnect:
+            if (in_atomic) {
+                return false;
+            }
+            *req_out = 1U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_ResetTarget:
+            *req_out = 1U;
+            *rsp_out = 3U;
+            return true;
+        case ID_DAP_HostStatus:
+        case ID_DAP_Delay:
+            if (max_size < 3U) {
+                return false;
+            }
+            *req_out = 3U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_SWJ_Pins:
+            if (max_size < 7U) {
+                return false;
+            }
+            *req_out = 7U;
+            *rsp_out = 2U;
+            *abortable_out = true;
+            return true;
+        case ID_DAP_SWJ_Clock:
+            if (max_size < 5U) {
+                return false;
+            }
+            *req_out = 5U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_WriteABORT:
+        case ID_DAP_TransferConfigure:
+            if (max_size < 6U) {
+                return false;
+            }
+            *req_out = 6U;
+            *rsp_out = 2U;
+            return true;
+        case ID_DAP_SWJ_Sequence: {
+            if (max_size < 2U) {
+                return false;
+            }
+            size_t req_len = 2U + (packet[1] == 0U ? 32U : (packet[1] + 7U) / 8U);
+            if (max_size < req_len) {
+                return false;
+            }
+            *req_out = req_len;
+            *rsp_out = 2U;
+            return true;
+        }
+        case ID_DAP_Transfer:
+            *abortable_out = true;
+            return validate_transfer_len(packet, max_size, req_out, rsp_out);
+        case ID_DAP_TransferBlock: {
+            if (max_size < 5U) {
+                return false;
+            }
+            size_t data_size = 4U * (size_t)get_u16(packet + 2);
+            *abortable_out = true;
+            if ((packet[4] & DAP_TRANSFER_RnW) != 0U) {
+                if (data_size + 4U > DAP_PACKET_SIZE) {
+                    return false;
+                }
+                *req_out = 5U;
+                *rsp_out = data_size + 4U;
+                return true;
+            }
+            if (max_size < 5U + data_size) {
+                return false;
+            }
+            *req_out = 5U + data_size;
+            *rsp_out = 4U;
+            return true;
         }
         case ID_DAP_SWD_Sequence:
-            return validate_swd_sequence(packet, size);
+            return validate_swd_sequence_len(packet, max_size, req_out, rsp_out);
         default:
             return false;
     }
@@ -177,9 +269,68 @@ static bool validate_command(const uint8_t *packet, size_t size)
 static void cap_retry_count(uint8_t *value)
 {
     if (get_u16(value) > DAP_MAX_RETRIES) {
-        value[0] = DAP_MAX_RETRIES;
-        value[1] = 0;
+        value[0] = (uint8_t)(DAP_MAX_RETRIES & 0xFFU);
+        value[1] = (uint8_t)((DAP_MAX_RETRIES >> 8U) & 0xFFU);
     }
+}
+
+/* The Arm dispatcher expects complete USB packets. Validate command lengths and
+ * response capacity before handing a command (or ExecuteCommands batch) to it. */
+static bool validate_and_sanitize_command(uint8_t *packet, size_t size, bool *abortable_out)
+{
+    *abortable_out = false;
+    if (size == 0U || size > DAP_PACKET_SIZE) {
+        return false;
+    }
+    if (packet[0] == ID_DAP_ExecuteCommands) {
+        if (size < 2U) {
+            return false;
+        }
+        uint8_t count = packet[1];
+        if (count == 0U || count > DAP_ATOMIC_MAX_COMMANDS) {
+            return false;
+        }
+        size_t offset = 2U;
+        size_t total_rsp = 2U;
+        for (uint8_t i = 0U; i < count; i++) {
+            size_t sub_req = 0U;
+            size_t sub_rsp = 0U;
+            if (!validate_single_command(packet + offset, size - offset, true, &sub_req, &sub_rsp, abortable_out)) {
+                return false;
+            }
+            offset += sub_req;
+            total_rsp += sub_rsp;
+            if (total_rsp > DAP_PACKET_SIZE) {
+                return false;
+            }
+        }
+        if (offset != size) {
+            return false;
+        }
+        offset = 2U;
+        for (uint8_t i = 0U; i < count; i++) {
+            size_t sub_req = 0U;
+            size_t sub_rsp = 0U;
+            bool dummy = false;
+            (void)validate_single_command(packet + offset, size - offset, true, &sub_req, &sub_rsp, &dummy);
+            if (packet[offset] == ID_DAP_TransferConfigure) {
+                cap_retry_count(packet + offset + 2U);
+                cap_retry_count(packet + offset + 4U);
+            }
+            offset += sub_req;
+        }
+        return true;
+    }
+    size_t req_len = 0U;
+    size_t rsp_len = 0U;
+    if (!validate_single_command(packet, size, false, &req_len, &rsp_len, abortable_out) || req_len != size) {
+        return false;
+    }
+    if (packet[0] == ID_DAP_TransferConfigure) {
+        cap_retry_count(packet + 2U);
+        cap_retry_count(packet + 4U);
+    }
+    return true;
 }
 
 void e528h_dap_abort_transfer(e528h_dap_session_t session)
@@ -196,13 +347,18 @@ void e528h_dap_release_session(e528h_dap_session_t session)
     if (!g_dap_mutex_ready) {
         return;
     }
+    bool released_wired = false;
     (void)osal_mutex_lock(&g_dap_mutex);
     if (!g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
+        released_wired = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
         DAP_Setup();
         e528h_dap_led_clear_activity(session.sink);
         g_dap_owner.sink = E528H_DAP_NONE;
     }
     osal_mutex_unlock(&g_dap_mutex);
+    if (released_wired) {
+        e528h_dap_sle_set_wired_dap_busy(false);
+    }
 }
 
 e528h_stream_sink_t e528h_dap_port_owner(void)
@@ -257,6 +413,7 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
 
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted)
 {
+    bool released_wired = false;
     (void)osal_mutex_lock(&g_dap_mutex);
     if (g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
         g_stream_owns_port = false;
@@ -266,11 +423,15 @@ void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_co
         if (keep_connected) {
             g_preempted[session.sink].sink = E528H_DAP_NONE;
         } else {
+            released_wired = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
             DAP_Setup();
             g_dap_owner.sink = E528H_DAP_NONE;
         }
     }
     osal_mutex_unlock(&g_dap_mutex);
+    if (released_wired) {
+        e528h_dap_sle_set_wired_dap_busy(false);
+    }
 }
 
 uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
@@ -281,13 +442,10 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
         e528h_dap_abort_transfer(session);
         return 0U;
     }
-    if (!g_dap_mutex_ready || size == 0 || size > DAP_PACKET_SIZE || !validate_command(packet, size) ||
+    bool abortable = false;
+    if (!g_dap_mutex_ready || !validate_and_sanitize_command(packet, size, &abortable) ||
         !e528h_dap_session_is_current(session)) {
         return 1U;
-    }
-    if (packet[0] == ID_DAP_TransferConfigure) {
-        cap_retry_count(packet + 2);
-        cap_retry_count(packet + 4);
     }
     (void)osal_mutex_lock(&g_dap_mutex);
     uint16_t response_size = 1U;
@@ -323,6 +481,7 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
         (void)osal_mutex_lock(&g_dap_mutex);
         g_dap_takeover_pending = false;
     }
+    bool wired_owner_before = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
     if (!g_dap_takeover_pending && !g_stream_owns_port &&
         (e528h_dap_same_session(session, g_dap_owner) || e528h_dap_higher_priority(session.sink, g_dap_owner.sink))) {
         unsigned int irq = osal_irq_lock();
@@ -332,7 +491,7 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
             return response_size;
         }
         DAP_TransferAbort = 0U;
-        if (command == ID_DAP_Transfer || command == ID_DAP_TransferBlock) {
+        if (abortable) {
             g_active_transfer = session;
         }
         osal_irq_restore(irq);
@@ -340,7 +499,7 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
         if (command != ID_DAP_Disconnect) {
             e528h_dap_led_note_command(session.sink, command, native);
         }
-        response_size = (uint16_t)DAP_ProcessCommand(packet, response);
+        response_size = (uint16_t)DAP_ExecuteCommand(packet, response);
         irq = osal_irq_lock();
         g_active_transfer.sink = E528H_DAP_NONE;
         osal_irq_restore(irq);
@@ -351,8 +510,17 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
         } else if (command == ID_DAP_Connect && response[1] == DAP_PORT_SWD) {
             g_preempted[session.sink].sink = E528H_DAP_NONE;
         }
+    } else if (command == ID_DAP_Connect) {
+        /* Report busy port as DAP_PORT_DISABLED per CMSIS-DAP spec instead of ID_DAP_Invalid. */
+        response[0] = ID_DAP_Connect;
+        response[1] = DAP_PORT_DISABLED;
+        response_size = 2U;
     }
+    bool wired_owner_after = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
     osal_mutex_unlock(&g_dap_mutex);
+    if (wired_owner_before != wired_owner_after) {
+        e528h_dap_sle_set_wired_dap_busy(wired_owner_after);
+    }
     return response_size;
 }
 
@@ -612,6 +780,37 @@ static at_ret_t id_set_command(const void *arg)
         return AT_RET_CMD_PARA_ERROR;
     }
     e528h_dap_led_identify(duration_ms);
+    return AT_RET_OK;
+}
+
+static const char *swd_owner_name(e528h_stream_sink_t owner)
+{
+    switch (owner) {
+        case E528H_STREAM_SINK_UART:
+            return "UART";
+        case E528H_STREAM_SINK_SLE:
+            return "SLE";
+        case E528H_STREAM_SINK_WIFI:
+            return "WIFI";
+        default:
+            return "NONE";
+    }
+}
+
+static at_ret_t ver_read_command(void)
+{
+    e528h_sle_status_t st;
+    e528h_dap_sle_get_status(&st);
+    e528h_stream_sink_t owner = e528h_dap_port_owner();
+    char line[96];
+    (void)snprintf(line, sizeof(line), "+E5VER:%s,2,%u,%u,%s,%d,%04X\r\n",
+                   E528H_FW_VERSION_STR,
+                   (unsigned)DAP_PACKET_SIZE,
+                   (unsigned)E528H_STREAM_MAX_VARS,
+                   swd_owner_name(owner),
+                   (int)st.link_rssi,
+                   (unsigned)E528H_FW_FEATURES);
+    uapi_at_report(line);
     return AT_RET_OK;
 }
 
@@ -1026,6 +1225,11 @@ static const at_cmd_entry_t g_dap_commands[] = {
         .syntax = g_role_syntax,
         .cmd = id_cmd_command,
         .set = id_set_command,
+    },
+    {
+        .name = "E5VER",
+        .cmd_id = DAP_VER_AT_COMMAND_ID,
+        .read = ver_read_command,
     },
 };
 
