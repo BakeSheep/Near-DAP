@@ -7,8 +7,8 @@
     <meta name="description" content="在浏览器中为 E528H-WS63 安装 Near-DAP 星闪 / Wi-Fi / 有线 CMSIS-DAP 统一固件。">
     <title>Near-DAP · E528H-WS63 网页烧录台</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121418'/%3E%3Cpath d='M9 23V9h3.2l7.6 9.8V9H23v14h-3.2L12.2 13.2V23H9z' fill='%23F3F1EC'/%3E%3Ccircle cx='24.5' cy='7.5' r='2.5' fill='%231456F0'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="./style.css?v=8">
-    <script type="module" src="./app.mjs?v=8"></script>
+    <link rel="stylesheet" href="./style.css?v=9">
+    <script type="module" src="./app.mjs?v=9"></script>
 </head>
 <body>
     <header class="top-rail">
@@ -290,6 +290,17 @@
                                 </div>
                             </div>
 
+                            <div id="release-variant-switch" class="variant-switch" role="radiogroup" aria-label="发行版烧录模式" hidden>
+                                <button type="button" id="variant-full" class="variant-option" role="radio" data-variant="full" aria-checked="true">
+                                    <strong>首次安装 · 完整固件</strong>
+                                    <small>新板 / 原厂 AT / 整片擦除 · 全分区刷写</small>
+                                </button>
+                                <button type="button" id="variant-upgrade" class="variant-option" role="radio" data-variant="upgrade" aria-checked="false">
+                                    <strong>仅升级应用 · 保留配置</strong>
+                                    <small>已是 Near-DAP · 保留配对与 Wi-Fi</small>
+                                </button>
+                            </div>
+
                             <div class="release-actions">
                                 <button type="button" id="release-button" class="source-action" aria-pressed="false" disabled>
                                     <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
@@ -332,11 +343,11 @@
                                 <dd id="manifest-loader">—</dd>
                             </div>
                             <div>
-                                <dt>App 镜像</dt>
+                                <dt id="manifest-app-label">App 镜像</dt>
                                 <dd id="manifest-app">—</dd>
                             </div>
                             <div>
-                                <dt>目标地址</dt>
+                                <dt id="manifest-addr-label">目标地址</dt>
                                 <dd id="manifest-addr">0x230000</dd>
                             </div>
                         </dl>
@@ -370,7 +381,7 @@
                     <!-- Compact Readiness Checklist (hidden once live status or progress is shown) -->
                     <ul class="idle-guide" id="idle-guide">
                         <li><span>1</span>使用 USB-C 数据线接入开发板，一次连接一块以确认串口。</li>
-                        <li><span>2</span>关闭占用串口的终端或 BurnTool，旧版固件会自动尝试软件复位。</li>
+                        <li><span>2</span>关闭占用串口的终端或 BurnTool；新板刷完整版即可直接覆盖原厂 AT 固件，旧版 Near-DAP 会自动软复位。</li>
                         <li><span>3</span>若提示等待下载模式，请保持此页在前台并轻按板载 <button type="button" class="kbd-rst" id="preview-rst-btn">RST</button> 键。</li>
                     </ul>
 
@@ -437,7 +448,7 @@
                     <h3>协议与环境说明</h3>
                     <span class="spec-badge">本地离线处理</span>
                 </div>
-                <p>115200 握手后采用 8 KiB YMODEM 写入；Windows 浏览器切速重开串口会触发 CH330N RTS 复位并回退 115.2 kbps，本机运行 <code>python tools/serve_web_flasher.py</code> 可在保持串口打开下跑满 <code>2 Mbps</code>（约 17 秒）。空片或整片擦除需先用官方 BurnTool 恢复引导分区。</p>
+                <p>支持直接刷写 <code>_all</code> 完整固件包（覆盖引导、应用与 NV，适合全新芯片 / 出厂 AT 固件）及 <code>_load_only</code> 应用升级包（保留配对与 Wi-Fi）。115200 握手后采用 8 KiB YMODEM 写入；Windows 浏览器切速重开串口会触发 CH330N RTS 复位并回退 115.2 kbps，本机运行 <code>python tools/serve_web_flasher.py</code> 可跑满 <code>2 Mbps</code>。</p>
             </div>
         </footer>
     </main>

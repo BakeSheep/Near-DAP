@@ -14,6 +14,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 FIRMWARE = "e528h-near-dap.fwpkg"
+FULL_FIRMWARE = "e528h-near-dap-all.fwpkg"
 CHECKSUMS = "SHA256SUMS.txt"
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -35,6 +36,15 @@ def latest_release(repository):
         raise
 
 
+def verify_checksum(checksums, filename, file_path, tag):
+    pattern = rf"^([0-9a-fA-F]{{64}})[ \t]+\*?(?:\./)?{re.escape(filename)}[ \t]*$"
+    matches = re.findall(pattern, checksums, flags=re.MULTILINE)
+    digest = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    if len(matches) != 1 or digest != matches[0].lower():
+        raise ValueError(f"{filename} does not match {CHECKSUMS} for {tag}")
+    return digest
+
+
 def stage_firmware(repository, site):
     release = latest_release(repository)
     if not release:
@@ -46,32 +56,51 @@ def stage_firmware(repository, site):
         print("Latest release is missing its firmware or checksum. Local firmware selection will be available.")
         return None
 
+    has_full = FULL_FIRMWARE in asset_names
     tag = release["tag_name"]
     with TemporaryDirectory() as directory:
+        patterns = ["--pattern", FIRMWARE, "--pattern", CHECKSUMS]
+        if has_full:
+            patterns.extend(["--pattern", FULL_FIRMWARE])
         subprocess.run(
-            ["gh", "release", "download", "--repo", repository, "--dir", directory,
-             "--pattern", FIRMWARE, "--pattern", CHECKSUMS, "--", tag],
+            ["gh", "release", "download", "--repo", repository, "--dir", directory, *patterns, "--", tag],
             check=True,
         )
         assets = Path(directory)
         checksums = (assets / CHECKSUMS).read_text(encoding="utf-8-sig")
-        pattern = rf"^([0-9a-fA-F]{{64}})[ \t]+\*?(?:\./)?{re.escape(FIRMWARE)}[ \t]*$"
-        matches = re.findall(pattern, checksums, flags=re.MULTILINE)
         firmware = assets / FIRMWARE
-        digest = hashlib.sha256(firmware.read_bytes()).hexdigest()
-        if len(matches) != 1 or digest != matches[0].lower():
-            raise ValueError(f"{FIRMWARE} does not match {CHECKSUMS} for {tag}")
+        digest = verify_checksum(checksums, FIRMWARE, firmware, tag)
+        upgrade_info = {
+            "file": FIRMWARE,
+            "size": firmware.stat().st_size,
+            "sha256": digest,
+        }
+        variants = {"upgrade": upgrade_info}
 
-        (site / "firmware").mkdir()
-        shutil.copyfile(firmware, site / "firmware" / FIRMWARE)
+        full_firmware = assets / FULL_FIRMWARE
+        if has_full:
+            full_digest = verify_checksum(checksums, FULL_FIRMWARE, full_firmware, tag)
+            variants["full"] = {
+                "file": FULL_FIRMWARE,
+                "size": full_firmware.stat().st_size,
+                "sha256": full_digest,
+            }
+
+        firmware_dir = site / "firmware"
+        firmware_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(firmware, firmware_dir / FIRMWARE)
+        if has_full:
+            shutil.copyfile(full_firmware, firmware_dir / FULL_FIRMWARE)
+
         notes = (release.get("body") or "").strip()
         return {
             "tag": tag,
             "name": (release.get("name") or tag).strip(),
             "publishedAt": release.get("published_at"),
             "url": release.get("html_url"),
-            "size": firmware.stat().st_size,
-            "sha256": digest,
+            "size": upgrade_info["size"],
+            "sha256": upgrade_info["sha256"],
+            "variants": variants,
             "notes": notes,
         }
 

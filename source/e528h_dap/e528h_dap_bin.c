@@ -207,7 +207,7 @@ static volatile bool g_bin_wired_used;
 static bool g_bin_wired_session_paused;
 static uint8_t g_session_nonce[BIN_SESSION_NONCE_SIZE];
 static bool g_session_nonce_valid;
-static bool g_sle_session_used;
+static volatile bool g_sle_session_used;
 static volatile uint16_t g_sle_stream_session_id;
 static volatile uint64_t g_sle_stream_keepalive_us;
 static volatile uint64_t g_sle_stream_pending_keepalive_us;
@@ -1030,6 +1030,11 @@ bool e528h_dap_bin_stream_available(void)
     return g_sle_stream_session_id == 0U && e528h_dap_bin_stream_tx_idle();
 }
 
+bool e528h_dap_bin_rx_pending(void)
+{
+    return g_bin_active && (g_rx_head != g_rx_tail || g_resync_pos < g_resync_len);
+}
+
 static bool drain_stream_tx(uint32_t timeout_us)
 {
     uint64_t deadline = uapi_tcxo_get_us() + timeout_us;
@@ -1338,18 +1343,20 @@ static bool retire_bin_session(void)
         e528h_dap_sle_set_wired_session_busy(false);
     }
 
+    bool sle_inflight = has_active_inflight();
     unsigned int irq = osal_irq_lock();
+    bool sle_dirty = g_sle_session_used || g_sle_stream_session_id != 0U || sle_inflight;
     g_sle_stream_session_id = 0U;
     g_sle_stream_keepalive_us = 0ULL;
     g_sle_stream_pending_keepalive_us = 0ULL;
     g_bin_wired_used = false;
     g_stream_host_sink_only = false;
+    g_sle_session_used = false;
     osal_irq_restore(irq);
     e528h_dap_bin_abort_stream_tx();
     e528h_dap_sle_set_stream_interval_boost(false);
-    if (g_sle_session_used) {
+    if (sle_dirty) {
         e528h_dap_sle_restart_host_link();
-        g_sle_session_used = false;
     }
     reset_pipeline_state();
     return drain_stream_tx(BIN_TX_DRAIN_TIMEOUT_US);
@@ -1407,7 +1414,20 @@ static int bin_sle_reply_task(void *arg)
             }
             store_reply_cache_locked(op->type, op->seq, BIN_STATUS_OK, g_async_rsp, rsp_len);
             send_bin_frame(op->type, BIN_STATUS_OK, op->seq, g_async_rsp, rsp_len);
+            bool disconnected_dap = !control && op->subcmd == ID_DAP_Disconnect;
             op->active = false;
+            if (disconnected_dap && g_sle_stream_session_id == 0U) {
+                bool any_other = false;
+                for (uint8_t i = 0U; i < BIN_INFLIGHT_SLOTS; i++) {
+                    if (g_inflight[i].active) {
+                        any_other = true;
+                        break;
+                    }
+                }
+                if (!any_other) {
+                    g_sle_session_used = false;
+                }
+            }
         }
         osal_mutex_unlock(&g_bin_state_mutex);
     }
@@ -1591,7 +1611,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 return BIN_ACTION_CONTINUE;
             }
             uint32_t tag = next_sle_dap_tag(native);
-            if (!mark_inflight(type, seq, tag, 0U)) {
+            if (!mark_inflight(type, seq, tag, payload[0])) {
                 send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
@@ -1599,7 +1619,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (!e528h_dap_sle_send_async(tag, payload, len)) {
                 clear_inflight(tag);
                 send_bin_frame(type, BIN_STATUS_SLE_LINK, seq, NULL, 0U);
-            } else if (payload[0] != ID_DAP_Info) {
+            } else if (payload[0] != ID_DAP_Info && payload[0] != ID_DAP_Disconnect) {
                 g_sle_session_used = true;
                 if (g_bin_wired_session_paused) {
                     g_bin_wired_session_paused = false;

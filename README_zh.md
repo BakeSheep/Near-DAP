@@ -10,6 +10,8 @@
 
 ---
 
+      值得注意的是，当前Near-DAP仍然处于开发过程中，部分能力还未接入EmberProbe上位机，若使用过程中遇到了已实现功能中的bug，欢迎提交issues。
+
 ## 三种使用模式
 
 | 模式 | 所需硬件 | 适用场景 | 支持系统 |
@@ -44,30 +46,54 @@ flowchart LR
 
 ---
 
+## 实测性能表现（星闪 SLE 无线模式）
+
+以下数据均在 STM32H750（双板星闪 PHY=4M / MCS=10 / 2 Mbps UART）实板环境下测得：
+
+- 板载硬件流相比传统轮询提速超 100 倍：传统主机轮询受限于 4.00 ms 无线往返周期仅约 245–247 Hz；启用 Near-DAP 板载硬件定时器自主流采样后，单 u32 变量端到端可达 25.8 kHz（32 kHz 设定），SLE 4M 空口物理载荷可达 256.3 KiB/s（受 2 Mbps UART 限制）。
+- 1–48 路 u32 自主并发采样实测（8 / 12 MHz SWD）：
+
+| u32 变量数 | 连续地址 E2E 实测 | 离散地址 E2E 实测 | 净吞吐 / 总采样点数 | 说明 |
+|---:|---|---|---|---|
+| 1 路 | 25,815 Hz *(26.7 kHz 板端)* | 同左 | 154.4 KiB/s · 25.8k 点/秒 | 16 kHz 零丢包实测 13,987 Hz；EmberProbe 25k 档 21.4 kHz |
+| 4 路 | 9,331 Hz *(零丢包 8,683 Hz)* | 9,084 Hz *(零丢包 8,559 Hz)* | 167.4 KiB/s · 37.3k 点/秒 | 8 MHz / 12 MHz 下均可正常启停并接近串口带宽上限 |
+| 8 路 | 4,987 Hz | 4,913 Hz | 169.0 KiB/s · 39.9k 点/秒 | 12 MHz SWD 下 3.5 s 全零丢包零错帧跑满串口瓶颈 |
+| 16 路 | 2,596 Hz *(1452 B 批包)* | 2,516 Hz | 170.2 KiB/s · 41.5k 点/秒 | 连续与离散均可完全打满 2 Mbps 串口天花板（零丢包） |
+| 48 路 | 864.2 Hz *(1452 B 批包)* | 864.8 Hz *(1452 B 批包)* | 166.7 KiB/s · 41.5k 点/秒 | 满 48 槽硬件流，连续/离散均 0 Overrun、零丢包 |
+
+- 星闪无线 OpenOCD 烧录与校验（STM32H750 105,764 B / 103.3 KiB 全流程 erase + program + verify + reset）：
+  - Near-dap/host (8 MHz SWD, 4.00 ms SLE)：全流程仅 8.05–8.07 s。
+  - EmberProbe (8 MHz SWD, 4.00 ms SLE)：全流程 8.77–8.98 s 。
+
+> 完整对比矩阵、高频停流测试与分段分析见 [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md)。
+
+---
+
 ## 第一步：烧录 Near-DAP 固件
 
-拿到开发板后，先将 Near-DAP 统一固件刷入你的 E528H-WS63。从仓库的 **Releases** 页面下载 `e528h-near-dap.fwpkg`（或直接在网页烧录台选择发行版）；如果使用双板星闪模式，两块开发板烧录**同一份**固件即可。
+拿到开发板后，先将 Near-DAP 统一固件刷入你的 E528H-WS63。如果使用双板星闪模式，两块开发板烧录**同一份**固件即可。
+
+**固件版本选择：**
+- **新开发板 / 出厂 AT 固件 / 整片擦除恢复**：使用完整固件 `e528h-near-dap-all.fwpkg`（包含引导、应用与初始配置）。
+- **老版本 Near-DAP 升级**：使用升级固件 `e528h-near-dap.fwpkg`（仅更新应用，保留已保存的星闪配对与 Wi-Fi 配置）。
 
 ### 方法 A：网页烧录（推荐）
 
-支持桌面版 **Chrome** 或 **Edge** 浏览器：
+支持桌面版 **Chrome** 或 **Edge** 浏览器，无论是全新开发板还是已刷过 Near-DAP 的开发板都可直接在网页端完成烧录：
 
 1. 打开本仓库的 **GitHub Pages** 网页烧录台（或按下文方式在本地启动）。
-2. 选择发行版固件，或直接将本地的 `e528h-near-dap.fwpkg` 拖入页面。
+2. 在发行版页面选择 **「首次安装 · 完整固件」**（新板必选）或 **「仅升级应用 · 保留配置」**，也可直接将本地 `.fwpkg` 文件拖入页面。
 3. 一次插上一块开发板，点击 **「选择串口并烧录」** 并选中对应的 USB 串口。
-4. 如果页面提示等待进入下载模式，保持页面在前台并按一下板载 **`RST`** 按键即可自动完成烧录。
+4. 如果页面提示等待进入下载模式，保持页面在前台并按一下板载 **`RST`** 按键即可自动完成烧录（已刷入 Near-DAP 的开发板会自动尝试软复位）。
 
-> **Windows 本地加速技巧**：在仓库根目录运行以下命令后用浏览器打开 [http://127.0.0.1:8000/](http://127.0.0.1:8000/)，可以获得更快的烧录速度与更稳定的串口切换体验：
-> ```powershell
-> python .\tools\serve_web_flasher.py
-> ```
-> *注：全新的空白芯片或刚执行过整片擦除的开发板，请先用下方方法 B 烧录一次完整固件。*
 
 ### 方法 B：使用官方 HiSpark BurnTool
 
+如果你更习惯官方桌面工具，也可以从仓库 **Releases** 页面下载 `.fwpkg` 后使用 BurnTool 烧录：
+
 1. 打开 **HiSpark BurnTool**（随 HiSpark Studio Tools 提供），芯片选择 **`WS63`**，每次只连接一块开发板以确认串口号。
 2. 勾选 `Auto burn` 和 `Auto disconnect`，波特率选择 `115200`，`Force Read Time` 设为 `10 ms`。
-3. 导入 `e528h-near-dap.fwpkg`，点击 `Connect` 后按一下板载 `RST` 键，等待提示 `All images burn successfully`。
+3. 导入 `e528h-near-dap-all.fwpkg`（首次烧录）或 `e528h-near-dap.fwpkg`（仅升级应用），点击 `Connect` 后按一下板载 `RST` 键，等待提示 `All images burn successfully`。
 4. 烧录完成后**关闭 BurnTool** 以释放串口。
 
 ---
@@ -245,19 +271,20 @@ flowchart LR
 
 ## 从源码构建（可选）
 
-如果你需要自行编译 `e528h-near-dap.fwpkg`：
+如果你需要自行编译固件包：
 
 1. 准备 [WS63 FBB SDK](https://gitcode.com/HiSpark/fbb_ws63)（已验证 Commit：`aef5aca168ea0c067729dc66277c740827dd04c9`）和 **HiSpark Studio Tools**。
 2. 将 `fbb_ws63` 放在本仓库同级目录（或通过 `-SdkDir` 指定路径），在仓库根目录运行：
    ```powershell
    .\build.ps1
    ```
-3. 编译生成的固件位于 `build\unified\e528h-near-dap.fwpkg`。
+3. 编译生成的固件位于 `build\unified\e528h-near-dap-all.fwpkg`（完整固件）和 `build\unified\e528h-near-dap.fwpkg`（仅应用升级）。
 
 ---
 
 ## 延伸阅读
 
+- [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 路星闪采样与 OpenOCD 烧录完整实测数据与分析
 - [安全说明与局域网边界](SECURITY.md) — 在公司或公共网络下使用 Wi-Fi / 调试接口前建议阅读
 - [通信协议与 AT 指令规范](docs/protocol.md) — 面向二次开发者的底层协议、指令表与工作机制
 - [参与贡献与离线测试指南](CONTRIBUTING.md)

@@ -1,0 +1,191 @@
+name: Build & Release Firmware
+
+on:
+  push:
+    branches: [main, master]
+    paths:
+      - 'source/**'
+      - 'main/**'
+      - 'CMakeLists.txt'
+      - 'build.ps1'
+      - '.github/workflows/firmware.yml'
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'source/**'
+      - 'main/**'
+      - 'CMakeLists.txt'
+      - 'build.ps1'
+      - '.github/workflows/firmware.yml'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional tag to publish/update GitHub Release (e.g. v0.3.0)'
+        required: false
+        default: ''
+      prerelease:
+        description: 'Mark manual release as prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: firmware-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FBB_SDK_REPO: https://gitcode.com/HiSpark/fbb_ws63.git
+  FBB_SDK_COMMIT: aef5aca168ea0c067729dc66277c740827dd04c9
+
+jobs:
+  build-firmware:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Near-DAP
+        uses: actions/checkout@v4
+        with:
+          path: near-dap
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build
+          python -m pip install --no-cache-dir kconfiglib pycparser pycryptodomex
+
+      - name: Cache WS63 FBB SDK
+        id: sdk-cache
+        uses: actions/cache@v4
+        with:
+          path: fbb_ws63/src
+          key: fbb-ws63-${{ env.FBB_SDK_COMMIT }}
+
+      - name: Fetch WS63 FBB SDK
+        if: steps.sdk-cache.outputs.cache-hit != 'true'
+        run: |
+          rm -rf fbb_ws63
+          git init fbb_ws63
+          git -C fbb_ws63 remote add origin "$FBB_SDK_REPO"
+          if ! git -C fbb_ws63 fetch --depth 1 origin "$FBB_SDK_COMMIT"; then
+            git -C fbb_ws63 fetch --filter=blob:none origin
+          fi
+          git -C fbb_ws63 checkout --detach "$FBB_SDK_COMMIT"
+          rm -rf fbb_ws63/.git
+
+      - name: Ensure SDK tool permissions
+        run: |
+          chmod +x \
+            fbb_ws63/src/tools/bin/lzma_tool/lzma_tool \
+            fbb_ws63/src/tools/bin/sign_tool/sign_tool_pltuni
+          find fbb_ws63/src/tools/bin/compiler/riscv/cc_riscv32_musl_105/cc_riscv32_musl_fp \
+            \( -path '*/bin/*' -o -path '*/libexec/*' \) -type f -exec chmod +x {} +
+
+      - name: Build full and upgrade firmware packages
+        run: pwsh -NoProfile -File near-dap/build.ps1 -SdkDir "$GITHUB_WORKSPACE/fbb_ws63/src"
+
+      - name: Verify firmware packages and generate SHA256SUMS.txt
+        run: |
+          mkdir -p release-assets
+          cp near-dap/build/unified/e528h-near-dap-all.fwpkg release-assets/
+          cp near-dap/build/unified/e528h-near-dap.fwpkg release-assets/
+          (
+            cd release-assets
+            sha256sum e528h-near-dap-all.fwpkg e528h-near-dap.fwpkg > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+          node --input-type=module -e '
+            import assert from "node:assert/strict";
+            import {readFileSync} from "node:fs";
+            import {parseFirmware} from "./near-dap/web/flash.mjs";
+            for (const [file, kind, count] of [
+              ["e528h-near-dap-all.fwpkg", "full", 6],
+              ["e528h-near-dap.fwpkg", "upgrade", 1],
+            ]) {
+              const raw = readFileSync("./release-assets/" + file);
+              const parsed = parseFirmware(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+              assert.equal(parsed.kind, kind);
+              assert.equal(parsed.images.length, count);
+              console.log("Verified", file, "kind=" + parsed.kind, "partitions=" + parsed.images.length);
+            }
+          '
+          python - <<'PY'
+          import pathlib, sys
+          sys.path.insert(0, "near-dap/tools")
+          import stage_web_flasher
+          assets = pathlib.Path("release-assets")
+          checksums = (assets / "SHA256SUMS.txt").read_text(encoding="utf-8")
+          for name in (stage_web_flasher.FIRMWARE, stage_web_flasher.FULL_FIRMWARE):
+              stage_web_flasher.verify_checksum(checksums, name, assets / name, "ci-build")
+          print("Verified SHA256SUMS.txt format and digests.")
+          PY
+
+      - name: Upload firmware artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: near-dap-firmware
+          path: |
+            release-assets/e528h-near-dap-all.fwpkg
+            release-assets/e528h-near-dap.fwpkg
+            release-assets/SHA256SUMS.txt
+          retention-days: 30
+
+  publish-release:
+    needs: build-firmware
+    if: >-
+      github.event_name != 'pull_request' &&
+      (startsWith(github.ref, 'refs/tags/v') ||
+       (github.event_name == 'workflow_dispatch' && inputs.release_tag != ''))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Download built firmware artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: near-dap-firmware
+          path: release-assets
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.release_tag }}
+          PRERELEASE: ${{ (startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-')) || (github.event_name == 'workflow_dispatch' && inputs.prerelease) }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber \
+              release-assets/e528h-near-dap-all.fwpkg \
+              release-assets/e528h-near-dap.fwpkg \
+              release-assets/SHA256SUMS.txt
+          else
+            FLAGS=(--generate-notes)
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS+=(--prerelease)
+            fi
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" "${FLAGS[@]}" \
+              release-assets/e528h-near-dap-all.fwpkg \
+              release-assets/e528h-near-dap.fwpkg \
+              release-assets/SHA256SUMS.txt
+          fi
+          if [ "$PRERELEASE" != "true" ]; then
+            gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" ${DEFAULT_BRANCH:+--ref "$DEFAULT_BRANCH"} || true
+          fi

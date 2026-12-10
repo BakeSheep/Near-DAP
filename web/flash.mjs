@@ -9,10 +9,21 @@ const ENTRY_PADDING = 16;
 const LOADER_SIZE_LIMIT = 0x200000;
 const APP_ADDRESS = 0x230000;
 const APP_PARTITION_SIZE = 0x240000;
+const ERASE_SECTOR = 0x1000;
 const ERASE_BLOCK = 0x2000;
+const FULL_PARTITION_SPECS = new Map([
+    ["root_params_sign.bin", {label: "根密钥参数", address: 0x200000, maxSize: 0x2000, eraseFullSpan: false}],
+    ["ssb_sign.bin", {label: "安全启动引导 (SSB)", address: 0x202000, maxSize: 0x6000, eraseFullSpan: false}],
+    ["flashboot_backup_sign.bin", {label: "FlashBoot 备份", address: 0x210000, maxSize: 0x10000, eraseFullSpan: false}],
+    ["flashboot_sign.bin", {label: "FlashBoot", address: 0x220000, maxSize: 0x10000, eraseFullSpan: false}],
+    ["ws63-liteos-app-sign.bin", {label: "Near-DAP 应用", address: APP_ADDRESS, maxSize: APP_PARTITION_SIZE, eraseFullSpan: false}],
+    ["ws63_all_nv.bin", {label: "出厂 NV 配置", address: 0x5fc000, maxSize: 0x4000, eraseFullSpan: true}],
+]);
+const FULL_FLASH_PARTITIONS_SIZE = [...FULL_PARTITION_SPECS.values()].reduce((sum, spec) => sum + spec.maxSize, 0);
 export const FIRMWARE_NAME = "e528h-near-dap.fwpkg";
-export const MAX_PACKAGE_SIZE = HEADER_SIZE + 2 * (ENTRY_SIZE + ENTRY_PADDING)
-    + LOADER_SIZE_LIMIT + APP_PARTITION_SIZE;
+export const FIRMWARE_FULL_NAME = "e528h-near-dap-all.fwpkg";
+export const MAX_PACKAGE_SIZE = HEADER_SIZE + (1 + FULL_PARTITION_SPECS.size) * (ENTRY_SIZE + ENTRY_PADDING)
+    + LOADER_SIZE_LIMIT + FULL_FLASH_PARTITIONS_SIZE;
 
 const BOOT_BAUD_RATE = 115200;
 const APP_BAUD_RATES = [2_000_000, 1_500_000, 921_600, 460_800, 230_400];
@@ -53,8 +64,9 @@ export function parseFirmware(buffer) {
         throw new Error("请选择 WS63 的 .fwpkg 固件包。");
     }
     const count = view.getUint16(6, true);
-    if (count !== 2) {
-        throw new Error("请选择 Near-DAP 的 load_only 固件包。全量恢复请使用官方烧录工具。");
+    const fullCount = 1 + FULL_PARTITION_SPECS.size;
+    if (count !== 2 && count !== fullCount) {
+        throw new Error("请选择 Near-DAP 的 _load_only 或 _all 固件包。");
     }
     const headerEnd = HEADER_SIZE + ENTRY_SIZE * count;
     if (view.byteLength < headerEnd || view.byteLength > MAX_PACKAGE_SIZE
@@ -84,15 +96,56 @@ export function parseFirmware(buffer) {
         images.push({name, type, address, span, bytes: new Uint8Array(buffer, offset, size)});
         nextOffset = offset + size + ENTRY_PADDING;
     }
-    const [loader, app] = images;
-    if (nextOffset !== view.byteLength
-        || loader.type !== 0 || loader.name !== "root_loaderboot_sign.bin"
-        || loader.address !== 0 || loader.span !== LOADER_SIZE_LIMIT
-        || app.type !== 1 || app.name !== "ws63-liteos-app-sign.bin"
-        || app.address !== APP_ADDRESS || app.span > APP_PARTITION_SIZE) {
-        throw new Error("镜像布局与 Near-DAP 的 WS63 应用固件包不符。");
+    if (nextOffset !== view.byteLength) {
+        throw new Error("固件镜像表无效，请重新下载或构建。");
     }
-    return {loader, app};
+
+    const [loader, ...rest] = images;
+    if (loader.type !== 0 || loader.name !== "root_loaderboot_sign.bin"
+        || loader.address !== 0 || loader.span !== LOADER_SIZE_LIMIT) {
+        throw new Error("镜像布局与 Near-DAP 的 WS63 固件包不符。");
+    }
+
+    if (count === 2) {
+        const [app] = rest;
+        if (app.type !== 1 || app.name !== "ws63-liteos-app-sign.bin"
+            || app.address !== APP_ADDRESS || app.span > APP_PARTITION_SIZE) {
+            throw new Error("镜像布局与 Near-DAP 的 WS63 固件包不符。");
+        }
+        const eraseSize = Math.ceil(app.bytes.length / ERASE_BLOCK) * ERASE_BLOCK;
+        const appImage = {...app, label: FULL_PARTITION_SPECS.get(app.name).label, eraseSize};
+        return {kind: "upgrade", loader, app: appImage, images: [appImage]};
+    }
+
+    const seen = new Set();
+    const nonAppImages = [];
+    let appImage = null;
+    for (const image of rest) {
+        if (image.type !== 1 || seen.has(image.name)) {
+            throw new Error("镜像布局与 Near-DAP 的 WS63 完整固件包不符。");
+        }
+        const spec = FULL_PARTITION_SPECS.get(image.name);
+        if (!spec || image.address !== spec.address || image.span > spec.maxSize) {
+            throw new Error("镜像布局与 Near-DAP 的 WS63 完整固件包不符。");
+        }
+        const align = image.name === "ws63-liteos-app-sign.bin" ? ERASE_BLOCK : ERASE_SECTOR;
+        const eraseSpan = spec.eraseFullSpan ? Math.max(image.bytes.length, image.span) : image.bytes.length;
+        const eraseSize = Math.ceil(eraseSpan / align) * align;
+        if (eraseSize > spec.maxSize) {
+            throw new Error("镜像布局与 Near-DAP 的 WS63 完整固件包不符。");
+        }
+        seen.add(image.name);
+        const normalized = {...image, label: spec.label, eraseSize};
+        if (image.name === "ws63-liteos-app-sign.bin") {
+            appImage = normalized;
+        } else {
+            nonAppImages.push(normalized);
+        }
+    }
+    if (seen.size !== FULL_PARTITION_SPECS.size || !appImage) {
+        throw new Error("镜像布局与 Near-DAP 的 WS63 完整固件包不符。");
+    }
+    return {kind: "full", loader, app: appImage, images: [...nonAppImages, appImage]};
 }
 
 function commandFrame(command, payload) {
@@ -468,11 +521,12 @@ export async function flashFirmware(port, firmware, {
     signal = new AbortController().signal,
     onProgress = () => {},
 } = {}) {
-    const {loader, app} = firmware;
-    const totalBytes = loader.bytes.length + app.bytes.length;
+    const {loader} = firmware;
+    const flashImages = firmware.images ?? [firmware.app];
+    const totalBytes = loader.bytes.length + flashImages.reduce((sum, image) => sum + image.bytes.length, 0);
     // A cached page can still handle the original stage names during an update.
-    const report = (stage, sent = 0, baudRate, detailStage) => {
-        onProgress(stage, Math.min(0.99, sent / totalBytes), baudRate, detailStage);
+    const report = (stage, sent = 0, baudRate, detailStage, partInfo) => {
+        onProgress(stage, Math.min(0.99, sent / totalBytes), baudRate, detailStage, partInfo);
     };
     const link = new SerialLink(port, signal);
     try {
@@ -480,21 +534,37 @@ export async function flashFirmware(port, firmware, {
         await startLoader(link, loader, report);
         const {baudRate, reopenReset} = await chooseAppBaud(link, loader, report);
 
-        report("prepare", loader.bytes.length, baudRate, reopenReset ? "prepare-after-reset" : undefined);
-        const payload = new Uint8Array(14);
-        const view = new DataView(payload.buffer);
-        view.setUint32(0, app.address, true);
-        view.setUint32(4, app.bytes.length, true);
-        view.setUint32(8, Math.ceil(app.bytes.length / ERASE_BLOCK) * ERASE_BLOCK, true);
-        payload[13] = 0xff;
-        await link.write(commandFrame(0xd2, payload));
-        await link.readReply(30_000, "准备应用分区");
+        let completedBytes = loader.bytes.length;
+        for (const [index, image] of flashImages.entries()) {
+            const partInfo = {
+                index: index + 1,
+                total: flashImages.length,
+                name: image.name,
+                label: image.label || image.name,
+                address: image.address,
+            };
+            const detailStage = index === 0 && reopenReset ? "prepare-after-reset" : undefined;
+            report("prepare", completedBytes, baudRate, detailStage, partInfo);
+            const payload = new Uint8Array(14);
+            const view = new DataView(payload.buffer);
+            const eraseSize = image.eraseSize ?? Math.ceil(image.bytes.length / ERASE_BLOCK) * ERASE_BLOCK;
+            view.setUint32(0, image.address, true);
+            view.setUint32(4, image.bytes.length, true);
+            view.setUint32(8, eraseSize, true);
+            payload[13] = 0xff;
+            await link.write(commandFrame(0xd2, payload));
+            await link.readReply(30_000, `准备分区 ${image.name}`);
 
-        report("app", loader.bytes.length, baudRate);
-        await sendImage(link, app, (sent) => report("app", loader.bytes.length + sent, baudRate),
-            YMODEM_APP_BLOCK_SIZE);
-        report("verify", totalBytes, baudRate);
-        await confirmImage(link, 10_000, "确认写入应用固件");
+            report("app", completedBytes, baudRate, undefined, partInfo);
+            const blockSize = image.name === "ws63-liteos-app-sign.bin" || image.bytes.length > 2048
+                ? YMODEM_APP_BLOCK_SIZE
+                : YMODEM_BLOCK_SIZE;
+            await sendImage(link, image, (sent) => report("app", completedBytes + sent, baudRate, undefined, partInfo),
+                blockSize);
+            completedBytes += image.bytes.length;
+            report("verify", completedBytes, baudRate, undefined, partInfo);
+            await confirmImage(link, 10_000, `确认写入分区 ${image.name}`);
+        }
 
         await link.write(commandFrame(0x87, new Uint8Array(2)));
         try {

@@ -699,6 +699,9 @@ static void receive_requests(int fd, int listener, int udp_fd, const wifi_dap_co
             if (type == WIFI_DAP_REQUEST && length == 1U && packet[0] == ID_DAP_TransferAbort) {
                 e528h_dap_abort_transfer(session);
             } else {
+                if (type == WIFI_DAP_STREAM_CTRL_REQ && length >= 1U && packet[0] == STREAM_SUBCMD_STOP) {
+                    e528h_dap_stream_request_graceful_stop(session);
+                }
                 req.length = length;
                 req.type = type;
                 (void)memcpy(req.packet, packet, length);

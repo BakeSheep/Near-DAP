@@ -48,10 +48,11 @@
 #define E528H_FEAT_WIFI_SAVE_DISC (1U << 4U)
 #define E528H_FEAT_BIN_SELF_RECOVERY (1U << 5U)
 #define E528H_FEAT_WIRED_SESSION_PAUSE (1U << 6U)
+#define E528H_FEAT_HIGH_RATE_STOP_SAFE (1U << 7U)
 #define E528H_FW_FEATURES \
     (E528H_FEAT_NRESET | E528H_FEAT_TIMESTAMP | E528H_FEAT_ATOMIC_CMD | \
      E528H_FEAT_STREAM_MEM_OP | E528H_FEAT_WIFI_SAVE_DISC | E528H_FEAT_BIN_SELF_RECOVERY | \
-     E528H_FEAT_WIRED_SESSION_PAUSE)
+     E528H_FEAT_WIRED_SESSION_PAUSE | E528H_FEAT_HIGH_RATE_STOP_SAFE)
 
 #define STREAM_SUBCMD_START 0x01U
 #define STREAM_SUBCMD_STOP 0x02U
@@ -225,12 +226,14 @@ void e528h_dap_bin_reset_stream_tx(void);
 void e528h_dap_bin_abort_stream_tx(void);
 bool e528h_dap_bin_stream_tx_idle(void);
 bool e528h_dap_bin_stream_available(void);
+bool e528h_dap_bin_rx_pending(void);
 void e528h_dap_bin_sle_disconnected(void);
 
 void e528h_dap_stream_start_tasks(void);
 uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
                                       uint8_t rsp[DAP_PACKET_SIZE], e528h_dap_session_t session);
 void e528h_dap_stream_request_stop(e528h_dap_session_t session);
+void e528h_dap_stream_request_graceful_stop(e528h_dap_session_t session);
 bool e528h_dap_stream_force_stop(e528h_dap_session_t session);
 bool e528h_dap_stream_is_ready(void);
 bool e528h_dap_stream_session_active(e528h_dap_session_t session);

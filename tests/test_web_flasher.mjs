@@ -10,29 +10,46 @@ const appName = "ws63-liteos-app-sign.bin";
 const bootBaud = 115200;
 const highestBaud = 2_000_000;
 
-function makePackage(appSize = 260 * 1024 + 33) {
-    const loaderSize = 1550;
-    const buffer = new ArrayBuffer(116 + 2 * 16 + loaderSize + appSize);
+function buildFwpkg(entries) {
+    const headerEnd = 12 + entries.length * 52;
+    const bodySize = entries.reduce((sum, [, size]) => sum + size + 16, 0);
+    const buffer = new ArrayBuffer(headerEnd + bodySize);
     const view = new DataView(buffer);
     view.setUint32(0, 0xefbeaddf, true);
-    view.setUint16(6, 2, true);
+    view.setUint16(6, entries.length, true);
     view.setUint32(8, buffer.byteLength, true);
-    let offset = 116;
-    for (const [index, name, size, address, span] of [
-        [0, loaderName, loaderSize, 0, 0x200000],
-        [1, appName, appSize, 0x230000, appSize],
-    ]) {
+    let offset = headerEnd;
+    for (const [index, [name, size, address, span, type]] of entries.entries()) {
         const entry = 12 + index * 52;
         new Uint8Array(buffer, entry, 32).set(encoder.encode(name));
-        for (const [field, value] of [offset, size, address, span, index].entries()) {
+        for (const [field, value] of [offset, size, address, span, type].entries()) {
             view.setUint32(entry + 32 + field * 4, value, true);
         }
         const image = new Uint8Array(buffer, offset, size);
         for (let byte = 0; byte < size; byte++) image[byte] = (byte * 17 + index) & 0xff;
         offset += size + 16;
     }
-    view.setUint16(4, crc16Xmodem(new Uint8Array(buffer, 6, 110)), true);
+    view.setUint16(4, crc16Xmodem(new Uint8Array(buffer, 6, headerEnd - 6)), true);
     return buffer;
+}
+
+function makePackage(appSize = 260 * 1024 + 33) {
+    return buildFwpkg([
+        [loaderName, 1550, 0, 0x200000, 0],
+        [appName, appSize, 0x230000, appSize, 1],
+    ]);
+}
+
+function makeFullPackage(appSize = 16 * 1024 + 77) {
+    return buildFwpkg([
+        [loaderName, 1550, 0, 0x200000, 0],
+        ["root_params_sign.bin", 1920, 0x200000, 1920, 1],
+        ["ssb_sign.bin", 21696, 0x202000, 21696, 1],
+        ["flashboot_sign.bin", 4096 + 64, 0x220000, 4096 + 64, 1],
+        ["flashboot_backup_sign.bin", 4096 + 64, 0x210000, 4096 + 64, 1],
+        ["ws63_all_nv.bin", 8192, 0x5fc000, 0x4000, 1],
+        [appName, appSize, 0x230000, appSize, 1],
+    ]);
 }
 
 function bootReply(success = true, rom = false) {
@@ -56,6 +73,10 @@ class MockBoard {
         support8kYmodem = true,
     } = {}) {
         this.firmware = firmware;
+        this.flashImages = firmware.images ?? [firmware.app];
+        this.currentPartIndex = 0;
+        this.activeImage = null;
+        this.flashedPartitions = [];
         this.rejectWrite = rejectWrite;
         this.silent = silent;
         this.earlyCommit = earlyCommit;
@@ -194,12 +215,22 @@ class MockBoard {
                 }
                 assert.deepEqual(Array.from(frame.subarray(6, 8)), [0xd2, 0x2d]);
                 assert.ok(this.hostBaud <= this.maxVerifiedBaud, "Flash erase must follow baud verification");
-                assert.equal(frame.readUInt32LE(8), 0x230000);
-                assert.equal(frame.readUInt32LE(12), this.firmware.app.bytes.length);
-                assert.equal(frame.readUInt32LE(16), Math.ceil(this.firmware.app.bytes.length / 8192) * 8192);
+                const target = this.flashImages[this.currentPartIndex];
+                assert.ok(target, "unexpected extra download command");
+                const expectedErase = target.eraseSize ?? Math.ceil(target.bytes.length / 8192) * 8192;
+                assert.equal(frame.readUInt32LE(8), target.address);
+                assert.equal(frame.readUInt32LE(12), target.bytes.length);
+                assert.equal(frame.readUInt32LE(16), expectedErase);
                 assert.deepEqual(Array.from(frame.subarray(20, 22)), [0, 0xff]);
                 this.downloads++;
                 this.downloadRates.push(this.hostBaud);
+                this.activeImage = target;
+                this.flashedPartitions.push({
+                    name: target.name,
+                    address: target.address,
+                    size: target.bytes.length,
+                    eraseSize: expectedErase,
+                });
                 this.reply("Ready for download\r\n", bootReply(), [0x43]);
                 this.state = "app";
                 this.transfer = "metadata";
@@ -215,7 +246,7 @@ class MockBoard {
     }
 
     receiveImage(frame) {
-        const image = this.firmware[this.state];
+        const image = this.state === "loader" ? this.firmware.loader : this.activeImage;
         assert.ok(image, "unexpected serial write");
         if (this.transfer === "end") {
             assert.deepEqual(Array.from(frame), [0x04]);
@@ -224,7 +255,12 @@ class MockBoard {
                 this.reply([0x15]);
             } else if (this.state === "app" && this.earlyCommit) {
                 this.reply([0x06], bootReply());
-                this.state = "restart";
+                if (this.currentPartIndex + 1 < this.flashImages.length) {
+                    this.currentPartIndex++;
+                    this.state = "download";
+                } else {
+                    this.state = "restart";
+                }
             } else {
                 this.reply(this.state === "loader" ? [0x06] : [0x06, 0x06, 0x43]);
                 this.transfer = "finish";
@@ -272,8 +308,15 @@ class MockBoard {
             assert.ok(payload.every((byte) => byte === 0));
             const accepted = this.state !== "app" || !this.rejectWrite;
             this.reply([0x06], "transfer done\r\n", bootReply(accepted));
-            if (this.state === "loader") this.loaderUploads++;
-            this.state = this.state === "loader" ? "download" : "restart";
+            if (this.state === "loader") {
+                this.loaderUploads++;
+                this.state = "download";
+            } else if (this.currentPartIndex + 1 < this.flashImages.length) {
+                this.currentPartIndex++;
+                this.state = "download";
+            } else {
+                this.state = "restart";
+            }
         }
     }
 }
@@ -289,14 +332,90 @@ test("reads a Near-DAP app package and rejects a damaged header", () => {
     assert.throws(() => parseFirmware(buffer), /CRC/);
 });
 
-test("rejects unrelated Flash writes and full packages before opening a port", () => {
+test("rejects unrelated Flash writes, eFuse entries, and invalid packages before opening a port", () => {
     const buffer = makePackage();
     const view = new DataView(buffer);
     view.setUint32(12 + 52 + 40, 0x220000, true);
     view.setUint16(4, crc16Xmodem(new Uint8Array(buffer, 6, 110)), true);
     assert.throws(() => parseFirmware(buffer), /镜像布局/);
-    view.setUint16(6, 7, true);
-    assert.throws(() => parseFirmware(buffer), /load_only/);
+
+    const badCount = buildFwpkg([
+        [loaderName, 1550, 0, 0x200000, 0],
+        ["root_params_sign.bin", 1920, 0x200000, 1920, 1],
+        [appName, 4096, 0x230000, 4096, 1],
+    ]);
+    assert.throws(() => parseFirmware(badCount), /_load_only 或 _all/);
+
+    const efuseBuffer = buildFwpkg([
+        [loaderName, 1550, 0, 0x200000, 0],
+        ["root_params_sign.bin", 1920, 0x200000, 1920, 1],
+        ["ssb_sign.bin", 21696, 0x202000, 21696, 1],
+        ["flashboot_sign.bin", 4096, 0x220000, 4096, 1],
+        ["flashboot_backup_sign.bin", 4096, 0x210000, 4096, 1],
+        ["efuse.bin", 256, 0x0, 256, 3],
+        [appName, 4096, 0x230000, 4096, 1],
+    ]);
+    assert.throws(() => parseFirmware(efuseBuffer), /完整固件包不符/);
+
+    const fullBadAddr = makeFullPackage();
+    const fullView = new DataView(fullBadAddr);
+    fullView.setUint32(12 + 52 * 2 + 40, 0x208000, true);
+    fullView.setUint16(4, crc16Xmodem(new Uint8Array(fullBadAddr, 6, 12 + 52 * 7 - 6)), true);
+    assert.throws(() => parseFirmware(fullBadAddr), /完整固件包不符/);
+});
+
+test("parses and flashes a full 7-image package sequentially across all Flash partitions", async () => {
+    const firmware = parseFirmware(makeFullPackage());
+    assert.equal(firmware.kind, "full");
+    assert.equal(firmware.images.length, 6);
+    assert.equal(firmware.images.at(-1).name, appName);
+
+    const board = new MockBoard(firmware);
+    const partNames = [];
+    let progress = 0;
+    const result = await flashFirmware(board, firmware, {
+        onProgress(stage, current, _rate, _detailStage, partInfo) {
+            assert.ok(current >= progress && current < 1);
+            progress = current;
+            if (partInfo && stage === "prepare") partNames.push(partInfo.name);
+        },
+    });
+    assert.deepEqual(result, {needsReset: false, baudRate: highestBaud, reopenReset: false});
+    assert.equal(board.downloads, 6);
+    assert.equal(board.restarts, 1);
+    assert.equal(board.closed, true);
+    assert.deepEqual(partNames, [
+        "root_params_sign.bin",
+        "ssb_sign.bin",
+        "flashboot_sign.bin",
+        "flashboot_backup_sign.bin",
+        "ws63_all_nv.bin",
+        appName,
+    ]);
+    assert.deepEqual(board.flashedPartitions, [
+        {name: "root_params_sign.bin", address: 0x200000, size: 1920, eraseSize: 0x1000},
+        {name: "ssb_sign.bin", address: 0x202000, size: 21696, eraseSize: 0x6000},
+        {name: "flashboot_sign.bin", address: 0x220000, size: 4160, eraseSize: 0x2000},
+        {name: "flashboot_backup_sign.bin", address: 0x210000, size: 4160, eraseSize: 0x2000},
+        {name: "ws63_all_nv.bin", address: 0x5fc000, size: 8192, eraseSize: 0x4000},
+        {name: appName, address: 0x230000, size: 16 * 1024 + 77, eraseSize: 24576},
+    ]);
+
+    const resetBoard = new MockBoard(firmware, {resetOnReopen: true});
+    const fallbackDetailStages = new Set();
+    let flashProgress = 0;
+    const fallbackResult = await flashFirmware(resetBoard, firmware, {
+        onProgress(stage, current, _rate, detailStage) {
+            if (detailStage) fallbackDetailStages.add(detailStage);
+            if (stage === "prepare" || stage === "app" || stage === "verify") {
+                assert.ok(current >= flashProgress && current < 1);
+                flashProgress = current;
+            }
+        },
+    });
+    assert.deepEqual(fallbackResult, {needsReset: false, baudRate: bootBaud, reopenReset: true});
+    assert.equal(resetBoard.downloads, 6);
+    assert.deepEqual([...fallbackDetailStages], ["baud", "baud-retry", "prepare-after-reset"]);
 });
 
 test("flashes through Web Serial streams with split replies and YMODEM retries", async () => {

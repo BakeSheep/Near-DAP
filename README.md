@@ -44,30 +44,58 @@ flowchart LR
 
 ---
 
+## Measured Performance (NearLink / SLE Mode)
+
+Measured on hardware with an STM32H750 target (105,764 B Flash, dual-board NearLink PHY=4M / MCS=10 / 2 Mbps UART):
+
+- 100×+ Faster Than Legacy Polling: Standard CMSIS-DAP host polling over wireless RTT caps around 245–247 Hz. Using Near-DAP's onboard hardware-timer autonomous streaming reaches 25.8 kHz end-to-end on a single u32 variable (26.7 kHz target-side at 32 kHz; 21.1–21.4 kHz in EmberProbe's default 25 kHz mode), with 256.3 KiB/s raw SLE 4M air-link capacity (~167–170 KiB/s sustained E2E over the 2 Mbps host UART).
+- 1–48 Concurrent u32 Hardware Streaming (8 / 12 MHz SWD):
+
+| u32 Channels | Contiguous E2E Rate | Discrete E2E Rate | Payload / Total Points/s | Notes |
+|---:|---|---|---|---|
+| 1 | 25,815 Hz *(26.7 kHz target)* | same as contiguous | 154.4 KiB/s · 25.8k pts/s | Zero-drop verified 13,987 Hz @ 16 kHz; EmberProbe default 25k 21.4 kHz |
+| 4 | 9,331 Hz *(zero-drop 8,683 Hz)* | 9,084 Hz *(zero-drop 8,559 Hz)* | 167.4 KiB/s · 37.3k pts/s | Clean start/stop near the 2 Mbps UART saturation ceiling |
+| 8 | 4,987 Hz | 4,913 Hz | 169.0 KiB/s · 39.9k pts/s | Full zero-drop 3.5 s run at 12 MHz SWD |
+| 16 | 2,596 Hz *(1452 B batch)* | 2,516 Hz | 170.2 KiB/s · 41.5k pts/s | Both contiguous and discrete saturate 2 Mbps UART with zero drops |
+| 48 | 864.2 Hz *(1452 B batch)* | 864.8 Hz *(1452 B batch)* | 166.7 KiB/s · 41.5k pts/s | Full 48-slot hardware streaming, 0 overrun & zero drops on both layouts |
+
+- Wireless OpenOCD Flash & Verify (105,764 B / 103.3 KiB ELF, full erase + program + verify + reset flow):
+  - Near-dap/host (8 MHz SWD, 4.00 ms SLE): 8.05–8.07 s end-to-end (12.8 KiB/s).
+  - EmberProbe (8 MHz SWD, 4.00 ms SLE): 8.77–8.98 s end-to-end (11.5–11.8 KiB/s; Flash write stage 4.61 s / ~22.4 KiB/s, verify stage 0.55 s / ~187 KiB/s; standalone verify_image completes in 2.28–2.55 s end-to-end at up to 433.4 KiB/s verify speed).
+
+> Full 1–48 channel benchmark tables and OpenOCD stage breakdowns: [SLE Benchmark Report (2026-12-10)](docs/sle-benchmark-2026-12-10.md).
+
+---
+
 ## Step 1: Flash the Near-DAP Firmware
 
-Start by flashing the unified Near-DAP firmware onto your E528H-WS63 board(s). Download `e528h-near-dap.fwpkg` from the repository's **Releases** page (or load the release directly in the Web Flasher). For Dual-Board NearLink mode, flash the **same** firmware to both boards.
+Start by flashing the unified Near-DAP firmware onto your E528H-WS63 board(s). For Dual-Board NearLink mode, flash the **same** firmware to both boards.
+
+**Which firmware package should I use?**
+- **Brand-new board / factory AT firmware / blank Flash**: Use the full package `e528h-near-dap-all.fwpkg` (flashes bootloader, application, and default NV settings).
+- **Upgrading an existing Near-DAP board**: Use the upgrade package `e528h-near-dap.fwpkg` (updates the application only while keeping saved NearLink pairings and Wi-Fi credentials).
 
 ### Option A: Web Flasher (Recommended)
 
-Works in desktop **Chrome** or **Edge**:
+Works in desktop **Chrome** or **Edge** for both brand-new factory boards and existing Near-DAP upgrades:
 
 1. Open this repository's **GitHub Pages** site (or start it locally as shown below).
-2. Choose the latest release firmware, or drag and drop a local `e528h-near-dap.fwpkg` file onto the page.
+2. In the Release panel, choose **First-Time Full Package** (required for brand-new / factory boards) or **Upgrade App Only (Keep Settings)**, or drag and drop a local `.fwpkg` file onto the page.
 3. Connect one board at a time via USB-C, click the flash button, and select its USB serial port.
-4. If prompted to enter download mode, keep the tab in the foreground and press the **`RST`** button on the board.
+4. If prompted to enter download mode, keep the tab in the foreground and press the **`RST`** button on the board (existing Near-DAP boards attempt a software reset automatically).
 
 > **Faster flashing on Windows**: Run the local flasher from the repository root and open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) for faster transfers and more reliable port switching:
 > ```powershell
 > python .\tools\serve_web_flasher.py
 > ```
-> *Note: Brand-new blank or fully erased boards must be flashed once with HiSpark BurnTool (Option B) before using the Web Flasher.*
 
 ### Option B: HiSpark BurnTool
 
+If you prefer the vendor desktop tool, download `.fwpkg` from **Releases**:
+
 1. Open **HiSpark BurnTool** (included with HiSpark Studio Tools), select chip **`WS63`**, and connect one board at a time to verify its COM port.
 2. Enable `Auto burn` and `Auto disconnect`, set baud rate to `115200`, and set `Force Read Time` to `10 ms`.
-3. Select `e528h-near-dap.fwpkg`, click `Connect`, press `RST` on the board, and wait for `All images burn successfully`.
+3. Select `e528h-near-dap-all.fwpkg` (first-time flash) or `e528h-near-dap.fwpkg` (app upgrade), click `Connect`, press `RST` on the board, and wait for `All images burn successfully`.
 4. **Close BurnTool** when done so the COM port is released.
 
 ---
@@ -245,19 +273,20 @@ To clear bindings or reset pairings later:
 
 ## Building from Source (Optional)
 
-To compile `e528h-near-dap.fwpkg` yourself:
+To compile the firmware packages yourself:
 
 1. Obtain the [WS63 FBB SDK](https://gitcode.com/HiSpark/fbb_ws63) (verified commit: `aef5aca168ea0c067729dc66277c740827dd04c9`) and **HiSpark Studio Tools**.
 2. Place `fbb_ws63` beside this repository (or pass `-SdkDir`) and run from the repository root:
    ```powershell
    .\build.ps1
    ```
-3. Output firmware: `build\unified\e528h-near-dap.fwpkg`.
+3. Output firmware packages: `build\unified\e528h-near-dap-all.fwpkg` (full package) and `build\unified\e528h-near-dap.fwpkg` (app upgrade only).
 
 ---
 
 ## Further Reading
 
+- [SLE Performance Benchmarks (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 channel NearLink sampling and OpenOCD flashing benchmark archive
 - [Security Policy](SECURITY.md) — Threat model and guidance for trusted LAN / loopback use
 - [Wire & Control Protocol Spec](docs/protocol.md) — AT commands, framing, and transport internals for developers
 - [Contributing & Testing Guide](CONTRIBUTING.md)

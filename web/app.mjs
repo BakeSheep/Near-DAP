@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import {FIRMWARE_NAME, MAX_PACKAGE_SIZE, flashFirmware, parseFirmware} from "./flash.mjs?v=4";
+import {FIRMWARE_FULL_NAME, FIRMWARE_NAME, MAX_PACKAGE_SIZE, flashFirmware, parseFirmware} from "./flash.mjs?v=5";
 import {LocalSerialPort, discoverLocalSerial} from "./local-serial.mjs?v=3";
 import {Board3DViewer} from "./viewer3d.mjs?v=1";
 
@@ -16,6 +16,9 @@ const releaseDescription = document.getElementById("release-description");
 const releaseDetailLink = document.getElementById("release-detail-link");
 const changelogDate = document.getElementById("changelog-date");
 const changelogBody = document.getElementById("changelog-body");
+const releaseVariantSwitch = document.getElementById("release-variant-switch");
+const variantFullBtn = document.getElementById("variant-full");
+const variantUpgradeBtn = document.getElementById("variant-upgrade");
 const releaseButton = document.getElementById("release-button");
 const releaseButtonLabel = document.getElementById("release-button-label");
 const switchLocalBtn = document.getElementById("switch-local-btn");
@@ -45,7 +48,9 @@ const manifest = document.getElementById("firmware-manifest");
 const selectedName = document.getElementById("selected-name");
 const manifestBadge = document.getElementById("manifest-badge");
 const manifestLoader = document.getElementById("manifest-loader");
+const manifestAppLabel = document.getElementById("manifest-app-label");
 const manifestApp = document.getElementById("manifest-app");
+const manifestAddrLabel = document.getElementById("manifest-addr-label");
 const manifestAddr = document.getElementById("manifest-addr");
 const dropOverlay = document.getElementById("drop-overlay");
 
@@ -107,6 +112,7 @@ const rhythmDescriptions = {
 
 let release;
 let selection;
+let selectedVariant = "upgrade";
 let busy = false;
 let cancelWait;
 let localSerial;
@@ -549,17 +555,84 @@ function setProgress(percent, label) {
     progressValue.textContent = `${percent}%`;
 }
 
+function getReleaseVariants(firmware) {
+    if (!firmware || typeof firmware.tag !== "string") return null;
+    const variants = {};
+    if (/^[a-f\d]{64}$/.test(firmware.variants?.upgrade?.sha256)) {
+        variants.upgrade = {
+            file: FIRMWARE_NAME,
+            size: firmware.variants.upgrade.size,
+            sha256: firmware.variants.upgrade.sha256,
+        };
+    } else if (/^[a-f\d]{64}$/.test(firmware.sha256)) {
+        variants.upgrade = {
+            file: FIRMWARE_NAME,
+            size: firmware.size,
+            sha256: firmware.sha256,
+        };
+    }
+    if (/^[a-f\d]{64}$/.test(firmware.variants?.full?.sha256)) {
+        variants.full = {
+            file: FIRMWARE_FULL_NAME,
+            size: firmware.variants.full.size,
+            sha256: firmware.variants.full.sha256,
+        };
+    }
+    return Object.keys(variants).length ? variants : null;
+}
+
+function updateReleaseDescription() {
+    if (!release) return;
+    const variant = release.variants?.[selectedVariant];
+    const parts = [release.tag];
+    if (release.variants?.full) {
+        parts.push(selectedVariant === "full" ? "完整固件（新板/出厂固件）" : "仅升级应用（保留配置）");
+    }
+    if (typeof variant?.size === "number" && variant.size > 0) parts.push(formatBytes(variant.size));
+    parts.push("SHA-256 校验");
+    releaseDescription.textContent = parts.join(" · ");
+}
+
+function setReleaseVariant(variant) {
+    if (!release?.variants?.[variant]) return;
+    selectedVariant = variant;
+    variantFullBtn.setAttribute("aria-checked", String(variant === "full"));
+    variantUpgradeBtn.setAttribute("aria-checked", String(variant === "upgrade"));
+    if (selection?.source === "release" && selection.variant !== variant) {
+        selection = undefined;
+        manifest.hidden = true;
+        progressGroup.hidden = true;
+        setBaudBadge(0);
+        setPipelineState("idle");
+        showStatus("idle");
+    }
+    updateReleaseDescription();
+    updateButtons();
+}
+
 function updateButtons() {
-    releaseButton.disabled = busy || !release;
+    const activeVariant = release?.variants?.[selectedVariant];
+    const releaseLoaded = selection?.source === "release" && selection.variant === selectedVariant;
+    const hasBothVariants = Boolean(release?.variants?.full && release?.variants?.upgrade);
+    releaseButton.disabled = busy || !activeVariant;
+    variantFullBtn.disabled = busy || !release?.variants?.full;
+    variantUpgradeBtn.disabled = busy || !release?.variants?.upgrade;
     localButton.disabled = busy;
     localPortSelect.disabled = busy;
     flashButton.disabled = busy || !selection || !(localSerial ? localPortSelect.value : browserSerial);
-    releaseButton.setAttribute("aria-pressed", String(selection?.source === "release"));
+    releaseButton.setAttribute("aria-pressed", String(releaseLoaded));
     localButton.setAttribute("aria-pressed", String(selection?.source === "local"));
-    if (release) {
-        releaseButtonLabel.textContent = selection?.source === "release"
-            ? `已载入 ${release.tag}`
-            : `下载并载入 ${release.tag}`;
+    if (release && activeVariant) {
+        if (hasBothVariants) {
+            const label = selectedVariant === "full" ? "完整版" : "升级版";
+            releaseButtonLabel.textContent = releaseLoaded
+                ? `已载入${label} ${release.tag}`
+                : `下载${label} ${release.tag}`;
+        } else {
+            releaseButtonLabel.textContent = releaseLoaded
+                ? `已载入 ${release.tag}`
+                : `下载并载入 ${release.tag}`;
+        }
     } else {
         releaseButtonLabel.textContent = "暂无可下载发行版";
     }
@@ -611,18 +684,18 @@ async function readReleaseInfo() {
             repoLink.hidden = false;
             releasesLink.hidden = false;
         }
-        if (typeof firmware?.tag === "string" && /^[a-f\d]{64}$/.test(firmware.sha256)) {
-            release = firmware;
+        const variants = getReleaseVariants(firmware);
+        if (variants) {
+            release = {...firmware, variants};
             releaseCard.dataset.available = "true";
             releaseModeBadge.textContent = release.tag;
             releaseModeBadge.dataset.state = "ready";
             releaseTitle.textContent = (typeof release.name === "string" && release.name.trim())
                 ? release.name.trim()
                 : `Near-DAP ${release.tag}`;
-            const parts = [release.tag];
-            if (typeof release.size === "number" && release.size > 0) parts.push(formatBytes(release.size));
-            parts.push("SHA-256 校验");
-            releaseDescription.textContent = parts.join(" · ");
+            const hasBothVariants = Boolean(variants.full && variants.upgrade);
+            releaseVariantSwitch.hidden = !hasBothVariants;
+            setReleaseVariant(variants.full ? "full" : "upgrade");
             const dateStr = formatDate(release.publishedAt);
             changelogDate.textContent = dateStr ? `发布于 ${dateStr}` : release.tag;
             const detailUrl = typeof release.url === "string" && release.url.startsWith("https://github.com/")
@@ -648,7 +721,7 @@ async function readReleaseInfo() {
    FIRMWARE SELECTION & DRAG-AND-DROP
    ========================================================================== */
 
-async function chooseFirmware(source, name, readBytes) {
+async function chooseFirmware(source, name, readBytes, variant = "") {
     if (busy) return;
     busy = true;
     selection = undefined;
@@ -662,12 +735,23 @@ async function chooseFirmware(source, name, readBytes) {
     try {
         const buffer = await readBytes();
         const firmware = parseFirmware(buffer);
-        selection = {firmware, source};
+        selection = {firmware, source, variant};
         selectedName.textContent = name;
-        manifestBadge.textContent = source === "release" ? "SHA-256 · CRC-16 ✓" : "CRC-16 ✓";
+        const kindTag = firmware.kind === "full" ? "完整固件" : "应用升级";
+        manifestBadge.textContent = source === "release" ? `SHA-256 · ${kindTag} ✓` : `${kindTag} · CRC-16 ✓`;
         manifestLoader.textContent = formatBytes(firmware.loader.bytes.length);
-        manifestApp.textContent = formatBytes(firmware.app.bytes.length);
-        manifestAddr.textContent = `0x${firmware.app.address.toString(16).toUpperCase()}`;
+        if (firmware.kind === "full") {
+            const flashBytes = firmware.images.reduce((sum, img) => sum + img.bytes.length, 0);
+            manifestAppLabel.textContent = "Flash 分区";
+            manifestApp.textContent = `${firmware.images.length} 个 · ${formatBytes(flashBytes)}`;
+            manifestAddrLabel.textContent = "写入范围";
+            manifestAddr.textContent = "引导 + App + NV";
+        } else {
+            manifestAppLabel.textContent = "App 镜像";
+            manifestApp.textContent = formatBytes(firmware.app.bytes.length);
+            manifestAddrLabel.textContent = "目标地址";
+            manifestAddr.textContent = `0x${firmware.app.address.toString(16).toUpperCase()}`;
+        }
         manifest.hidden = false;
         showStatus("idle");
     } catch (error) {
@@ -682,26 +766,35 @@ function handleLocalFile(file) {
     if (!file || busy) return;
     setFwMode("local", {byUser: true});
     chooseFirmware("local", file.name, async () => {
-        if (file.size > MAX_PACKAGE_SIZE) throw new Error("文件大小超出 WS63 应用包限制。");
+        if (file.size > MAX_PACKAGE_SIZE) throw new Error("文件大小超出 WS63 固件包限制。");
         return file.arrayBuffer();
     });
 }
 
+variantFullBtn.addEventListener("click", () => {
+    if (!busy) setReleaseVariant("full");
+});
+variantUpgradeBtn.addEventListener("click", () => {
+    if (!busy) setReleaseVariant("upgrade");
+});
+
 releaseButton.addEventListener("click", () => {
-    if (!release) return;
-    chooseFirmware("release", `${FIRMWARE_NAME} (${release.tag})`, async () => {
-        const response = await fetch(`./firmware/${FIRMWARE_NAME}?sha256=${release.sha256}`, {
+    const variantKey = selectedVariant;
+    const variant = release?.variants?.[variantKey];
+    if (!release || !variant) return;
+    chooseFirmware("release", `${variant.file} (${release.tag})`, async () => {
+        const response = await fetch(`./firmware/${variant.file}?sha256=${variant.sha256}`, {
             cache: "no-store",
             signal: AbortSignal.timeout(20_000),
         });
         if (!response.ok) throw new Error("发行版下载失败。请稍后重试，或切换本地烧录。");
         const buffer = await response.arrayBuffer();
-        if (buffer.byteLength > MAX_PACKAGE_SIZE) throw new Error("发行版固件大小超出 WS63 应用包限制。");
+        if (buffer.byteLength > MAX_PACKAGE_SIZE) throw new Error("发行版固件大小超出 WS63 固件包限制。");
         const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
         const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-        if (hex !== release.sha256) throw new Error("发行版 SHA-256 校验失败，请稍后重试。");
+        if (hex !== variant.sha256) throw new Error("发行版 SHA-256 校验失败，请稍后重试。");
         return buffer;
-    });
+    }, variantKey);
 });
 
 localButton.addEventListener("click", () => localFile.click());
@@ -772,26 +865,46 @@ flashButton.addEventListener("click", async () => {
 
         const {needsReset, baudRate, reopenReset} = await flashFirmware(port, selection.firmware, {
             signal: controller.signal,
-            onProgress(stage, fraction, rate, detailStage = stage) {
+            onProgress(stage, fraction, rate, detailStage = stage, partInfo) {
                 if (detailStage === "prepare-after-reset") fellBackAfterReset = true;
                 if (rate) {
                     setBaudBadge(rate, fellBackAfterReset);
                     stageReadout.textContent = `${formatBaud(rate)} · 烧录中`;
                 }
-                if (currentStage !== detailStage) {
-                    currentStage = detailStage;
+                const multiPart = Boolean(partInfo && partInfo.total > 1);
+                const partPrefix = multiPart ? `[${partInfo.index}/${partInfo.total}] ${partInfo.label}` : "";
+                const stageKey = multiPart ? `${detailStage}:${partInfo.index}` : detailStage;
+                if (currentStage !== stageKey) {
+                    currentStage = stageKey;
                     clearTimeout(resetTimer);
                     cancelWait = waitingStages.has(detailStage) ? controller : undefined;
                     cancelButton.hidden = !cancelWait;
                     if (detailStage === "reset") {
                         showResetPrompt();
                     } else {
-                        const copy = (stage === "app" && fellBackAfterReset)
-                            ? [
-                                "正在以 115.2 kbps 写入固件",
+                        let copy;
+                        if (multiPart && stage === "prepare") {
+                            copy = detailStage === "prepare-after-reset"
+                                ? [
+                                    `已自动回退 115.2 kbps · 准备${partPrefix}`,
+                                    "Windows 浏览器重开串口触发了 CH330N 复位。如需 2 Mbps 极速烧录，请使用本机串口桥 serve_web_flasher.py。",
+                                ]
+                                : [
+                                    `正在擦除分区 · ${partPrefix}`,
+                                    `准备写入 0x${partInfo.address.toString(16).toUpperCase()}，请勿断开 USB。`,
+                                ];
+                        } else if (stage === "app" && fellBackAfterReset) {
+                            copy = [
+                                multiPart ? `正在以 115.2 kbps 写入 · ${partPrefix}` : "正在以 115.2 kbps 写入固件",
                                 "Windows 浏览器切速重开串口会触发 CH330N RTS 复位，已自动回退基础速率稳定写入；运行 serve_web_flasher.py 可跑满 2 Mbps。",
-                            ]
-                            : (flashStatuses[detailStage] ?? flashStatuses[stage] ?? flashStatuses.loader);
+                            ];
+                        } else if (multiPart && stage === "app") {
+                            copy = [`正在写入分区 · ${partPrefix}`, "高速 YMODEM 传输中，请保持 USB 连接。"];
+                        } else if (multiPart && stage === "verify") {
+                            copy = [`正在校验并提交 · ${partPrefix}`, "等待 WS63 确认分区 Flash CRC。"];
+                        } else {
+                            copy = flashStatuses[detailStage] ?? flashStatuses[stage] ?? flashStatuses.loader;
+                        }
                         setPipelineState(detailStage, "active");
                         showStatus("active", ...copy);
                         if (detailStage === "auto-reset") {
@@ -806,11 +919,13 @@ flashButton.addEventListener("click", async () => {
                 }
                 const label = stage === "loader"
                     ? "加载 LoaderBoot"
-                    : stage === "app"
-                        ? `写入应用固件${rate ? ` · ${formatBaud(rate)}` : ""}`
-                        : stage === "verify"
-                            ? "校验 Flash 写入"
-                            : "烧录进度";
+                    : stage === "prepare" && multiPart
+                        ? `擦除 ${partPrefix}`
+                        : stage === "app"
+                            ? `${multiPart ? `写入 ${partPrefix}` : "写入应用固件"}${rate ? ` · ${formatBaud(rate)}` : ""}`
+                            : stage === "verify"
+                                ? (multiPart ? `校验 ${partPrefix}` : "校验 Flash 写入")
+                                : "烧录进度";
                 setProgress(Math.floor(fraction * 100), label);
             },
         });

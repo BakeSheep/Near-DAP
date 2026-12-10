@@ -1219,6 +1219,12 @@ static void received_request(uint8_t server_id, uint16_t conn_id, ssaps_req_writ
         e528h_dap_abort_transfer(session);
         return;
     }
+    if (g_rx_req_scratch.packet_size >= 1U &&
+        (g_rx_req_scratch.frame.sequence & SLE_TAG_MASK) == SLE_TAG_STREAM_CTRL &&
+        g_rx_req_scratch.frame.packet[0] == STREAM_SUBCMD_STOP) {
+        const e528h_dap_session_t session = { E528H_STREAM_SINK_SLE, g_rx_req_scratch.connection_epoch };
+        e528h_dap_stream_request_graceful_stop(session);
+    }
     uint32_t copy_len = (uint32_t)(offsetof(sle_dap_request_t, frame) + data->length);
     (void)osal_msg_queue_write_copy(g_target_requests, &g_rx_req_scratch, copy_len, 0);
 }
@@ -1490,13 +1496,27 @@ bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist)
         (void)osal_mutex_lock(&g_role_mutex);
     }
     unsigned int irq = osal_irq_lock();
+    bool changed = false;
     if (addr == NULL) {
+        changed = g_peer_pinned;
         g_peer_pinned = false;
         (void)memset(&g_pinned_address, 0, sizeof(g_pinned_address));
     } else {
+        changed = !g_peer_pinned || memcmp(g_pinned_address.addr, addr, SLE_ADDR_LEN) != 0;
         g_peer_pinned = true;
         g_pinned_address.type = SLE_ADDRESS_TYPE_PUBLIC;
         (void)memcpy(g_pinned_address.addr, addr, SLE_ADDR_LEN);
+    }
+    bool host_connected = (g_active_role == E528H_ROLE_HOST) && (g_connection != SLE_DAP_NO_CONNECTION);
+    bool host_matches_peer =
+        host_connected && (addr == NULL || memcmp(g_peer_address.addr, addr, SLE_ADDR_LEN) == 0);
+    bool need_restart = false;
+    if (g_sle_enabled) {
+        if (g_active_role == E528H_ROLE_HOST) {
+            need_restart = host_connected ? !host_matches_peer : changed;
+        } else {
+            need_restart = changed;
+        }
     }
     osal_irq_restore(irq);
     backoff_clear_all();
@@ -1504,7 +1524,7 @@ bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist)
     if (persist) {
         ok = save_nv_config();
     }
-    if (g_sle_enabled) {
+    if (need_restart) {
         apply_active_role_locked(g_active_role, true);
     }
     if (g_role_mutex_ready) {

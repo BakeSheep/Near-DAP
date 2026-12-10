@@ -67,8 +67,11 @@
 #define STREAM_MIN_SWD_HZ 10000U
 #define STREAM_MAX_SWD_HZ 20000000U
 #define STREAM_DEFAULT_CPU_MHZ (CPU_CLOCK / 1000000U)
-#define STREAM_HIGH_RATE_POLL_HZ 10000U
-#define STREAM_POLL_SLICE_US 1000U
+#define STREAM_HIGH_RATE_POLL_HZ 30000U
+#define STREAM_POLL_SLICE_US 400U
+#define STREAM_POLL_COOLDOWN_US 600U
+#define STREAM_MAX_UNYIELDED_US 4000U
+#define STREAM_RX_YIELD_MIN_US 2000U
 #define STREAM_SINGLE_PIPE_MIN_HZ 500U
 #define STREAM_ANCHOR_MAX_US 8000000U
 #define STREAM_WIFI_COALESCE_MAX 4U
@@ -1244,9 +1247,18 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
 
         const bool fast_sem_wait = (g_cfg.sample_rate_hz >= 200U);
         const bool high_rate_poll = (g_cfg.sample_rate_hz >= STREAM_HIGH_RATE_POLL_HZ);
+        const bool is_wired_uart = (g_cfg.transport.sink == E528H_STREAM_SINK_UART);
         const uint32_t poll_slice_cycles = STREAM_POLL_SLICE_US * g_cycles_per_us;
+        const uint32_t poll_cooldown_cycles = STREAM_POLL_COOLDOWN_US * g_cycles_per_us;
+        const uint32_t max_unyielded_cycles = STREAM_MAX_UNYIELDED_US * g_cycles_per_us;
+        const uint32_t rx_yield_min_cycles = STREAM_RX_YIELD_MIN_US * g_cycles_per_us;
         const uint32_t anchor_max_cycles = STREAM_ANCHOR_MAX_US * g_cycles_per_us;
-        uint32_t poll_window_start_cyc = (uint32_t)rdcycle();
+        uint32_t init_cyc = (uint32_t)rdcycle();
+        uint32_t poll_window_start_cyc = init_cyc;
+        uint32_t poll_cooldown_start_cyc = init_cyc;
+        uint32_t last_yield_cyc = init_cyc;
+        uint32_t last_rx_yield_cyc = init_cyc - rx_yield_min_cycles;
+        bool in_poll_cooldown = false;
 
         while (g_stream_running) {
             if (g_mem_op_state == MEM_OP_PENDING) {
@@ -1263,16 +1275,41 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                 }
                 service_inline_mem_op();
                 poll_window_start_cyc = (uint32_t)rdcycle();
+                in_poll_cooldown = false;
+            }
+
+            if (is_wired_uart && e528h_dap_bin_rx_pending()) {
+                uint32_t rx_now = (uint32_t)rdcycle();
+                if ((rx_now - last_rx_yield_cyc) >= rx_yield_min_cycles) {
+                    g_tick_poll_active = false;
+                    osal_msleep(1U);
+                    uint32_t after_cyc = (uint32_t)rdcycle();
+                    last_rx_yield_cyc = after_cyc;
+                    last_yield_cyc = after_cyc;
+                    poll_window_start_cyc = after_cyc;
+                    in_poll_cooldown = false;
+                    continue;
+                }
             }
 
             uint32_t pending = g_tick_pending;
             if (pending == 0U) {
-                if (high_rate_poll && g_tx_tail == g_tx_head && g_mem_op_state != MEM_OP_PENDING &&
-                    ((uint32_t)rdcycle() - poll_window_start_cyc) < poll_slice_cycles) {
+                uint32_t poll_now = (uint32_t)rdcycle();
+                if (in_poll_cooldown && (poll_now - poll_cooldown_start_cyc) >= poll_cooldown_cycles) {
+                    in_poll_cooldown = false;
+                    poll_window_start_cyc = poll_now;
+                }
+                if (high_rate_poll && !in_poll_cooldown && g_tx_tail == g_tx_head &&
+                    g_mem_op_state != MEM_OP_PENDING && !(is_wired_uart && e528h_dap_bin_rx_pending()) &&
+                    (poll_now - poll_window_start_cyc) < poll_slice_cycles) {
                     g_tick_poll_active = true;
                     while (g_tick_pending == 0U && g_stream_running && g_mem_op_state != MEM_OP_PENDING) {
-                        if (g_tx_tail != g_tx_head ||
-                            ((uint32_t)rdcycle() - poll_window_start_cyc) >= poll_slice_cycles) {
+                        if (g_tx_tail != g_tx_head || (is_wired_uart && e528h_dap_bin_rx_pending())) {
+                            break;
+                        }
+                        if (((uint32_t)rdcycle() - poll_window_start_cyc) >= poll_slice_cycles) {
+                            in_poll_cooldown = true;
+                            poll_cooldown_start_cyc = (uint32_t)rdcycle();
                             break;
                         }
                     }
@@ -1283,6 +1320,10 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                         osal_irq_restore(irq);
                         goto have_tick;
                     }
+                } else if (high_rate_poll && !in_poll_cooldown &&
+                           (poll_now - poll_window_start_cyc) >= poll_slice_cycles) {
+                    in_poll_cooldown = true;
+                    poll_cooldown_start_cyc = poll_now;
                 }
 
                 irq = osal_irq_lock();
@@ -1313,7 +1354,7 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                             }
                         }
                     }
-                    poll_window_start_cyc = (uint32_t)rdcycle();
+                    last_yield_cyc = (uint32_t)rdcycle();
                     continue;
                 }
             } else {
@@ -1415,11 +1456,15 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                             break;
                         }
                     }
-                    if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD) {
+                    if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD ||
+                        ((uint32_t)rdcycle() - last_yield_cyc) >= max_unyielded_cycles) {
                         consec_overrun = 0U;
                         g_tick_poll_active = false;
                         osal_msleep(1U);
-                        poll_window_start_cyc = (uint32_t)rdcycle();
+                        uint32_t after_cyc = (uint32_t)rdcycle();
+                        last_yield_cyc = after_cyc;
+                        poll_window_start_cyc = after_cyc;
+                        in_poll_cooldown = false;
                     }
                     continue;
                 }
@@ -1442,16 +1487,24 @@ STREAM_HOT_FUNC static int stream_sampler_task(void *arg)
                 if ((g_tx_head - g_tx_tail) >= ((STREAM_TX_RING_SLOTS * 3U) / 4U)) {
                     g_tick_poll_active = false;
                     osal_msleep(1U);
-                    poll_window_start_cyc = (uint32_t)rdcycle();
+                    uint32_t after_cyc = (uint32_t)rdcycle();
+                    last_yield_cyc = after_cyc;
+                    poll_window_start_cyc = after_cyc;
+                    in_poll_cooldown = false;
                 }
             }
 
-            /* Guardrail: if requested rate saturates 100% CPU, briefly yield to keep SLE & WDT healthy. */
-            if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD) {
+            /* Guardrail: if requested rate saturates 100% CPU (including pending==1 back-to-back ticks),
+             * briefly yield at least every STREAM_MAX_UNYIELDED_US so SLE/Wi-Fi/UART control tasks & WDT never starve. */
+            if (consec_overrun >= STREAM_CONSEC_OVERRUN_YIELD ||
+                ((uint32_t)rdcycle() - last_yield_cyc) >= max_unyielded_cycles) {
                 consec_overrun = 0U;
                 g_tick_poll_active = false;
                 osal_msleep(1U);
-                poll_window_start_cyc = (uint32_t)rdcycle();
+                uint32_t after_cyc = (uint32_t)rdcycle();
+                last_yield_cyc = after_cyc;
+                poll_window_start_cyc = after_cyc;
+                in_poll_cooldown = false;
             }
         }
 
@@ -1912,6 +1965,15 @@ void e528h_dap_stream_request_stop(e528h_dap_session_t session)
     unsigned int irq = osal_irq_lock();
     if (g_stream_session_active && e528h_dap_same_session(g_cfg.transport, session)) {
         stop_sampling(true);
+    }
+    osal_irq_restore(irq);
+}
+
+void e528h_dap_stream_request_graceful_stop(e528h_dap_session_t session)
+{
+    unsigned int irq = osal_irq_lock();
+    if (g_stream_session_active && g_stream_running && e528h_dap_same_session(g_cfg.transport, session)) {
+        stop_sampling(false);
     }
     osal_irq_restore(irq);
 }
