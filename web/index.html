@@ -7,8 +7,8 @@
     <meta name="description" content="在浏览器中为 E528H-WS63 安装 Near-DAP 星闪 / Wi-Fi / 有线 CMSIS-DAP 统一固件。">
     <title>Near-DAP · E528H-WS63 网页烧录台</title>
     <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23121418'/%3E%3Cpath d='M9 23V9h3.2l7.6 9.8V9H23v14h-3.2L12.2 13.2V23H9z' fill='%23F3F1EC'/%3E%3Ccircle cx='24.5' cy='7.5' r='2.5' fill='%231456F0'/%3E%3C/svg%3E">
-    <link rel="stylesheet" href="./style.css?v=6">
-    <script type="module" src="./app.mjs?v=6"></script>
+    <link rel="stylesheet" href="./style.css?v=8">
+    <script type="module" src="./app.mjs?v=8"></script>
 </head>
 <body>
     <header class="top-rail">
@@ -177,17 +177,17 @@
                         </div>
                     </div>
 
-                    <!-- 4. INTERACTIVE 360° x PITCH 3D ORBIT STAGE -->
+                    <!-- 4. INTERACTIVE STEPLESS WEBGL2 3D VIEWER -->
                     <div class="board-layer layer-spin" id="layer-spin" hidden>
-                        <div class="turntable-stage" id="turntable-stage" tabindex="0" role="application" aria-label="360 度上下左右自由旋转检视开发板">
+                        <div class="turntable-stage" id="turntable-stage" tabindex="0" role="application" aria-label="360 度无极旋转检视 3D 开发板">
                             <div class="turntable-viewport" id="turntable-viewport">
-                                <canvas id="orbit-canvas" class="orbit-canvas" width="380" height="380" aria-hidden="true"></canvas>
+                                <canvas id="orbit-canvas" class="orbit-canvas" aria-hidden="true"></canvas>
+                                <span id="orbit-status" class="orbit-status" hidden>正在加载 3D 模型…</span>
                             </div>
                             <div class="turntable-hud">
-                                <span class="angle-chip" id="turntable-angle">030° · -24°</span>
-                                <span class="spin-guide">自由拖拽上下左右旋转 · 方向键微调</span>
+                                <span class="angle-chip" id="turntable-angle">028° · -24°</span>
+                                <span class="spin-guide">无极拖拽旋转 · 滚轮缩放</span>
                                 <button type="button" class="orbit-btn" id="reset-orbit-btn">回正</button>
-                                <button type="button" class="auto-spin-btn" id="auto-spin-btn" aria-pressed="false">自动旋转</button>
                             </div>
                         </div>
                     </div>
@@ -231,7 +231,7 @@
                     <p class="lead">单份统一固件自动区分主机与目标角色。用 USB-C 连接 E528H-WS63，选择固件即可直接在浏览器中烧录。</p>
                 </header>
 
-                <!-- Step 01: Firmware Source -->
+                <!-- Step 01: Firmware Source (Release Mode & Local Mode) -->
                 <section class="console-block" aria-labelledby="firmware-heading">
                     <div class="block-head">
                         <div class="block-title">
@@ -239,39 +239,86 @@
                             <h2 id="firmware-heading">选择固件</h2>
                         </div>
                         <a id="releases-link" class="inline-link" hidden target="_blank" rel="noopener noreferrer">
-                            查看发布版本
+                            GitHub Releases
                             <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
                                 <path d="M5 11 11 5M6.5 5H11v4.5"/>
                             </svg>
                         </a>
                     </div>
 
-                    <div class="sources" id="drop-zone">
-                        <button type="button" id="release-button" class="source" aria-pressed="false" hidden disabled>
-                            <span class="source-icon" aria-hidden="true">
-                                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M10 3.5v8.5m0 0-3.2-3.2M10 12l3.2-3.2M4 15.5h12"/>
-                                </svg>
-                            </span>
-                            <span class="source-copy">
-                                <strong>使用发布版</strong>
-                                <small id="release-description">SHA-256 校验</small>
-                            </span>
+                    <div class="mode-switch" role="tablist" aria-label="固件来源模式">
+                        <button type="button" class="mode-tab" role="tab" id="mode-tab-release" data-fw-mode="release" aria-selected="true">
+                            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M10 3.5v8.5m0 0-3.2-3.2M10 12l3.2-3.2M4 15.5h12"/>
+                            </svg>
+                            <span>发行版烧录</span>
+                            <span id="release-mode-badge" class="mode-badge" data-state="empty">暂无发布</span>
                         </button>
+                        <button type="button" class="mode-tab" role="tab" id="mode-tab-local" data-fw-mode="local" aria-selected="false">
+                            <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                <path d="M6 3.5h5.2L15 7.3v9.2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/>
+                                <path d="M11 3.5V7.5h4"/>
+                            </svg>
+                            <span>本地烧录</span>
+                            <span class="mode-badge">.fwpkg</span>
+                        </button>
+                    </div>
 
-                        <button type="button" id="local-button" class="source" aria-pressed="false" disabled>
-                            <span class="source-icon" aria-hidden="true">
-                                <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
-                                    <path d="M6 3.5h5.2L15 7.3v9.2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/>
-                                    <path d="M11 3.5V7.5h4"/>
-                                </svg>
-                            </span>
-                            <span class="source-copy">
-                                <strong>选择本地文件</strong>
-                                <small>点击或拖入 .fwpkg</small>
-                            </span>
-                        </button>
-                        <input type="file" id="local-file" accept=".fwpkg" hidden>
+                    <!-- Release Mode Panel (with Changelog) -->
+                    <div class="fw-panel" id="panel-release" role="tabpanel" aria-labelledby="mode-tab-release">
+                        <div class="release-card" id="release-card" data-available="false">
+                            <div class="release-head">
+                                <div class="release-meta">
+                                    <strong id="release-title">尚未发布正式发行版</strong>
+                                    <span id="release-description" class="release-sub">GitHub Release 发布后将自动同步官方固件与 SHA-256 校验值</span>
+                                </div>
+                                <a id="release-detail-link" class="inline-link" hidden target="_blank" rel="noopener noreferrer">
+                                    发布页
+                                    <svg viewBox="0 0 16 16" width="12" height="12" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M5 11 11 5M6.5 5H11v4.5"/>
+                                    </svg>
+                                </a>
+                            </div>
+
+                            <div class="changelog-box" aria-label="发行版更新日志">
+                                <div class="changelog-head">
+                                    <span>更新日志</span>
+                                    <span id="changelog-date" class="changelog-date">待首个正式版本发布</span>
+                                </div>
+                                <div id="changelog-body" class="changelog-body">
+                                    <p class="changelog-empty">当前仓库尚未发布正式 Release。首个正式版本发布后，GitHub Pages 会自动抓取发行版固件包与对应的版本更新日志展示于此。</p>
+                                </div>
+                            </div>
+
+                            <div class="release-actions">
+                                <button type="button" id="release-button" class="source-action" aria-pressed="false" disabled>
+                                    <svg viewBox="0 0 20 20" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M10 3.5v8.5m0 0-3.2-3.2M10 12l3.2-3.2M4 15.5h12"/>
+                                    </svg>
+                                    <span id="release-button-label">暂无可下载发行版</span>
+                                </button>
+                                <button type="button" id="switch-local-btn" class="ghost-action">改用本地固件 →</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- Local Mode Panel -->
+                    <div class="fw-panel" id="panel-local" role="tabpanel" aria-labelledby="mode-tab-local" hidden>
+                        <div class="sources" id="drop-zone">
+                            <button type="button" id="local-button" class="source" aria-pressed="false" disabled>
+                                <span class="source-icon" aria-hidden="true">
+                                    <svg viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                                        <path d="M6 3.5h5.2L15 7.3v9.2a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1v-12a1 1 0 0 1 1-1z"/>
+                                        <path d="M11 3.5V7.5h4"/>
+                                    </svg>
+                                </span>
+                                <span class="source-copy">
+                                    <strong>选择本地固件包</strong>
+                                    <small>点击选取，或直接将 .fwpkg 拖入页面</small>
+                                </span>
+                            </button>
+                            <input type="file" id="local-file" accept=".fwpkg" hidden>
+                        </div>
                     </div>
 
                     <div id="firmware-manifest" class="manifest" role="status" hidden>
@@ -390,7 +437,7 @@
                     <h3>协议与环境说明</h3>
                     <span class="spec-badge">本地离线处理</span>
                 </div>
-                <p>115200 握手加载 LoaderBoot 后自动探测最高 <code>2 Mbps</code> 写入，所有串口与固件数据均在本地完成。仅适用于已有兼容启动分区的 E528H-WS63，空片或整片擦除需先用官方 BurnTool 恢复完整包。</p>
+                <p>115200 握手后采用 8 KiB YMODEM 写入；Windows 浏览器切速重开串口会触发 CH330N RTS 复位并回退 115.2 kbps，本机运行 <code>python tools/serve_web_flasher.py</code> 可在保持串口打开下跑满 <code>2 Mbps</code>（约 17 秒）。空片或整片擦除需先用官方 BurnTool 恢复引导分区。</p>
             </div>
         </footer>
     </main>

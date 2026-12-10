@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import {FIRMWARE_NAME, MAX_PACKAGE_SIZE, flashFirmware, parseFirmware} from "./flash.mjs?v=3";
+import {FIRMWARE_NAME, MAX_PACKAGE_SIZE, flashFirmware, parseFirmware} from "./flash.mjs?v=4";
 import {LocalSerialPort, discoverLocalSerial} from "./local-serial.mjs?v=3";
+import {Board3DViewer} from "./viewer3d.mjs?v=1";
 
-const releaseButton = document.getElementById("release-button");
+// Firmware Mode & Release Panel elements
+const modeTabRelease = document.getElementById("mode-tab-release");
+const modeTabLocal = document.getElementById("mode-tab-local");
+const panelRelease = document.getElementById("panel-release");
+const panelLocal = document.getElementById("panel-local");
+const releaseModeBadge = document.getElementById("release-mode-badge");
+const releaseCard = document.getElementById("release-card");
+const releaseTitle = document.getElementById("release-title");
 const releaseDescription = document.getElementById("release-description");
+const releaseDetailLink = document.getElementById("release-detail-link");
+const changelogDate = document.getElementById("changelog-date");
+const changelogBody = document.getElementById("changelog-body");
+const releaseButton = document.getElementById("release-button");
+const releaseButtonLabel = document.getElementById("release-button-label");
+const switchLocalBtn = document.getElementById("switch-local-btn");
 const localButton = document.getElementById("local-button");
 const localFile = document.getElementById("local-file");
+
+// Flasher Console elements
 const localPortSelect = document.getElementById("local-port");
 const localPortLabel = document.getElementById("local-port-label");
 const flashButton = document.getElementById("flash-button");
@@ -47,10 +63,9 @@ const heroRig = document.getElementById("hero-rig");
 const enterSpinHint = document.getElementById("enter-spin-hint");
 const turntableStage = document.getElementById("turntable-stage");
 const orbitCanvas = document.getElementById("orbit-canvas");
-const orbitCtx = orbitCanvas.getContext("2d");
+const orbitStatus = document.getElementById("orbit-status");
 const turntableAngle = document.getElementById("turntable-angle");
 const resetOrbitBtn = document.getElementById("reset-orbit-btn");
-const autoSpinBtn = document.getElementById("auto-spin-btn");
 const ledModeButtons = Array.from(document.querySelectorAll(".led-pill"));
 const ledRhythmButtons = Array.from(document.querySelectorAll(".rhythm-btn"));
 const ledStatusCaption = document.getElementById("led-status-caption");
@@ -67,7 +82,10 @@ const flashStatuses = {
     baud: ["正在探测高速波特率", "尝试切换至最高 2.0 Mbps 传输速率。"],
     "baud-retry": ["正在降档适配波特率", "重新协商稳定速率后继续写入。"],
     prepare: ["正在擦除应用分区", "准备写入 0x230000 应用分区，请勿断开 USB。"],
-    "prepare-after-reset": ["正在以基础速率准备分区", "重开串口触发复位，已自动重载 LoaderBoot。"],
+    "prepare-after-reset": [
+        "已自动回退 115.2 kbps 准备分区",
+        "Windows 浏览器重开串口触发了 CH330N 复位。如需 2 Mbps 极速烧录，请使用本机串口桥 serve_web_flasher.py。",
+    ],
     app: ["正在写入 Near-DAP 固件", "高速 YMODEM 传输中，请保持 USB 连接。"],
     verify: ["正在校验并提交写入", "等待 WS63 确认 Flash CRC 并重启。"],
 };
@@ -87,31 +105,19 @@ const rhythmDescriptions = {
     fast: "4 Hz · 高速流呼吸",
 };
 
-const ORBIT_PITCHES = [-72, -48, -24, 0, 24, 48, 72];
-const ORBIT_YAW_STEPS = 24;
-const ORBIT_COLS = 6;
-const ORBIT_CELL = 380;
-const ORBIT_DEFAULT_YAW = 2;
-const ORBIT_DEFAULT_PITCH = 2;
-
 let release;
 let selection;
 let busy = false;
 let cancelWait;
 let localSerial;
+let fwMode = "release";
+let userPickedFwMode = false;
 let currentView = "hero";
 let userLedMode = "sle";
 let userLedRhythm = "steady";
 let hardwareLedOverride = null;
 let previewRst = false;
 let focusPin = "";
-
-// 2D Spherical Orbit state (Yaw 0..23 x Pitch 0..6)
-const orbitRings = new Array(ORBIT_PITCHES.length).fill(null);
-let orbitPreloading = false;
-let orbitYaw = ORBIT_DEFAULT_YAW;
-let orbitPitch = ORBIT_DEFAULT_PITCH;
-let autoSpinTimer = null;
 let dragDepth = 0;
 
 function formatBytes(bytes) {
@@ -125,14 +131,104 @@ function formatBaud(rate) {
     return `${(rate / 1000).toFixed(1)} kbps`;
 }
 
+function formatDate(iso) {
+    if (typeof iso !== "string") return "";
+    const parsed = new Date(iso);
+    if (Number.isNaN(parsed.getTime())) return "";
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, "0");
+    const d = String(parsed.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+}
+
 /* ==========================================================================
-   HARDWARE STAGE: VIEWS, LED SIMULATOR, PARALLAX, 360° TURNTABLE, PIN FOCUS
+   SAFE RELEASE CHANGELOG RENDERER (Pure DOM nodes, zero innerHTML)
    ========================================================================== */
+
+function renderChangelog(notes) {
+    changelogBody.textContent = "";
+    const text = typeof notes === "string" ? notes.trim() : "";
+    if (!text) {
+        const empty = document.createElement("p");
+        empty.className = "changelog-empty";
+        empty.textContent = release
+            ? "此发行版未附带详细更新日志，可点击右上角「发布页」前往 GitHub 查看。"
+            : "当前仓库尚未发布正式 Release。首个正式版本发布后，GitHub Pages 会自动抓取发行版固件包与对应的版本更新日志展示于此。";
+        changelogBody.append(empty);
+        return;
+    }
+
+    let list = null;
+    for (const rawLine of text.split(/\r?\n/)) {
+        const line = rawLine.trim();
+        if (!line) {
+            list = null;
+            continue;
+        }
+        const heading = line.match(/^#{1,4}\s+(.+)$/);
+        if (heading) {
+            list = null;
+            const h = document.createElement("h4");
+            h.textContent = heading[1];
+            changelogBody.append(h);
+            continue;
+        }
+        const bullet = line.match(/^[-*•]\s+(.+)$/);
+        if (bullet) {
+            if (!list) {
+                list = document.createElement("ul");
+                changelogBody.append(list);
+            }
+            const li = document.createElement("li");
+            li.textContent = bullet[1];
+            list.append(li);
+            continue;
+        }
+        list = null;
+        const p = document.createElement("p");
+        p.textContent = line;
+        changelogBody.append(p);
+    }
+}
+
+/* ==========================================================================
+   FIRMWARE MODE TABS (RELEASE / LOCAL)
+   ========================================================================== */
+
+function setFwMode(mode, {byUser = false} = {}) {
+    if (mode !== "release" && mode !== "local") return;
+    if (byUser) userPickedFwMode = true;
+    fwMode = mode;
+    modeTabRelease.setAttribute("aria-selected", String(mode === "release"));
+    modeTabLocal.setAttribute("aria-selected", String(mode === "local"));
+    panelRelease.hidden = mode !== "release";
+    panelLocal.hidden = mode !== "local";
+}
+
+modeTabRelease.addEventListener("click", () => setFwMode("release", {byUser: true}));
+modeTabLocal.addEventListener("click", () => setFwMode("local", {byUser: true}));
+switchLocalBtn.addEventListener("click", () => setFwMode("local", {byUser: true}));
+
+/* ==========================================================================
+   STEPLESS REAL-TIME WEBGL2 3D VIEWER & STAGE CONTROLS
+   ========================================================================== */
+
+const viewer3d = new Board3DViewer(orbitCanvas, {
+    onAngleChange(yawDeg, pitchDeg) {
+        const sign = pitchDeg > 0 ? "+" : "";
+        turntableAngle.textContent = `${String(yawDeg).padStart(3, "0")}° · ${sign}${pitchDeg}°`;
+    },
+    onStatus(message) {
+        orbitStatus.textContent = message;
+        orbitStatus.hidden = !message;
+    },
+});
 
 function applyLedVisual() {
     const active = hardwareLedOverride ?? {mode: userLedMode, rhythm: userLedRhythm};
     stageCanvas.dataset.led = active.mode;
     stageCanvas.dataset.rhythm = active.rhythm;
+    viewer3d.setLed(active.mode, active.rhythm);
 
     if (hardwareLedOverride) {
         ledStatusCaption.textContent = hardwareLedOverride.caption;
@@ -154,89 +250,8 @@ function setLedOverride(override) {
     applyLedVisual();
 }
 
-function loadOrbitRing(pitchIdx) {
-    if (orbitRings[pitchIdx]) return;
-    const img = new Image();
-    img.decoding = "async";
-    img.onload = () => {
-        if (currentView === "spin") drawOrbitFrame();
-    };
-    img.src = `./images/orbit-${pitchIdx}.webp`;
-    orbitRings[pitchIdx] = img;
-}
-
-function ensureOrbitLoaded() {
-    if (orbitPreloading) return;
-    orbitPreloading = true;
-    // Load the active elevation ring first, then expand outward so vertical drag is instant.
-    const order = [orbitPitch];
-    for (let d = 1; d < ORBIT_PITCHES.length; d++) {
-        if (orbitPitch - d >= 0) order.push(orbitPitch - d);
-        if (orbitPitch + d < ORBIT_PITCHES.length) order.push(orbitPitch + d);
-    }
-    for (const idx of order) loadOrbitRing(idx);
-}
-
-function findLoadedRing(preferred) {
-    const exact = orbitRings[preferred];
-    if (exact?.complete && exact.naturalWidth > 0) return exact;
-    for (let d = 1; d < ORBIT_PITCHES.length; d++) {
-        const down = orbitRings[preferred - d];
-        if (down?.complete && down.naturalWidth > 0) return down;
-        const up = orbitRings[preferred + d];
-        if (up?.complete && up.naturalWidth > 0) return up;
-    }
-    return null;
-}
-
-function drawOrbitFrame() {
-    const yawDeg = (orbitYaw * (360 / ORBIT_YAW_STEPS)) % 360;
-    const pitchDeg = ORBIT_PITCHES[orbitPitch];
-    const sign = pitchDeg > 0 ? "+" : "";
-    turntableAngle.textContent = `${String(Math.round(yawDeg)).padStart(3, "0")}° · ${sign}${pitchDeg}°`;
-    const img = findLoadedRing(orbitPitch);
-    if (!img || !orbitCtx) return;
-    const sx = (orbitYaw % ORBIT_COLS) * ORBIT_CELL;
-    const sy = Math.floor(orbitYaw / ORBIT_COLS) * ORBIT_CELL;
-    orbitCtx.clearRect(0, 0, orbitCanvas.width, orbitCanvas.height);
-    orbitCtx.imageSmoothingEnabled = true;
-    orbitCtx.imageSmoothingQuality = "high";
-    orbitCtx.drawImage(img, sx, sy, ORBIT_CELL, ORBIT_CELL, 0, 0, orbitCanvas.width, orbitCanvas.height);
-}
-
-function setOrbitAngles(yaw, pitch) {
-    orbitYaw = ((Math.round(yaw) % ORBIT_YAW_STEPS) + ORBIT_YAW_STEPS) % ORBIT_YAW_STEPS;
-    orbitPitch = Math.max(0, Math.min(ORBIT_PITCHES.length - 1, Math.round(pitch)));
-    drawOrbitFrame();
-}
-
-function stopAutoSpin() {
-    if (autoSpinTimer) {
-        clearInterval(autoSpinTimer);
-        autoSpinTimer = null;
-    }
-    autoSpinBtn.setAttribute("aria-pressed", "false");
-    autoSpinBtn.textContent = "自动旋转";
-}
-
-function toggleAutoSpin() {
-    if (autoSpinTimer) {
-        stopAutoSpin();
-        return;
-    }
-    ensureOrbitLoaded();
-    autoSpinBtn.setAttribute("aria-pressed", "true");
-    autoSpinBtn.textContent = "暂停旋转";
-    autoSpinTimer = setInterval(() => setOrbitAngles(orbitYaw + 1, orbitPitch), 120);
-}
-
 function setView(view) {
     if (!viewLayers[view]) return;
-    if (view !== "spin") stopAutoSpin();
-    if (view === "spin") {
-        ensureOrbitLoaded();
-        drawOrbitFrame();
-    }
     currentView = view;
     stageCanvas.dataset.view = view;
     for (const [key, layer] of Object.entries(viewLayers)) {
@@ -244,6 +259,11 @@ function setView(view) {
     }
     for (const tab of viewTabs) {
         tab.setAttribute("aria-selected", String(tab.dataset.view === view));
+    }
+    if (view === "spin") {
+        viewer3d.start();
+    } else {
+        viewer3d.stop();
     }
     if (view !== "front") clearFocusPin();
 }
@@ -264,14 +284,11 @@ function clearFocusPin() {
     setFocusPin("");
 }
 
-// View tabs
 for (const tab of viewTabs) {
     tab.addEventListener("click", () => setView(tab.dataset.view));
 }
 
-enterSpinHint.addEventListener("click", () => {
-    setView("spin");
-});
+enterSpinHint.addEventListener("click", () => setView("spin"));
 
 function syncResetVisual() {
     const active = status.dataset.state === "reset" || previewRst;
@@ -289,16 +306,14 @@ previewRstBtn.addEventListener("mouseenter", () => {
     if (status.dataset.state !== "reset") stageCanvas.dataset.reset = "true";
 });
 
-previewRstBtn.addEventListener("mouseleave", () => {
-    syncResetVisual();
-});
+previewRstBtn.addEventListener("mouseleave", () => syncResetVisual());
 
-// LED Mode Inspector buttons
+// LED Mode Inspector buttons (work live in Hero, Front, AND real-time WebGL2 360°!)
 for (const btn of ledModeButtons) {
     btn.addEventListener("click", () => {
         userLedMode = btn.dataset.ledMode;
         if (!busy) hardwareLedOverride = null;
-        if (currentView === "back" || currentView === "spin") setView("hero");
+        if (currentView === "back") setView("hero");
         applyLedVisual();
     });
 }
@@ -307,7 +322,7 @@ for (const btn of ledRhythmButtons) {
     btn.addEventListener("click", () => {
         userLedRhythm = btn.dataset.ledRhythm;
         if (!busy) hardwareLedOverride = null;
-        if (currentView === "back" || currentView === "spin") setView("hero");
+        if (currentView === "back") setView("hero");
         applyLedVisual();
     });
 }
@@ -325,7 +340,6 @@ for (const chip of pinChips) {
     });
     chip.addEventListener("mouseleave", () => {
         if (currentView === "front" && !chip.matches("[aria-pressed='true']")) {
-            // Keep click-selected pin or clear hover focus
             const pressed = pinChips.find((c) => c.getAttribute("aria-pressed") === "true");
             setFocusPin(pressed ? pressed.dataset.inspectPin : "");
         }
@@ -338,19 +352,17 @@ jumpPinoutBtn.addEventListener("click", () => {
     document.getElementById("board-guide").scrollIntoView({behavior: reducedMotion ? "auto" : "smooth", block: "nearest"});
 });
 
-// Subtle 3D tilt parallax + seamless drag in any direction into 360° 3D orbit
+// Subtle 3D tilt parallax on Hero + seamless drag into real-time WebGL2 3D mode
 let heroDrag = null;
 heroRig.addEventListener("pointerdown", (event) => {
     if (event.button !== 0 && event.pointerType === "mouse") return;
     heroDrag = {x: event.clientX, y: event.clientY, pointerId: event.pointerId};
-    ensureOrbitLoaded();
+    viewer3d.load();
 });
 
 heroRig.addEventListener("pointermove", (event) => {
     if (heroDrag && event.pointerId === heroDrag.pointerId) {
-        const dx = event.clientX - heroDrag.x;
-        const dy = event.clientY - heroDrag.y;
-        if (Math.hypot(dx, dy) > 18) {
+        if (Math.hypot(event.clientX - heroDrag.x, event.clientY - heroDrag.y) > 16) {
             const startX = event.clientX;
             const startY = event.clientY;
             heroDrag = null;
@@ -381,15 +393,15 @@ heroRig.addEventListener("pointerup", () => { heroDrag = null; });
 heroRig.addEventListener("pointercancel", resetHeroTilt);
 heroRig.addEventListener("pointerleave", resetHeroTilt);
 
-// 2D Spherical 3D Orbit pointer & keyboard interaction (Yaw + Pitch)
+// Stepless 3D Orbit pointer, wheel zoom & keyboard interaction
 let orbitDrag = null;
 function startOrbitDrag(clientX, clientY, pointerId) {
-    stopAutoSpin();
-    orbitDrag = {startX: clientX, startY: clientY, startYaw: orbitYaw, startPitch: orbitPitch, pointerId};
+    orbitDrag = {lastX: clientX, lastY: clientY, pointerId};
+    viewer3d.setDragging(true);
     try {
         turntableStage.setPointerCapture(pointerId);
     } catch {
-        // Synthetic or cross-element pointer capture is optional.
+        // Optional when transitioning from Hero drag.
     }
 }
 
@@ -401,55 +413,52 @@ turntableStage.addEventListener("pointerdown", (event) => {
 
 turntableStage.addEventListener("pointermove", (event) => {
     if (!orbitDrag || event.pointerId !== orbitDrag.pointerId) return;
-    // Dragging right rotates board right (camera yaw decreases); dragging down tilts top toward viewer (pitch increases).
-    const deltaYaw = -Math.round((event.clientX - orbitDrag.startX) / 16);
-    const deltaPitch = Math.round((event.clientY - orbitDrag.startY) / 34);
-    setOrbitAngles(orbitDrag.startYaw + deltaYaw, orbitDrag.startPitch + deltaPitch);
+    const dx = event.clientX - orbitDrag.lastX;
+    const dy = event.clientY - orbitDrag.lastY;
+    orbitDrag.lastX = event.clientX;
+    orbitDrag.lastY = event.clientY;
+    // Stepless continuous rotation: dragging right turns board right, dragging down tilts top toward viewer.
+    viewer3d.rotateBy(-dx * 0.55, dy * 0.45);
 });
 
 function endOrbitDrag(event) {
     if (!orbitDrag || event.pointerId !== orbitDrag.pointerId) return;
     orbitDrag = null;
+    viewer3d.setDragging(false);
 }
 
 turntableStage.addEventListener("pointerup", endOrbitDrag);
 turntableStage.addEventListener("pointercancel", endOrbitDrag);
+
+turntableStage.addEventListener("wheel", (event) => {
+    event.preventDefault();
+    viewer3d.zoomBy(event.deltaY * 0.06);
+}, {passive: false});
+
 turntableStage.addEventListener("keydown", (event) => {
     if (event.key === "ArrowRight") {
         event.preventDefault();
-        stopAutoSpin();
-        setOrbitAngles(orbitYaw - 1, orbitPitch);
+        viewer3d.rotateBy(-6, 0);
     } else if (event.key === "ArrowLeft") {
         event.preventDefault();
-        stopAutoSpin();
-        setOrbitAngles(orbitYaw + 1, orbitPitch);
+        viewer3d.rotateBy(6, 0);
     } else if (event.key === "ArrowUp") {
         event.preventDefault();
-        stopAutoSpin();
-        setOrbitAngles(orbitYaw, orbitPitch - 1);
+        viewer3d.rotateBy(0, -6);
     } else if (event.key === "ArrowDown") {
         event.preventDefault();
-        stopAutoSpin();
-        setOrbitAngles(orbitYaw, orbitPitch + 1);
+        viewer3d.rotateBy(0, 6);
     } else if (event.key === "Home") {
         event.preventDefault();
-        stopAutoSpin();
-        setOrbitAngles(ORBIT_DEFAULT_YAW, ORBIT_DEFAULT_PITCH);
+        viewer3d.reset();
     }
 });
 
-resetOrbitBtn.addEventListener("click", () => {
-    stopAutoSpin();
-    setOrbitAngles(ORBIT_DEFAULT_YAW, ORBIT_DEFAULT_PITCH);
-});
-
-autoSpinBtn.addEventListener("click", toggleAutoSpin);
+resetOrbitBtn.addEventListener("click", () => viewer3d.reset());
 
 /* ==========================================================================
    PIPELINE, STATUS, AND PROGRESS UI
    ========================================================================== */
-
-const pipelineOrder = ["connect", "loader", "baud", "app", "verify"];
 
 function stageToPipeIndex(stage) {
     switch (stage) {
@@ -495,13 +504,18 @@ function setPipelineState(activeStage, mode = "active") {
     });
 }
 
-function setBaudBadge(rate) {
+function setBaudBadge(rate, fallback = false) {
     if (!rate) {
         baudPill.hidden = true;
+        delete baudPill.dataset.fallback;
         return;
     }
-    const label = formatBaud(rate);
-    baudPill.textContent = label;
+    baudPill.textContent = fallback ? `${formatBaud(rate)} · 复位回退` : formatBaud(rate);
+    if (fallback) {
+        baudPill.dataset.fallback = "true";
+    } else {
+        delete baudPill.dataset.fallback;
+    }
     baudPill.hidden = false;
 }
 
@@ -542,6 +556,13 @@ function updateButtons() {
     flashButton.disabled = busy || !selection || !(localSerial ? localPortSelect.value : browserSerial);
     releaseButton.setAttribute("aria-pressed", String(selection?.source === "release"));
     localButton.setAttribute("aria-pressed", String(selection?.source === "local"));
+    if (release) {
+        releaseButtonLabel.textContent = selection?.source === "release"
+            ? `已载入 ${release.tag}`
+            : `下载并载入 ${release.tag}`;
+    } else {
+        releaseButtonLabel.textContent = "暂无可下载发行版";
+    }
 }
 
 /* ==========================================================================
@@ -559,6 +580,7 @@ async function setupSerial() {
         transportText.textContent = localSerial.ports.length === 1
             ? `本机串口桥 · ${localSerial.ports[0]}`
             : `本机串口桥 · ${localSerial.ports.length} 个串口`;
+        if (!userPickedFwMode && !release) setFwMode("local");
     } else if (browserSerial) {
         transportPill.dataset.mode = "webserial";
         transportText.textContent = "Web Serial 就绪";
@@ -579,21 +601,45 @@ async function readReleaseInfo() {
         const response = await fetch("./release.json", {cache: "no-store", signal: AbortSignal.timeout(6000)});
         if (!response.ok) throw new Error("Release metadata unavailable");
         const {repository, firmware} = await response.json();
+        let repoUrl = "";
         if (typeof repository === "string" && /^[\w.-]+\/[\w.-]+$/.test(repository)) {
+            repoUrl = `https://github.com/${repository}`;
             const repoLink = document.getElementById("repository-link");
             const releasesLink = document.getElementById("releases-link");
-            repoLink.href = `https://github.com/${repository}`;
-            releasesLink.href = `${repoLink.href}/releases`;
+            repoLink.href = repoUrl;
+            releasesLink.href = `${repoUrl}/releases`;
             repoLink.hidden = false;
             releasesLink.hidden = false;
         }
         if (typeof firmware?.tag === "string" && /^[a-f\d]{64}$/.test(firmware.sha256)) {
             release = firmware;
-            releaseDescription.textContent = `${release.tag} · SHA-256`;
-            releaseButton.hidden = false;
+            releaseCard.dataset.available = "true";
+            releaseModeBadge.textContent = release.tag;
+            releaseModeBadge.dataset.state = "ready";
+            releaseTitle.textContent = (typeof release.name === "string" && release.name.trim())
+                ? release.name.trim()
+                : `Near-DAP ${release.tag}`;
+            const parts = [release.tag];
+            if (typeof release.size === "number" && release.size > 0) parts.push(formatBytes(release.size));
+            parts.push("SHA-256 校验");
+            releaseDescription.textContent = parts.join(" · ");
+            const dateStr = formatDate(release.publishedAt);
+            changelogDate.textContent = dateStr ? `发布于 ${dateStr}` : release.tag;
+            const detailUrl = typeof release.url === "string" && release.url.startsWith("https://github.com/")
+                ? release.url
+                : (repoUrl ? `${repoUrl}/releases/tag/${encodeURIComponent(release.tag)}` : "");
+            if (detailUrl) {
+                releaseDetailLink.href = detailUrl;
+                releaseDetailLink.hidden = false;
+            }
+            switchLocalBtn.hidden = true;
+            renderChangelog(release.notes);
+            if (!userPickedFwMode) setFwMode("release");
+        } else {
+            renderChangelog("");
         }
     } catch {
-        // Local file selection remains available even without release metadata.
+        renderChangelog("");
     }
     updateButtons();
 }
@@ -611,7 +657,7 @@ async function chooseFirmware(source, name, readBytes) {
     setBaudBadge(0);
     setPipelineState("idle");
     setProgress(0, "烧录进度");
-    showStatus("active", "正在读取并校验固件");
+    showStatus("active", source === "release" ? "正在下载并校验发行版" : "正在读取并校验固件");
     updateButtons();
     try {
         const buffer = await readBytes();
@@ -634,6 +680,7 @@ async function chooseFirmware(source, name, readBytes) {
 
 function handleLocalFile(file) {
     if (!file || busy) return;
+    setFwMode("local", {byUser: true});
     chooseFirmware("local", file.name, async () => {
         if (file.size > MAX_PACKAGE_SIZE) throw new Error("文件大小超出 WS63 应用包限制。");
         return file.arrayBuffer();
@@ -641,17 +688,18 @@ function handleLocalFile(file) {
 }
 
 releaseButton.addEventListener("click", () => {
-    chooseFirmware("release", FIRMWARE_NAME, async () => {
+    if (!release) return;
+    chooseFirmware("release", `${FIRMWARE_NAME} (${release.tag})`, async () => {
         const response = await fetch(`./firmware/${FIRMWARE_NAME}?sha256=${release.sha256}`, {
             cache: "no-store",
             signal: AbortSignal.timeout(20_000),
         });
-        if (!response.ok) throw new Error("发布版下载失败。请稍后重试，或选择本地固件。");
+        if (!response.ok) throw new Error("发行版下载失败。请稍后重试，或切换本地烧录。");
         const buffer = await response.arrayBuffer();
-        if (buffer.byteLength > MAX_PACKAGE_SIZE) throw new Error("发布版固件大小超出 WS63 应用包限制。");
+        if (buffer.byteLength > MAX_PACKAGE_SIZE) throw new Error("发行版固件大小超出 WS63 应用包限制。");
         const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", buffer));
         const hex = Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-        if (hex !== release.sha256) throw new Error("发布版 SHA-256 校验失败，请稍后重试。");
+        if (hex !== release.sha256) throw new Error("发行版 SHA-256 校验失败，请稍后重试。");
         return buffer;
     });
 });
@@ -663,7 +711,6 @@ localFile.addEventListener("change", () => {
     handleLocalFile(file);
 });
 
-// Full-page drag-and-drop support for .fwpkg files
 window.addEventListener("dragenter", (event) => {
     if (busy || !event.dataTransfer?.types?.includes("Files")) return;
     event.preventDefault();
@@ -707,6 +754,7 @@ flashButton.addEventListener("click", async () => {
     let port;
     let currentStage;
     let resetTimer;
+    let fellBackAfterReset = false;
 
     const showResetPrompt = () => {
         setPipelineState("reset", "reset");
@@ -722,11 +770,12 @@ flashButton.addEventListener("click", async () => {
         setBaudBadge(115200);
         setLedOverride({mode: "sle", rhythm: "slow", caption: "串口已打开 · 正在与 WS63 握手"});
 
-        const {needsReset, baudRate} = await flashFirmware(port, selection.firmware, {
+        const {needsReset, baudRate, reopenReset} = await flashFirmware(port, selection.firmware, {
             signal: controller.signal,
             onProgress(stage, fraction, rate, detailStage = stage) {
+                if (detailStage === "prepare-after-reset") fellBackAfterReset = true;
                 if (rate) {
-                    setBaudBadge(rate);
+                    setBaudBadge(rate, fellBackAfterReset);
                     stageReadout.textContent = `${formatBaud(rate)} · 烧录中`;
                 }
                 if (currentStage !== detailStage) {
@@ -737,7 +786,12 @@ flashButton.addEventListener("click", async () => {
                     if (detailStage === "reset") {
                         showResetPrompt();
                     } else {
-                        const copy = flashStatuses[detailStage] ?? flashStatuses[stage] ?? flashStatuses.loader;
+                        const copy = (stage === "app" && fellBackAfterReset)
+                            ? [
+                                "正在以 115.2 kbps 写入固件",
+                                "Windows 浏览器切速重开串口会触发 CH330N RTS 复位，已自动回退基础速率稳定写入；运行 serve_web_flasher.py 可跑满 2 Mbps。",
+                            ]
+                            : (flashStatuses[detailStage] ?? flashStatuses[stage] ?? flashStatuses.loader);
                         setPipelineState(detailStage, "active");
                         showStatus("active", ...copy);
                         if (detailStage === "auto-reset") {
@@ -762,7 +816,7 @@ flashButton.addEventListener("click", async () => {
         });
 
         setProgress(100, `烧录完成${baudRate ? ` · ${formatBaud(baudRate)}` : ""}`);
-        if (baudRate) setBaudBadge(baudRate);
+        if (baudRate) setBaudBadge(baudRate, reopenReset);
         if (needsReset) {
             setPipelineState("verify", "reset");
             setLedOverride({mode: "uart", rhythm: "slow", caption: "烧录完成 · 请按一下 RST 启动新固件"});
@@ -801,7 +855,6 @@ cancelButton.addEventListener("click", () => cancelWait?.abort());
 localPortSelect.addEventListener("change", updateButtons);
 
 applyLedVisual();
-setOrbitAngles(ORBIT_DEFAULT_YAW, ORBIT_DEFAULT_PITCH);
 updateButtons();
 setupSerial();
 readReleaseInfo();

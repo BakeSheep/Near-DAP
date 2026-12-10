@@ -162,6 +162,36 @@ function Invoke-IdentifyCommand([System.IO.Ports.SerialPort]$Serial, [int]$Durat
     return $false
 }
 
+function Invoke-VersionCommand([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs = 800) {
+    $Serial.Write("AT+E5VER?`r`n")
+    $deadline = [Diagnostics.Stopwatch]::StartNew()
+    while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
+        try {
+            $line = $Serial.ReadLine().Trim()
+        } catch [TimeoutException] {
+            continue
+        }
+        if ($line -match '^\+E5VER:([^,]+),(\d+),(\d+),(\d+),([A-Z]+),(-?\d+),([0-9A-Fa-f]+)(?:,([A-Z]+),(-?\d+),([^\s,]+))?$') {
+            return [PSCustomObject]@{
+                FwVersion     = $Matches[1]
+                ProtoVer      = [int]$Matches[2]
+                PacketSize    = [int]$Matches[3]
+                MaxStreamVars = [int]$Matches[4]
+                SwdOwner      = $Matches[5]
+                SleRssi       = [int]$Matches[6]
+                FeaturesHex   = $Matches[7].ToUpperInvariant()
+                WifiState     = if ($Matches[8]) { $Matches[8] } else { '' }
+                WifiRssi      = if ($Matches[9]) { [int]$Matches[9] } else { 0 }
+                GitSha        = if ($Matches[10]) { $Matches[10] } else { '' }
+            }
+        }
+        if ($line -eq 'ERROR') {
+            return $null
+        }
+    }
+    return $null
+}
+
 function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [string]$ExpectedPeer = '', [int]$WaitMs = 6000) {
     $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
     if ($null -eq $status) {
@@ -392,6 +422,14 @@ try {
             throw "$Port did not reply to $($cmdMap[$RoleAction]). Make sure the unified Near-DAP firmware is flashed."
         }
         Write-Host "Role: boot=$($res.BootMode) active=$($res.ActiveRole) link=$($res.LinkState) local=$($res.LocalMac) peer=$($res.PeerMac)"
+        if ($RoleAction -eq 'Status') {
+            $verRes = Invoke-VersionCommand $serial 600
+            if ($null -ne $verRes) {
+                $shaPart = if ($verRes.GitSha) { " sha=$($verRes.GitSha)" } else { '' }
+                $wifiPart = if ($verRes.WifiState) { " wifi=$($verRes.WifiState)($($verRes.WifiRssi)dBm)" } else { '' }
+                Write-Host "Version: fw=$($verRes.FwVersion)$shaPart proto=$($verRes.ProtoVer) pkt=$($verRes.PacketSize)B max_vars=$($verRes.MaxStreamVars) owner=$($verRes.SwdOwner) sle_rssi=$($verRes.SleRssi)dBm feat=0x$($verRes.FeaturesHex)$wifiPart"
+            }
+        }
         if ($normalizedPeer) {
             $saveSuffix = if ($PeerSave) { ',SAVE' } else { '' }
             $peerCmd = "AT+E5PEER=$normalizedPeer$saveSuffix"

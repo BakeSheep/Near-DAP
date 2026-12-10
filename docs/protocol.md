@@ -16,7 +16,7 @@ This document summarizes the control and transport protocols implemented by the 
 | `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning, sorted by priority (`pinned-to-us > unpinned > pinned-to-other`) then RSSI (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
 | `AT+E5SCAN[=<MS>]` | Run an active multi-target SLE discovery scan without auto-connecting (`200..3000 ms`, default `1200 ms`, `1` = default), then restore the previous role and print sorted `+E5SCAN:` entries. Returns `ERROR` while an SLE stream or target session is active. |
 | `AT+E5ID[=<MS>]` | Flash the onboard WS2812 LED fast-pulsing white to locate the physical board (`0..10000 ms`, default `3000 ms`; `0` cancels). |
-| `AT+E5VER?` | Query firmware version and capabilities: `+E5VER:<FW_VER>,<PROTO_VER>,<PKT_SIZE>,<MAX_STREAM_VARS>,<SWD_OWNER>,<SLE_RSSI>,<FEATURES_HEX>` (e.g. `+E5VER:0.2.0,2,512,48,NONE,-31,003F`). |
+| `AT+E5VER?` | Query firmware version, capabilities, link RSSI, Wi-Fi summary, and build commit: `+E5VER:<FW_VER>,<PROTO_VER>,<PKT_SIZE>,<MAX_STREAM_VARS>,<SWD_OWNER>,<SLE_RSSI>,<FEATURES_HEX>,<WIFI_STATE>,<WIFI_RSSI>,<GIT_SHA>` (e.g. `+E5VER:0.2.0,2,512,48,NONE,-26,007F,OFF,0,1b1e152`). |
 | `AT+E5BIN[=<BAUD>]` | Upgrade UART0 to echo-free binary framing (`115200`, `460800`, `921600`, `1500000`, `2000000`; default `2000000` if omitted) |
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
 | `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>[,SAVE]` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>`. RAM-only by default; append `,SAVE` to persist into WS63 NV Key `0x5281` for auto-reconnect on boot. |
@@ -44,7 +44,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - **CRC**: `CRC-16/CCITT-FALSE` (poly `0x1021`, init `0xFFFF`), computed over `Type..Payload` (excluding `Magic` and `CRC`).
 - Request flag bit 0 on `DAP_WIRED` and `DAP_SLE` identifies the native Near-DAP backend for the fast activity indicator. Use zero for standard CMSIS-DAP clients. Older firmware ignores request flags. For replies this byte encodes the response status.
 - **Command Types (`Type`)**:
-  - `0x01` `PING` — returns 35-byte status payload (29-byte v2 base + 6-byte pinned peer MAC; older 29-byte firmware remains compatible).
+  - `0x01` `PING` — returns 53-byte status payload (29-byte v2 base + 6-byte pinned peer MAC + 8-byte v0.2 capability/RSSI block + 2-byte Wi-Fi state/RSSI + 8-byte build Git SHA; older 29/35/43-byte firmware remains compatible).
   - `0x02` `DAP_WIRED` — executes local SWD CMSIS-DAP command (up to 512 B).
   - `0x03` `DAP_SLE` — executes SLE-forwarded CMSIS-DAP command (up to 512 B, up to 6 in-flight).
   - `0x04` `SET_ROLE` — `[mode (0=AUTO,1=HOST,2=TARGET,3=UNPAIR), persist]`.
@@ -55,7 +55,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - `0x09` `STREAM_CTRL_WIRED` — executes an autonomous sampling control sub-command locally on the USB-attached WS63.
   - `0x0A` `STREAM_DATA` — asynchronous unidirectional stream batch pushed from WS63 to PC (payload `24..1360 B`, default `~1200 B`).
   - `0x0B` `STREAM_HOST_CTRL` — queries/resets Host WS63 SLE RX + UART TX stream counters (`op=0/2`) or toggles Host-only SLE sink benchmark mode (`op=1, sink_only=0/1`).
-  - `0x0C` `NEW_SESSION` — sends and echoes an 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
+  - `0x0C` `NEW_SESSION` — sends an 8-byte nonce plus an optional 9th `flags` byte (`bit0 = BIN_SESSION_FLAG_WIRED`: declares a USB-wired session and pauses `TARGET` SLE radio until session exit/role switch), and echoes the 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
   - `0x0D` `TRANSFER_ABORT` — sends a one-byte route (`0x02` wired or `0x03` SLE) with sequence `0`. The original transfer carries the result.
   - `0x0E` `SCAN` — `[]` or `[0]` reads the sorted SLE target scan cache; `[1]` or `[1, duration_ms(u16le)]` runs an active discovery scan (`200..3000 ms`, default `1200 ms`, returns `BUSY` if an SLE stream/session is active). Response: `[count(u8), active(u8), count * 18B entries]` where each entry is `[mac(6B), rssi(i8), peer_pinned(u8), pinned_mac(6B), age_ms(u32le)]`.
   - `0x0F` `IDENTIFY` — `[]` (default `3000 ms`) or `[duration_ms(u16le)]` (`0..10000 ms`; `0` cancels) flashes the WS2812 LED fast white to locate the board.
@@ -64,7 +64,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - **UART Self-Recovery**: If UART0 is in high-speed binary mode (`>115200` baud) and receives `4+` UART framing/break errors after at least `250 ms` without valid binary frames (for example, when a tool opens the port at 115200 AT after a crashed bridge), or receives ASCII `AT+E5` / `AT+RST` while quiet (`>=250 ms` since the last valid binary frame), firmware cleanly retires the binary session and falls back to `115200` AT mode automatically.
 - **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 25 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
 
-### 43-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC + 8B v0.2 extension)
+### 53-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC + 8B v0.2 extension + 2B Wi-Fi summary + 8B build Git SHA)
 
 | Offset | Type | Field |
 | --- | --- | --- |
@@ -86,7 +86,10 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 | 38 | `u8` | Optional (43B payload): max onboard streaming variables (`48`) |
 | 39 | `u8` | Optional (43B payload): current SWD port owner (`0=NONE`, `1=UART`, `2=SLE`, `3=WIFI`) |
 | 40 | `i8` | Optional (43B payload): live SLE link RSSI in dBm (`0` when disconnected/unknown) |
-| 41 | `u16le` | Optional (43B payload): feature bitmask (`bit0=nRESET`, `bit1=TIMESTAMP_CLOCK`, `bit2=ExecuteCommands`, `bit3=STREAM_MEM_OP`, `bit4=WIFI_SAVE_DISC`, `bit5=BIN_SELF_RECOVERY`) |
+| 41 | `u16le` | Optional (43B+ payload): feature bitmask (`bit0=nRESET`, `bit1=TIMESTAMP_CLOCK`, `bit2=ExecuteCommands`, `bit3=STREAM_MEM_OP`, `bit4=WIFI_SAVE_DISC`, `bit5=BIN_SELF_RECOVERY`, `bit6=WIRED_SESSION_PAUSE`) |
+| 43 | `u8` | Optional (45B+ payload): Wi-Fi state (`0=OFF`, `1=JOINING`, `2=DHCP`, `3=READY`, `4=RETRY`, `5=UNAVAILABLE`) |
+| 44 | `i8` | Optional (45B+ payload): live/cached Wi-Fi AP RSSI in dBm (`0` when disconnected/unavailable) |
+| 45 | `8B` | Optional (53B payload): NUL-padded ASCII build Git short SHA (e.g. `1b1e152`, or `unknown`) |
 
 ### CMSIS-DAP Capabilities & Hardware Pins
 
@@ -104,10 +107,10 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - **Mutual Peer Pinning & Multi-Board Resilience**:
   - When a `TARGET` is pinned (`AT+E5PEER=<HOST_MAC>[,SAVE]`), it appends an optional manufacturer-specific AD TLV (`0xFF`, length `8`: `0xE5, 0x28, <6B HOST_MAC>`) to its SLE advertisement so other hosts skip it at scan time, and also rejects any unauthorized incoming host connection in `connection_changed()`.
   - In `PEER=ANY` mode, a `HOST` immediately connects to any target explicitly pinned to the host's local MAC; otherwise it runs a short `250 ms` candidate selection window after hearing the first unpinned target and connects to the strongest RSSI board.
-  - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`2.5 s` connect / `3.5 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
+  - When a `HOST` initiates a connection, an active connect/handshake watchdog cancels stalled attempts (`1.5 s` connect / `2.0 s` handshake), places failing targets on a short `3 s` backoff in `ANY` mode, and resumes scanning so multi-host races cannot deadlock.
   - Restored NV bonds (`SLE_PAIR_PAIRED`) explicitly trigger `sle_pair_remote_device()` to re-enable link encryption before MTU exchange, and `auth_complete_cb` clears stale/mismatched keys automatically.
-  - While single-board Wi-Fi DAP is `READY`, or while a wired USB-UART DAP session holds the local SWD port, idle `TARGET` SLE advertising is paused so nearby unpinned SLE hosts cannot hijack the target board.
-- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, `2.0 s` (`0xC8`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
+  - While single-board Wi-Fi DAP is `READY`, while a wired USB-UART DAP session holds the local SWD port, or throughout an active wired binary session (`BIN_SESSION_FLAG_WIRED` / wired DAP traffic until exit or role switch), `TARGET` SLE radio is paused so nearby unpinned SLE hosts cannot hijack the target board between debug operations.
+- **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) connection interval, `1.5 s` (`0x96`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
 - **Air Frame**:
   - `[tag (u32le), dap_payload (1..512 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
     The two high bits of binary DAP tags are `10` for standard clients and `11` for the native backend. SLE targets echo the tag.

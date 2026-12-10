@@ -157,6 +157,8 @@ static volatile bool g_sta_assoc_failed;
 static volatile wifi_dap_reason_t g_last_reason;
 static volatile uint64_t g_alert_until_us;
 static volatile uint32_t g_denied_count;
+static volatile int8_t g_cached_wifi_rssi;
+static volatile uint64_t g_cached_wifi_rssi_us;
 static wifi_dap_config_t g_config;
 static volatile wifi_dap_state_t g_state;
 static ip4_addr_t g_address;
@@ -941,6 +943,8 @@ bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *pee
     g_last_reason = WIFI_REASON_NONE;
     g_alert_until_us = 0ULL;
     g_denied_count = 0U;
+    g_cached_wifi_rssi = 0;
+    g_cached_wifi_rssi_us = 0ULL;
     ip4_addr_set_zero(&g_address);
     osal_mutex_unlock(&g_wifi_mutex);
     if (wake) {
@@ -963,6 +967,8 @@ void e528h_dap_wifi_stop(void)
     g_last_reason = WIFI_REASON_NONE;
     g_alert_until_us = 0ULL;
     g_denied_count = 0U;
+    g_cached_wifi_rssi = 0;
+    g_cached_wifi_rssi_us = 0ULL;
     ip4_addr_set_zero(&g_config.peer);
     ip4_addr_set_zero(&g_address);
     osal_mutex_unlock(&g_wifi_mutex);
@@ -995,6 +1001,16 @@ void e528h_dap_wifi_report(void)
     if (state != WIFI_DAP_OFF && wifi_sta_get_ap_info(&link) == ERRCODE_SUCC && link.conn_state == WIFI_CONNECTED) {
         rssi = (int)link.rssi;
         channel = (int)link.channel_num;
+        uint64_t now = uapi_tcxo_get_us();
+        unsigned int irq = osal_irq_lock();
+        g_cached_wifi_rssi = (int8_t)link.rssi;
+        g_cached_wifi_rssi_us = now;
+        osal_irq_restore(irq);
+    } else if (state == WIFI_DAP_OFF) {
+        unsigned int irq = osal_irq_lock();
+        g_cached_wifi_rssi = 0;
+        g_cached_wifi_rssi_us = 0ULL;
+        osal_irq_restore(irq);
     }
     char address_string[IP4ADDR_STRLEN_MAX];
     char peer_string[IP4ADDR_STRLEN_MAX];
@@ -1008,6 +1024,46 @@ void e528h_dap_wifi_report(void)
                    (g_wifi_client_fd >= 0 && !g_wifi_client_closing) ? 1U : 0U,
                    (unsigned)g_denied_count, saved ? 1U : 0U);
     uapi_at_report(line);
+}
+
+void e528h_dap_wifi_get_summary(uint8_t *state_out, int8_t *rssi_out)
+{
+    uint8_t st_code = (uint8_t)E528H_WIFI_STATE_UNAVAILABLE;
+    int8_t rssi = 0;
+    if (g_wifi_ready) {
+        wifi_dap_state_t state = g_state;
+        st_code = (uint8_t)state;
+        if (state == WIFI_DAP_READY) {
+            uint64_t now = uapi_tcxo_get_us();
+            unsigned int irq = osal_irq_lock();
+            uint64_t last = g_cached_wifi_rssi_us;
+            int8_t cached = g_cached_wifi_rssi;
+            osal_irq_restore(irq);
+            if (e528h_dap_stream_running_sink() == E528H_DAP_NONE &&
+                (last == 0ULL || (now >= last && (now - last) >= 2000000ULL))) {
+                wifi_linked_info_stru link = {0};
+                if (wifi_sta_get_ap_info(&link) == ERRCODE_SUCC && link.conn_state == WIFI_CONNECTED) {
+                    cached = (int8_t)link.rssi;
+                    irq = osal_irq_lock();
+                    g_cached_wifi_rssi = cached;
+                    g_cached_wifi_rssi_us = now;
+                    osal_irq_restore(irq);
+                }
+            }
+            rssi = cached;
+        } else if (state == WIFI_DAP_OFF) {
+            unsigned int irq = osal_irq_lock();
+            g_cached_wifi_rssi = 0;
+            g_cached_wifi_rssi_us = 0ULL;
+            osal_irq_restore(irq);
+        }
+    }
+    if (state_out != NULL) {
+        *state_out = st_code;
+    }
+    if (rssi_out != NULL) {
+        *rssi_out = rssi;
+    }
 }
 
 bool e528h_dap_wifi_ready(void)

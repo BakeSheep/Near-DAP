@@ -37,9 +37,11 @@ from .constants import (
     BIN_HOST_CTRL_GET_STATS,
     BIN_HOST_CTRL_SET_SINK_ONLY,
     BIN_MAGIC,
+    BIN_SESSION_FLAG_WIRED,
     BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
     BIN_STATUS_OK,
+    BIN_STATUS_PARAM_ERR,
     BIN_STATUS_PAYLOAD_SIZE,
     BIN_STATUS_SLE_LINK,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
@@ -51,6 +53,7 @@ from .constants import (
     DEFAULT_HIGH_BAUD,
     DEFAULT_SLE_INTERVAL,
     DEFAULT_WIRED_HIGH_BAUD,
+    FW_FEAT_WIRED_SESSION_PAUSE,
     STREAM_BATCH_FLAG_DELTA_TS,
     STREAM_BATCH_FLAG_FINAL,
     STREAM_BATCH_HDR_SIZE,
@@ -1030,10 +1033,14 @@ class SerialDapBackend(DapBackend):
             self._binary_version = status_dict["proto_ver"]
             if self._binary_version >= 2:
                 nonce = os.urandom(8)
+                supports_wired_pause = bool((status_dict.get("features") or 0) & FW_FEAT_WIRED_SESSION_PAUSE)
+                session_payload = nonce + bytes([BIN_SESSION_FLAG_WIRED]) if (not self.wireless and supports_wired_pause) else nonce
                 for _ in range(3):
-                    res = self._bin_command_sync_init(BIN_CMD_NEW_SESSION, nonce, timeout_s=1.5)
+                    res = self._bin_command_sync_init(BIN_CMD_NEW_SESSION, session_payload, timeout_s=1.5)
                     if res == (BIN_STATUS_OK, nonce):
                         break
+                    if res is not None and res[0] == BIN_STATUS_PARAM_ERR and len(session_payload) > len(nonce):
+                        session_payload = nonce
                 else:
                     raise OSError("Near-DAP did not acknowledge the new binary session")
                 # Discard any partial frame preceding the acknowledged session boundary.
@@ -1096,14 +1103,23 @@ class SerialDapBackend(DapBackend):
                         if ok_i and st_i is not None:
                             status_dict = st_i
                     pipe_tag = f"pipe={self._packet_count}" if status_dict.get("pipelined") else "sync"
+                    fw_tag = ""
+                    if status_dict.get("fw_version"):
+                        sha_part = f"/{status_dict['git_sha']}" if status_dict.get("git_sha") else ""
+                        fw_tag = f", fw=v{status_dict['fw_version']}{sha_part}"
+                    rssi_tag = (
+                        f", rssi={status_dict['sle_rssi']}dBm"
+                        if status_dict.get("sle_rssi") is not None and status_dict["sle_rssi"] < 0
+                        else ""
+                    )
                     pin_tag = (
                         f", pin={status_dict['pinned_mac'] or 'YES'}" if status_dict.get("peer_pinned") else ""
                     )
                     print(
-                        f"[Near-DAP] Binary @ {status_dict['baudrate']} baud, pkt={status_dict['packet_size']}B ({pipe_tag}) | "
+                        f"[Near-DAP] Binary @ {status_dict['baudrate']} baud, pkt={status_dict['packet_size']}B ({pipe_tag}{fw_tag}) | "
                         f"SLE READY: {status_dict['local_mac']} <-> {status_dict['peer_mac']} "
                         f"(PHY={status_dict['tx_phy']}, MCS={status_dict['mcs']}, "
-                        f"MTU={status_dict['mtu_size']}, intv={status_dict['conn_interval_ms']:.2f}ms{pin_tag})"
+                        f"MTU={status_dict['mtu_size']}, intv={status_dict['conn_interval_ms']:.2f}ms{rssi_tag}{pin_tag})"
                     )
                 else:
                     print(
@@ -1111,9 +1127,13 @@ class SerialDapBackend(DapBackend):
                         f"SLE link not ready yet (state={status_dict['link_state']}, target offline or still connecting)."
                     )
             else:
+                fw_tag = ""
+                if status_dict.get("fw_version"):
+                    sha_part = f"/{status_dict['git_sha']}" if status_dict.get("git_sha") else ""
+                    fw_tag = f", fw=v{status_dict['fw_version']}{sha_part}"
                 print(
                     f"[Near-DAP] Binary wired @ {status_dict['baudrate']} baud, "
-                    f"pkt={status_dict['packet_size']}B, local={status_dict['local_mac']}"
+                    f"pkt={status_dict['packet_size']}B, local={status_dict['local_mac']}{fw_tag}"
                 )
             self.last_status = status_dict
         else:

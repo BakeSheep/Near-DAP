@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "host"))
 from near_dap.serial_win32 import Win32SerialPort
 
 BAUD_RATES = {115200, 230400, 460800, 921600, 1500000, 2000000}
-MAX_PAYLOAD = 4096
+MAX_PAYLOAD = 16384
 IDLE_SECONDS = 20
 
 
@@ -68,7 +68,12 @@ class FlasherServer(ThreadingHTTPServer):
 
 class FlasherHandler(SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
-    extensions_map = {**SimpleHTTPRequestHandler.extensions_map, ".mjs": "text/javascript", ".webp": "image/webp"}
+    extensions_map = {
+        **SimpleHTTPRequestHandler.extensions_map,
+        ".mjs": "text/javascript",
+        ".webp": "image/webp",
+        ".mesh": "application/octet-stream",
+    }
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT / "web"), **kwargs)

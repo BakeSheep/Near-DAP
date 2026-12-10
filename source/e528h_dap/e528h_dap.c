@@ -797,19 +797,43 @@ static const char *swd_owner_name(e528h_stream_sink_t owner)
     }
 }
 
+static const char *wifi_state_name(uint8_t state)
+{
+    switch (state) {
+        case E528H_WIFI_STATE_OFF:
+            return "OFF";
+        case E528H_WIFI_STATE_JOINING:
+            return "JOINING";
+        case E528H_WIFI_STATE_DHCP:
+            return "DHCP";
+        case E528H_WIFI_STATE_READY:
+            return "READY";
+        case E528H_WIFI_STATE_RETRY:
+            return "RETRY";
+        default:
+            return "UNAVAILABLE";
+    }
+}
+
 static at_ret_t ver_read_command(void)
 {
     e528h_sle_status_t st;
     e528h_dap_sle_get_status(&st);
     e528h_stream_sink_t owner = e528h_dap_port_owner();
-    char line[96];
-    (void)snprintf(line, sizeof(line), "+E5VER:%s,2,%u,%u,%s,%d,%04X\r\n",
+    uint8_t wifi_state = (uint8_t)E528H_WIFI_STATE_UNAVAILABLE;
+    int8_t wifi_rssi = 0;
+    e528h_dap_wifi_get_summary(&wifi_state, &wifi_rssi);
+    char line[128];
+    (void)snprintf(line, sizeof(line), "+E5VER:%s,2,%u,%u,%s,%d,%04X,%s,%d,%s\r\n",
                    E528H_FW_VERSION_STR,
                    (unsigned)DAP_PACKET_SIZE,
                    (unsigned)E528H_STREAM_MAX_VARS,
                    swd_owner_name(owner),
                    (int)st.link_rssi,
-                   (unsigned)E528H_FW_FEATURES);
+                   (unsigned)E528H_FW_FEATURES,
+                   wifi_state_name(wifi_state),
+                   (int)wifi_rssi,
+                   E528H_FW_GIT_SHA);
     uapi_at_report(line);
     return AT_RET_OK;
 }

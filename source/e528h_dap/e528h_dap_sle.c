@@ -22,7 +22,7 @@
 #define SLE_DAP_MIN_MTU (DAP_PACKET_SIZE + sizeof(uint32_t) + 8U)
 #define SLE_DAP_INTERVAL 0x0CU
 #define SLE_DAP_QUEUE_DEPTH 8U
-#define SLE_DAP_SUPERVISION_TIMEOUT 0xC8U /* 2.0 s (200 * 10 ms) */
+#define SLE_DAP_SUPERVISION_TIMEOUT 0x96U /* 1.5 s (150 * 10 ms) */
 #define SLE_DAP_RSSI_POLL_US 2000000ULL
 #define SLE_DAP_NO_CONNECTION UINT16_MAX
 #define SLE_DAP_REPLY_MS 1000U
@@ -30,8 +30,8 @@
 #define SLE_DAP_LINK_WAIT_MS 250U
 #define SLE_DAP_STACK_WAIT_MS 2500U
 #define SLE_DAP_TEARDOWN_WAIT_MS 400U
-#define SLE_DAP_CONNECT_TIMEOUT_MS 2500U
-#define SLE_DAP_HANDSHAKE_TIMEOUT_MS 3500U
+#define SLE_DAP_CONNECT_TIMEOUT_MS 1500U
+#define SLE_DAP_HANDSHAKE_TIMEOUT_MS 2000U
 #define SLE_DAP_PEER_BACKOFF_SLOTS 4U
 #define SLE_DAP_PEER_BACKOFF_MS 3000U
 #define SLE_DAP_SELECT_WINDOW_MS 250U
@@ -50,9 +50,10 @@
 #define SLE_DAP_ADV_PINNED_DATA_LEN (2U + SLE_ADDR_LEN)
 #define SLE_DAP_ADV_TX_POWER 20
 
-#define SLE_PAUSE_WIRED_STREAM (1U << 0U)
-#define SLE_PAUSE_WIFI_TARGET  (1U << 1U)
-#define SLE_PAUSE_WIRED_DAP    (1U << 2U)
+#define SLE_PAUSE_WIRED_STREAM  (1U << 0U)
+#define SLE_PAUSE_WIFI_TARGET   (1U << 1U)
+#define SLE_PAUSE_WIRED_DAP     (1U << 2U)
+#define SLE_PAUSE_WIRED_SESSION (1U << 3U)
 
 #define E528H_NV_KEY_CONFIG 0x5280U
 #define E528H_NV_MAGIC 0x4E444150U /* "NDAP" */
@@ -214,7 +215,8 @@ static bool is_sle_radio_paused_for_role(e528h_active_role_t role)
     if ((mask & SLE_PAUSE_WIRED_STREAM) != 0U) {
         return true;
     }
-    return role == E528H_ROLE_TARGET && (mask & (SLE_PAUSE_WIFI_TARGET | SLE_PAUSE_WIRED_DAP)) != 0U;
+    return role == E528H_ROLE_TARGET &&
+           (mask & (SLE_PAUSE_WIFI_TARGET | SLE_PAUSE_WIRED_DAP | SLE_PAUSE_WIRED_SESSION)) != 0U;
 }
 
 static void sanitize_pinned_peer_against_local(void)
@@ -1332,6 +1334,11 @@ void e528h_dap_sle_set_wired_busy(bool busy)
 void e528h_dap_sle_set_wired_dap_busy(bool busy)
 {
     update_sle_pause_flag(SLE_PAUSE_WIRED_DAP, busy, false);
+}
+
+void e528h_dap_sle_set_wired_session_busy(bool busy)
+{
+    update_sle_pause_flag(SLE_PAUSE_WIRED_SESSION, busy, true);
 }
 
 void e528h_dap_sle_set_wifi_busy(bool busy)

@@ -64,7 +64,16 @@ def stage_firmware(repository, site):
 
         (site / "firmware").mkdir()
         shutil.copyfile(firmware, site / "firmware" / FIRMWARE)
-        return {"tag": tag, "sha256": digest}
+        notes = (release.get("body") or "").strip()
+        return {
+            "tag": tag,
+            "name": (release.get("name") or tag).strip(),
+            "publishedAt": release.get("published_at"),
+            "url": release.get("html_url"),
+            "size": firmware.stat().st_size,
+            "sha256": digest,
+            "notes": notes,
+        }
 
 
 def stage_site(repository, site):

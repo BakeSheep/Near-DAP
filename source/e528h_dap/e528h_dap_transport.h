@@ -17,6 +17,12 @@
 #define E528H_STREAM_DEFAULT_BATCH_BYTES 1200U
 #define E528H_STREAM_MAX_VARS 48U
 
+#if defined(__has_include)
+#if __has_include("e528h_build_info.h")
+#include "e528h_build_info.h"
+#endif
+#endif
+
 #ifndef E528H_FW_VERSION_MAJOR
 #define E528H_FW_VERSION_MAJOR 0U
 #endif
@@ -29,6 +35,9 @@
 #ifndef E528H_FW_VERSION_STR
 #define E528H_FW_VERSION_STR "0.2.0"
 #endif
+#ifndef E528H_FW_GIT_SHA
+#define E528H_FW_GIT_SHA "unknown"
+#endif
 
 #define E528H_FEAT_NRESET (1U << 0U)
 #define E528H_FEAT_TIMESTAMP (1U << 1U)
@@ -36,9 +45,11 @@
 #define E528H_FEAT_STREAM_MEM_OP (1U << 3U)
 #define E528H_FEAT_WIFI_SAVE_DISC (1U << 4U)
 #define E528H_FEAT_BIN_SELF_RECOVERY (1U << 5U)
+#define E528H_FEAT_WIRED_SESSION_PAUSE (1U << 6U)
 #define E528H_FW_FEATURES \
     (E528H_FEAT_NRESET | E528H_FEAT_TIMESTAMP | E528H_FEAT_ATOMIC_CMD | \
-     E528H_FEAT_STREAM_MEM_OP | E528H_FEAT_WIFI_SAVE_DISC | E528H_FEAT_BIN_SELF_RECOVERY)
+     E528H_FEAT_STREAM_MEM_OP | E528H_FEAT_WIFI_SAVE_DISC | E528H_FEAT_BIN_SELF_RECOVERY | \
+     E528H_FEAT_WIRED_SESSION_PAUSE)
 
 #define STREAM_SUBCMD_START 0x01U
 #define STREAM_SUBCMD_STOP 0x02U
@@ -87,6 +98,15 @@ static inline bool e528h_dap_higher_priority(e528h_stream_sink_t candidate, e528
 #define E528H_WIFI_KEY_MAX 64U
 #define E528H_WIFI_IPV4_MAX 15U
 #define E528H_SCAN_CACHE_MAX 12U
+
+typedef enum {
+    E528H_WIFI_STATE_OFF = 0,
+    E528H_WIFI_STATE_JOINING = 1,
+    E528H_WIFI_STATE_DHCP = 2,
+    E528H_WIFI_STATE_READY = 3,
+    E528H_WIFI_STATE_RETRY = 4,
+    E528H_WIFI_STATE_UNAVAILABLE = 5,
+} e528h_wifi_state_code_t;
 
 typedef enum {
     E528H_WIFI_LED_OFF = 0,
@@ -156,6 +176,7 @@ void e528h_dap_wifi_start(void);
 bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *peer_ipv4, bool persist);
 void e528h_dap_wifi_stop(void);
 void e528h_dap_wifi_report(void);
+void e528h_dap_wifi_get_summary(uint8_t *state_out, int8_t *rssi_out);
 bool e528h_dap_wifi_ready(void);
 e528h_wifi_led_state_t e528h_dap_wifi_led_state(void);
 uint64_t e528h_dap_wifi_last_rx_us(void);
@@ -166,6 +187,7 @@ bool e528h_dap_wifi_send_stream(uint32_t generation, uint16_t seq, const uint8_t
 void e528h_dap_sle_start(void);
 void e528h_dap_sle_set_wired_busy(bool busy);
 void e528h_dap_sle_set_wired_dap_busy(bool busy);
+void e528h_dap_sle_set_wired_session_busy(bool busy);
 void e528h_dap_sle_set_wifi_busy(bool busy);
 bool e528h_dap_sle_link_ready(void);
 bool e528h_dap_sle_target_session_is_current(uint32_t generation);

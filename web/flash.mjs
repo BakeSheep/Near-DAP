@@ -24,12 +24,14 @@ const BOOT_SUCCESS = 0x5a;
 const BOOT_FAILURE = 0xa5;
 const SOH = 0x01;
 const STX = 0x02;
+const STX_8K = 0x0c;
 const EOT = 0x04;
 const ACK = 0x06;
 const NAK = 0x15;
 const CAN = 0x18;
 const CRC_REQUEST = 0x43;
 const YMODEM_BLOCK_SIZE = 1024;
+const YMODEM_APP_BLOCK_SIZE = 8192;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const NEAR_DAP_ROLE_REPLY = /^\+E5ROLE:[A-Z]+,[A-Z]+,[A-Z]+,[0-9A-F]{12},[0-9A-F]{12}$/;
@@ -143,7 +145,7 @@ class SerialLink {
     async reopen(baudRate) {
         await this.close();
         this.signal.throwIfAborted();
-        await this.port.open({baudRate, bufferSize: 4096, flowControl: "none"});
+        await this.port.open({baudRate, bufferSize: 16384, flowControl: "none"});
         this.opened = true;
         // Chromium on Windows asserts DTR and RTS each time it opens the port.
         await this.port.setSignals(RESET_SIGNALS_IDLE);
@@ -159,7 +161,12 @@ class SerialLink {
 
     async changeBaudRate(baudRate) {
         if (typeof this.port.setBaudRate === "function") {
+            // Wait past LoaderBoot's 5 ms post-ACK settle window before switching host UART.
+            await new Promise((resolve) => setTimeout(resolve, 12));
             await this.port.setBaudRate(baudRate);
+            this.chunk = new Uint8Array();
+            this.offset = 0;
+            this.replyOffset = 0;
             return false;
         }
         await this.reopen(baudRate);
@@ -325,7 +332,7 @@ async function enterBootRom(link, softwareReset) {
 
 function ymodemBlock(sequence, payload, blockSize) {
     const bytes = new Uint8Array(blockSize + 5);
-    bytes[0] = blockSize === 128 ? SOH : STX;
+    bytes[0] = blockSize === 128 ? SOH : blockSize === YMODEM_APP_BLOCK_SIZE ? STX_8K : STX;
     bytes[1] = sequence & 0xff;
     bytes[2] = bytes[1] ^ 0xff;
     bytes.set(payload, 3);
@@ -335,11 +342,11 @@ function ymodemBlock(sequence, payload, blockSize) {
     return bytes;
 }
 
-async function sendYmodemPacket(link, packet, phase) {
-    for (let attempt = 0; attempt < 5; attempt++) {
+async function sendYmodemPacket(link, packet, phase, maxAttempts = 5) {
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
         await link.write(packet);
         try {
-            if (await link.ymodemReply([ACK, NAK], 2000, phase) === ACK) return;
+            if (await link.ymodemReply([ACK, NAK], 2500, phase) === ACK) return;
         } catch (error) {
             if (!(error instanceof SerialTimeout)) throw error;
         }
@@ -347,15 +354,37 @@ async function sendYmodemPacket(link, packet, phase) {
     throw new Error(`${phase}未能确认，请重试。`);
 }
 
-async function sendImage(link, image, onBytes) {
+async function sendImage(link, image, onBytes, preferredBlockSize = YMODEM_BLOCK_SIZE) {
     await link.ymodemReply([CRC_REQUEST], 10_000, `等待 ${image.name} 接收准备`);
     const metadata = encoder.encode(`${image.name}\0${image.bytes.length}`);
     await sendYmodemPacket(link, ymodemBlock(0, metadata, 128), "发送镜像信息");
-    for (let offset = 0; offset < image.bytes.length; offset += YMODEM_BLOCK_SIZE) {
-        const end = Math.min(offset + YMODEM_BLOCK_SIZE, image.bytes.length);
-        const block = ymodemBlock(offset / YMODEM_BLOCK_SIZE + 1,
-            image.bytes.subarray(offset, end), YMODEM_BLOCK_SIZE);
+
+    let blockSize = preferredBlockSize;
+    let sequence = 1;
+    let offset = 0;
+    while (offset < image.bytes.length) {
+        const end = Math.min(offset + blockSize, image.bytes.length);
+        const block = ymodemBlock(sequence, image.bytes.subarray(offset, end), blockSize);
+        if (offset === 0 && blockSize > YMODEM_BLOCK_SIZE) {
+            await link.write(block);
+            try {
+                const reply = await link.ymodemReply([ACK, NAK], 2500, `传输 ${image.name}`);
+                if (reply === ACK) {
+                    offset = end;
+                    sequence = (sequence + 1) & 0xff;
+                    onBytes(end);
+                    continue;
+                }
+            } catch (error) {
+                if (!(error instanceof SerialTimeout)) throw error;
+            }
+            // Fall back cleanly to standard 1 KiB YMODEM if a receiver only supports STX.
+            blockSize = YMODEM_BLOCK_SIZE;
+            continue;
+        }
         await sendYmodemPacket(link, block, `传输 ${image.name}`);
+        offset = end;
+        sequence = (sequence + 1) & 0xff;
         onBytes(end);
     }
     await sendYmodemPacket(link, Uint8Array.of(EOT), "结束镜像传输");
@@ -462,7 +491,8 @@ export async function flashFirmware(port, firmware, {
         await link.readReply(30_000, "准备应用分区");
 
         report("app", loader.bytes.length, baudRate);
-        await sendImage(link, app, (sent) => report("app", loader.bytes.length + sent, baudRate));
+        await sendImage(link, app, (sent) => report("app", loader.bytes.length + sent, baudRate),
+            YMODEM_APP_BLOCK_SIZE);
         report("verify", totalBytes, baudRate);
         await confirmImage(link, 10_000, "确认写入应用固件");
 

@@ -53,6 +53,7 @@ class MockBoard {
         unavailableBaud,
         resetOnReopen = false,
         rejectBaudChanges = false,
+        support8kYmodem = true,
     } = {}) {
         this.firmware = firmware;
         this.rejectWrite = rejectWrite;
@@ -63,11 +64,13 @@ class MockBoard {
         this.unavailableBaud = unavailableBaud;
         this.resetOnReopen = resetOnReopen;
         this.rejectBaudChanges = rejectBaudChanges;
+        this.support8kYmodem = support8kYmodem;
         this.state = "handshake";
         this.deviceBaud = bootBaud;
         this.opens = [];
         this.switches = [];
         this.downloadRates = [];
+        this.appBlockSizes = [];
         this.loaderUploads = 0;
         this.handshakes = 0;
         this.downloads = 0;
@@ -76,6 +79,7 @@ class MockBoard {
         this.roleQueries = 0;
         this.signalsReleased = false;
         this.imageOffset = 0;
+        this.expectedSeq = 1;
         this.retriedData = false;
         this.retriedEot = false;
     }
@@ -231,17 +235,25 @@ class MockBoard {
         assert.equal(frame.readUInt16BE(frame.length - 2), crc16Xmodem(payload));
         assert.equal(frame[1] ^ frame[2], 0xff);
         if (this.transfer === "data") {
-            assert.equal(frame[0], 0x02);
-            assert.equal(frame[1], (this.imageOffset / 1024 + 1) % 256);
-            assert.equal(payload.length, 1024);
-            const expected = image.bytes.subarray(this.imageOffset, this.imageOffset + 1024);
+            const is8k = frame[0] === 0x0c;
+            if (is8k && (!this.support8kYmodem || this.state !== "app")) {
+                this.reply([0x15]);
+                return;
+            }
+            const blockSize = is8k ? 8192 : 1024;
+            assert.equal(frame[0], is8k ? 0x0c : 0x02);
+            assert.equal(frame[1], this.expectedSeq);
+            assert.equal(payload.length, blockSize);
+            if (this.state === "app") this.appBlockSizes.push(blockSize);
+            const expected = image.bytes.subarray(this.imageOffset, this.imageOffset + blockSize);
             assert.deepEqual(payload.subarray(0, expected.length), Buffer.from(expected));
-            if (this.state === "app" && !this.retriedData) {
+            if (this.state === "app" && !this.retriedData && this.imageOffset > 0) {
                 this.retriedData = true;
                 this.reply([0x15]);
                 return;
             }
             this.imageOffset += expected.length;
+            this.expectedSeq = (this.expectedSeq + 1) & 0xff;
             this.reply([0x06]);
             if (this.imageOffset === image.bytes.length) this.transfer = "end";
             return;
@@ -254,6 +266,7 @@ class MockBoard {
             assert.equal(payload.subarray(0, expected.length).toString(), expected);
             this.reply(this.state === "loader" ? [0x06] : [0x06, 0x43]);
             this.imageOffset = 0;
+            this.expectedSeq = 1;
             this.transfer = "data";
         } else {
             assert.ok(payload.every((byte) => byte === 0));
@@ -309,8 +322,18 @@ test("flashes through Web Serial streams with split replies and YMODEM retries",
     assert.equal(board.retriedData, true);
     assert.equal(board.retriedEot, true);
     assert.equal(board.closed, true);
+    assert.ok(board.appBlockSizes.every((size) => size === 8192));
     assert.deepEqual([...stages], ["reset", "loader", "prepare", "app", "verify"]);
     assert.deepEqual([...detailStages], ["baud"]);
+});
+
+test("falls back to 1 KiB YMODEM when a receiver rejects 8 KiB blocks", async () => {
+    const firmware = parseFirmware(makePackage(3500));
+    const board = new MockBoard(firmware, {support8kYmodem: false});
+    assert.deepEqual(await flashFirmware(board, firmware),
+        {needsReset: false, baudRate: highestBaud, reopenReset: false});
+    assert.ok(board.appBlockSizes.length >= 4 && board.appBlockSizes.every((size) => size === 1024));
+    assert.equal(board.closed, true);
 });
 
 test("requests a software reset after a running Near-DAP identifies itself", async () => {

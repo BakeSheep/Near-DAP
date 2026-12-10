@@ -2651,6 +2651,23 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertEqual(st43["swd_owner"], "SLE")
         self.assertEqual(st43["sle_rssi"], -31)
         self.assertEqual(st43["features"], 0x003F)
+        self.assertIsNone(st43["wifi_state"])
+        self.assertIsNone(st43["wifi_rssi"])
+        self.assertIsNone(st43["git_sha"])
+
+        ext53 = (
+            base35
+            + struct.pack("<BBBBBbH", 0, 2, 0, 48, 1, -26, 0x007F)
+            + struct.pack("<Bb", 3, -44)
+            + b"1b1e152\x00"
+        )
+        st53 = near_dap.parse_bin_status(ext53)
+        self.assertEqual(st53["swd_owner"], "UART")
+        self.assertEqual(st53["sle_rssi"], -26)
+        self.assertEqual(st53["features"], 0x007F)
+        self.assertEqual(st53["wifi_state"], "READY")
+        self.assertEqual(st53["wifi_rssi"], -44)
+        self.assertEqual(st53["git_sha"], "1b1e152")
 
         # 2. Verify dap_command_length for ID_DAP_ExecuteCommands (0x7F)
         sub1 = bytes([0x04, 0x00, 0xF4, 0x01, 0x64, 0x00])  # TransferConfigure (6B)
@@ -2739,6 +2756,121 @@ class TestNearDapUsbip(unittest.TestCase):
             wifi.close()
             bridge.stop()
             mock.close()
+
+    def test_wired_new_session_flag_and_legacy_fallback(self) -> None:
+        """Verify SerialDapBackend(wireless=False) passes BIN_SESSION_FLAG_WIRED when advertised
+        and falls back cleanly to legacy 8-byte NEW_SESSION on PARAM_ERR."""
+        for reject_9b in (False, True):
+            seen_new_session_lens: list[int] = []
+            seen_wired_flags: list[int] = []
+
+            class WiredFlagFakeSerial:
+                def __init__(self) -> None:
+                    self.baud = 115200
+                    self.bin_mode = False
+                    self.rx_buf = bytearray()
+                    self.tx_buf = bytearray()
+                    self.at_lines: list[str] = []
+                    self.adv_paused = False
+
+                def set_baudrate(self, baud: int) -> None:
+                    self.baud = baud
+
+                def flush_input(self) -> None:
+                    self.rx_buf.clear()
+                    self.at_lines.clear()
+
+                def _status_payload(self) -> bytes:
+                    flags = 0xC1 | (0x00 if self.adv_paused else 0x10)
+                    return (
+                        struct.pack("<BBHIBBBBBHH", 2, flags, 512, self.baud, 0, 0, 1 if self.adv_paused else 2, 0, 4, 12, 0)
+                        + bytes.fromhex("E21122334455")
+                        + bytes(6)
+                        + bytes(6)
+                        + struct.pack("<BBBBBbH", 0, 2, 0, 48, 0, 0, 0x007F)
+                        + struct.pack("<Bb", 0, 0)
+                        + b"1b1e152\x00"
+                    )
+
+                def write(self, data: bytes) -> None:
+                    if not self.bin_mode:
+                        cmd = data.decode("ascii", errors="ignore").strip()
+                        if cmd == "AT+E5ROLE?":
+                            self.at_lines.extend(["+E5ROLE:AUTO,TARGET,ADV,E21122334455,000000000000", "OK"])
+                        elif cmd.startswith("AT+E5BIN="):
+                            self.bin_mode = True
+                            self.at_lines.extend([f"+E5BIN:OK,{cmd.split('=', 1)[1]},512", "OK"])
+                        return
+                    self.tx_buf.extend(data)
+                    while True:
+                        frame = near_dap.pop_bin_frame(self.tx_buf)
+                        if frame is None:
+                            break
+                        cmd_type, _flags, seq, payload = frame
+                        if cmd_type == near_dap.BIN_CMD_PING:
+                            self.rx_buf.extend(
+                                near_dap.encode_bin_frame(
+                                    cmd_type, seq, self._status_payload(), flags=near_dap.BIN_STATUS_OK
+                                )
+                            )
+                        elif cmd_type == near_dap.BIN_CMD_NEW_SESSION:
+                            seen_new_session_lens.append(len(payload))
+                            if len(payload) == 9:
+                                seen_wired_flags.append(payload[8])
+                                if reject_9b:
+                                    self.rx_buf.extend(
+                                        near_dap.encode_bin_frame(
+                                            cmd_type, seq, b"", flags=near_dap.BIN_STATUS_PARAM_ERR
+                                        )
+                                    )
+                                    continue
+                                if payload[8] & near_dap.BIN_SESSION_FLAG_WIRED:
+                                    self.adv_paused = True
+                            self.rx_buf.extend(
+                                near_dap.encode_bin_frame(cmd_type, seq, payload[:8], flags=near_dap.BIN_STATUS_OK)
+                            )
+                        elif cmd_type == near_dap.BIN_CMD_EXIT_BIN:
+                            self.adv_paused = False
+                            self.bin_mode = False
+                            self.rx_buf.extend(
+                                near_dap.encode_bin_frame(cmd_type, seq, b"", flags=near_dap.BIN_STATUS_OK)
+                            )
+
+                def readline(self, _timeout_s: float) -> str | None:
+                    return self.at_lines.pop(0) if self.at_lines else None
+
+                def read_some(self, max_bytes: int = 2048) -> bytes:
+                    if not self.rx_buf:
+                        return b""
+                    out = bytes(self.rx_buf[:max_bytes])
+                    del self.rx_buf[:max_bytes]
+                    return out
+
+                def close(self) -> None:
+                    pass
+
+            fake = WiredFlagFakeSerial()
+            backend = near_dap.SerialDapBackend(
+                "COM99",
+                wireless=False,
+                high_baud=921600,
+                port_factory=lambda *_a, **_kw: fake,
+            )
+            try:
+                st = backend.query_status()
+                assert st is not None
+                self.assertEqual(st["git_sha"], "1b1e152")
+                self.assertEqual(st["wifi_state"], "OFF")
+                if reject_9b:
+                    self.assertEqual(seen_new_session_lens, [9, 8])
+                    self.assertTrue(st["advertising"])
+                else:
+                    self.assertEqual(seen_new_session_lens, [9])
+                    self.assertEqual(seen_wired_flags, [near_dap.BIN_SESSION_FLAG_WIRED])
+                    self.assertFalse(st["advertising"])
+            finally:
+                backend.close()
+            self.assertFalse(fake.adv_paused)
 
 
 if __name__ == "__main__":

@@ -23,6 +23,8 @@ from .constants import (
     BIN_STATUS_EXT_PAYLOAD_SIZE,
     BIN_STATUS_PAYLOAD_SIZE,
     BIN_STATUS_V2_EXT_PAYLOAD_SIZE,
+    BIN_STATUS_V2_FULL_PAYLOAD_SIZE,
+    BIN_STATUS_V2_WIFI_PAYLOAD_SIZE,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
     BIN_STREAM_MAX_PAYLOAD,
     DAP_PACKET_SIZE,
@@ -43,6 +45,7 @@ from .constants import (
     STREAM_SUBCMD_START,
     STREAM_VAR_FLAG_DP_REG,
     SWD_OWNER_NAMES,
+    WIFI_STATE_NAMES,
 )
 
 # Precomputed CRC-16/CCITT-FALSE lookup table (poly 0x1021, init 0xFFFF)
@@ -163,6 +166,9 @@ def parse_bin_status(payload: bytes) -> dict:
     swd_owner: Optional[str] = None
     sle_rssi: Optional[int] = None
     features: Optional[int] = None
+    wifi_state: Optional[str] = None
+    wifi_rssi: Optional[int] = None
+    git_sha: Optional[str] = None
     if len(payload) >= BIN_STATUS_V2_EXT_PAYLOAD_SIZE:
         fw_maj, fw_min, fw_pat, max_vars, owner_code, rssi_val, feat_mask = struct.unpack_from("<BBBBBbH", payload, 35)
         fw_version = f"{fw_maj}.{fw_min}.{fw_pat}"
@@ -170,6 +176,13 @@ def parse_bin_status(payload: bytes) -> dict:
         swd_owner = SWD_OWNER_NAMES.get(owner_code, str(owner_code))
         sle_rssi = rssi_val
         features = feat_mask
+    if len(payload) >= BIN_STATUS_V2_WIFI_PAYLOAD_SIZE:
+        wifi_code, wifi_rssi_val = struct.unpack_from("<Bb", payload, 43)
+        wifi_state = WIFI_STATE_NAMES.get(wifi_code, str(wifi_code))
+        wifi_rssi = wifi_rssi_val
+    if len(payload) >= BIN_STATUS_V2_FULL_PAYLOAD_SIZE:
+        raw_sha = payload[45:53].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
+        git_sha = raw_sha or None
     return {
         "proto_ver": proto_ver,
         "flags": flags,
@@ -199,6 +212,9 @@ def parse_bin_status(payload: bytes) -> dict:
         "swd_owner": swd_owner,
         "sle_rssi": sle_rssi,
         "features": features,
+        "wifi_state": wifi_state,
+        "wifi_rssi": wifi_rssi,
+        "git_sha": git_sha,
     }
 
 
