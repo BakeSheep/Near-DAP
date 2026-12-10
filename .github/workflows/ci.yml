@@ -39,7 +39,7 @@ jobs:
         run: |
           python tools/dap_usbip.py --help
           python tools/benchmark_dap.py --help
-          python -m pip install --quiet setuptools
+          python -m pip install --quiet setuptools wheel
           python -m pip install --no-build-isolation --no-deps -e .
           near-dap --help
           near-dap-bench --help
