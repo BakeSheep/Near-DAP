@@ -51,10 +51,8 @@ class StageWebFlasherTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             site = pathlib.Path(tmp)
-            with (
-                patch.object(stage_web_flasher, "latest_release", return_value=fake_release),
-                patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download),
-            ):
+            with patch.object(stage_web_flasher, "latest_release", return_value=fake_release), \
+                 patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download):
                 meta = stage_web_flasher.stage_firmware("example/repo", site)
 
             self.assertEqual(meta["sha256"], upgrade_sha)
@@ -86,10 +84,8 @@ class StageWebFlasherTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             site = pathlib.Path(tmp)
-            with (
-                patch.object(stage_web_flasher, "latest_release", return_value=fake_release),
-                patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download),
-            ):
+            with patch.object(stage_web_flasher, "latest_release", return_value=fake_release), \
+                 patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download):
                 meta = stage_web_flasher.stage_firmware("example/repo", site)
 
             self.assertEqual(set(meta["variants"].keys()), {"upgrade"})
@@ -121,10 +117,8 @@ class StageWebFlasherTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             site = pathlib.Path(tmp)
-            with (
-                patch.object(stage_web_flasher, "latest_release", return_value=fake_release),
-                patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download),
-                self.assertRaises(ValueError),
-            ):
+            with patch.object(stage_web_flasher, "latest_release", return_value=fake_release), \
+                 patch.object(stage_web_flasher.subprocess, "run", side_effect=fake_gh_download), \
+                 self.assertRaises(ValueError):
                 stage_web_flasher.stage_firmware("example/repo", site)
             self.assertFalse((site / "firmware").exists())

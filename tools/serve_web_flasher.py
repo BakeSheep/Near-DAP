@@ -19,7 +19,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "host"))
-from near_dap.serial_win32 import Win32SerialPort
+from near_dap.serial_win32 import Win32SerialPort  # noqa: E402
 
 BAUD_RATES = {115200, 230400, 460800, 921600, 1500000, 2000000}
 MAX_PAYLOAD = 16384

@@ -44,5 +44,5 @@ pip install -e .
 
 - [ ] Tests pass (`python -m unittest discover -s tests -v`).
 - [ ] No personal paths, IPs, SSH aliases, COM-specific assumptions, or compiled artifacts committed.
-- [ ] Documentation (`README.md`, `README_zh.md`, `docs/`) updated for user-facing changes.
+- [ ] Documentation (`README.md`, `docs/`) updated for user-facing changes.
 - [ ] New files include GPLv3 SPDX license headers.

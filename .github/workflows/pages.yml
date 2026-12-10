@@ -37,12 +37,14 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pages: read
+      pages: write
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
       - uses: actions/configure-pages@v5
+        with:
+          enablement: true
       - name: Test the flasher without hardware
         run: node --test tests/test_web_flasher.mjs
       - name: Stage the site and the latest release firmware

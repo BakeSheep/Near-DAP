@@ -1,252 +1,236 @@
-# Near-DAP · Wireless NearLink (SLE) & Wi-Fi CMSIS-DAP Probe for E528H-WS63
-
-**English** | [简体中文](README_zh.md)
+# Near-DAP · E528H-WS63 无线星闪 CMSIS-DAP 高速调试探针
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 [![CMSIS-DAP](https://img.shields.io/badge/CMSIS--DAP-v2.1.2-brightgreen.svg)](source/e528h_dap/cmsis_dap/LICENSE)
-[![Python](https://img.shields.io/badge/Python-3.8%2B%20stdlib%20only-informational.svg)](pyproject.toml)
+[![Python](https://img.shields.io/badge/Python-3.8%2B%20零第三方依赖-informational.svg)](pyproject.toml)
 
-**Near-DAP** turns one or two **E528H-WS63** boards into a wireless (**NearLink / SLE**, **Wi-Fi**) or **wired** **CMSIS-DAP** SWD debug probe. We recommend using **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/en/)** (VS Code extension) as your host debugger for flashing, stepping, and live variable waveforms; it also works out of the box with Keil MDK, OpenOCD, pyOCD, and probe-rs.
+**Near-DAP** 可以把 1 块或 2 块 **E528H-WS63** 开发板变成无线（**星闪 SLE / Wi-Fi**）或**有线** **CMSIS-DAP** 调试探针。推荐搭配 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)**（VS Code 扩展）作为上位机进行烧录、断点调试与实时变量波形观测，同时兼容 Keil MDK、OpenOCD、pyOCD、probe-rs 等常见调试工具。
 
 ---
 
-## Choose Your Setup
+      值得注意的是，当前Near-DAP仍然处于开发过程中，部分能力还未接入EmberProbe上位机，若使用过程中遇到了已实现功能中的bug，欢迎提交issues。
 
-| Mode | Hardware Needed | Best For | Supported OS |
+## 三种使用模式
+
+| 模式 | 所需硬件 | 适用场景 | 支持系统 |
 | --- | --- | --- | --- |
-| **Dual-Board NearLink (Recommended)** | 2 × E528H-WS63 (1 on PC + 1 on target) | Router-free, low-latency wireless debugging right out of the box | Windows 10/11 |
-| **Single-Board Wi-Fi** | 1 × E528H-WS63 (on target, 2.4 GHz Wi-Fi) | Long-range / across-the-room debugging, or Linux / macOS | Windows / Linux / macOS |
-| **Single-Board Wired** | 1 × E528H-WS63 (connected to PC and target) | Direct single-cable debugging without wireless | Windows 10/11 |
+| **双板星闪无线（推荐）** | 2 块 E528H-WS63（1 块接电脑 + 1 块接目标板） | 无需 Wi-Fi 路由器，低延迟、即插即用，适合日常桌面与无线调试 | Windows 10/11 |
+| **单板 Wi-Fi 无线** | 1 块 E528H-WS63（接目标板并连入 2.4 GHz Wi-Fi） | 适合远距离、跨房间调试，或在 macOS / Linux 下使用 | Windows / Linux / macOS |
+| **单板有线直连** | 1 块 E528H-WS63（同时接电脑与目标板） | 只需一块板，一根 USB 线直连目标板调试 | Windows 10/11 |
 
 ```mermaid
 flowchart LR
-    IDE["Recommended Host: EmberProbe (VS Code)\nAlso compatible with Keil / OpenOCD / pyOCD / probe-rs"]
-    PC["Host E528H-WS63\n(USB-C to PC)"]
-    TGT["Target E528H-WS63\n(Wired to Target MCU)"]
-    MCU["Target MCU\n(SWD)"]
+    IDE["推荐上位机: EmberProbe (VS Code)\n也兼容 Keil / OpenOCD / pyOCD / probe-rs"]
+    PC["主机端 E528H-WS63\n(USB-C 接电脑)"]
+    TGT["目标端 E528H-WS63\n(接目标芯片)"]
+    MCU["目标 MCU\n(SWD 接口)"]
 
-    IDE -->|"Dual-Board NearLink"| PC
-    PC <-->|"NearLink Wireless (No Router Needed)"| TGT
-    IDE -.->|"Single-Board Wi-Fi"| TGT
-    IDE -.->|"Single-Board Wired"| TGT
+    IDE -->|"双板星闪模式"| PC
+    PC <-->|"星闪无线连接（免路由）"| TGT
+    IDE -.->|"单板 Wi-Fi 模式"| TGT
+    IDE -.->|"单板有线模式"| TGT
     TGT <-->|"SWCLK / SWDIO / GND"| MCU
 ```
 
----
+## 实测性能表现（星闪 SLE 无线模式）
 
-## Highlights
+以下数据均在 STM32H750（双板星闪 PHY=4M / MCS=10 / 2 Mbps UART）实板环境下测得：
 
-- **One Unified Firmware**: Flash the exact same firmware to every E528H-WS63 board. Plugging one into your PC automatically pairs it with the board on your target—no separate host/target images.
-- **Ready for EmberProbe**: Enumerates natively in Windows as a standard USB `CMSIS-DAP` probe—pair it with **EmberProbe** for auto-detection, one-click flashing, breakpoint debugging, and live variable waveform charts.
-- **Fast Wireless Debugging & Sampling**: Smooth flash programming and step debugging, compatible with both graphical IDEs and CLI tools.
-- **Browser-Based Flashing**: Flash the firmware directly in desktop Chrome or Edge, or use the official HiSpark BurnTool.
-- **Zero Extra Python Dependencies**: Host scripts run on PowerShell and Python 3.8+ standard library alone—no `pip install` needed.
+- 板载硬件流相比传统轮询提速超 100 倍：传统主机轮询受限于 4.00 ms 无线往返周期仅约 245–247 Hz；启用 Near-DAP 板载硬件定时器自主流采样后，单 u32 变量端到端可达 25.8 kHz（32 kHz 设定），SLE 4M 空口物理载荷可达 256.3 KiB/s（受 2 Mbps UART 限制）。
+- 1–48 路 u32 自主并发采样实测（8 / 12 MHz SWD）：
 
----
-
-## Measured Performance (NearLink / SLE Mode)
-
-Measured on hardware with an STM32H750 target (105,764 B Flash, dual-board NearLink PHY=4M / MCS=10 / 2 Mbps UART):
-
-- 100×+ Faster Than Legacy Polling: Standard CMSIS-DAP host polling over wireless RTT caps around 245–247 Hz. Using Near-DAP's onboard hardware-timer autonomous streaming reaches 25.8 kHz end-to-end on a single u32 variable (26.7 kHz target-side at 32 kHz; 21.1–21.4 kHz in EmberProbe's default 25 kHz mode), with 256.3 KiB/s raw SLE 4M air-link capacity (~167–170 KiB/s sustained E2E over the 2 Mbps host UART).
-- 1–48 Concurrent u32 Hardware Streaming (8 / 12 MHz SWD):
-
-| u32 Channels | Contiguous E2E Rate | Discrete E2E Rate | Payload / Total Points/s | Notes |
+| u32 变量数 | 连续地址 E2E 实测 | 离散地址 E2E 实测 | 净吞吐 / 总采样点数 | 说明 |
 |---:|---|---|---|---|
-| 1 | 25,815 Hz *(26.7 kHz target)* | same as contiguous | 154.4 KiB/s · 25.8k pts/s | Zero-drop verified 13,987 Hz @ 16 kHz; EmberProbe default 25k 21.4 kHz |
-| 4 | 9,331 Hz *(zero-drop 8,683 Hz)* | 9,084 Hz *(zero-drop 8,559 Hz)* | 167.4 KiB/s · 37.3k pts/s | Clean start/stop near the 2 Mbps UART saturation ceiling |
-| 8 | 4,987 Hz | 4,913 Hz | 169.0 KiB/s · 39.9k pts/s | Full zero-drop 3.5 s run at 12 MHz SWD |
-| 16 | 2,596 Hz *(1452 B batch)* | 2,516 Hz | 170.2 KiB/s · 41.5k pts/s | Both contiguous and discrete saturate 2 Mbps UART with zero drops |
-| 48 | 864.2 Hz *(1452 B batch)* | 864.8 Hz *(1452 B batch)* | 166.7 KiB/s · 41.5k pts/s | Full 48-slot hardware streaming, 0 overrun & zero drops on both layouts |
+| 1 路 | 25,815 Hz *(26.7 kHz 板端)* | 同左 | 154.4 KiB/s · 25.8k 点/秒 | 16 kHz 零丢包实测 13,987 Hz；EmberProbe 25k 档 21.4 kHz |
+| 4 路 | 9,331 Hz *(零丢包 8,683 Hz)* | 9,084 Hz *(零丢包 8,559 Hz)* | 167.4 KiB/s · 37.3k 点/秒 | 8 MHz / 12 MHz 下均可正常启停并接近串口带宽上限 |
+| 8 路 | 4,987 Hz | 4,913 Hz | 169.0 KiB/s · 39.9k 点/秒 | 12 MHz SWD 下 3.5 s 全零丢包零错帧跑满串口瓶颈 |
+| 16 路 | 2,596 Hz *(1452 B 批包)* | 2,516 Hz | 170.2 KiB/s · 41.5k 点/秒 | 连续与离散均可完全打满 2 Mbps 串口天花板（零丢包） |
+| 48 路 | 864.2 Hz *(1452 B 批包)* | 864.8 Hz *(1452 B 批包)* | 166.7 KiB/s · 41.5k 点/秒 | 满 48 槽硬件流，连续/离散均 0 Overrun、零丢包 |
 
-- Wireless OpenOCD Flash & Verify (105,764 B / 103.3 KiB ELF, full erase + program + verify + reset flow):
-  - Near-dap/host (8 MHz SWD, 4.00 ms SLE): 8.05–8.07 s end-to-end (12.8 KiB/s).
-  - EmberProbe (8 MHz SWD, 4.00 ms SLE): 8.77–8.98 s end-to-end (11.5–11.8 KiB/s; Flash write stage 4.61 s / ~22.4 KiB/s, verify stage 0.55 s / ~187 KiB/s; standalone verify_image completes in 2.28–2.55 s end-to-end at up to 433.4 KiB/s verify speed).
+- 星闪无线 OpenOCD 烧录与校验（STM32H750 105,764 B / 103.3 KiB 全流程 erase + program + verify + reset）：
+  - Near-dap/host (8 MHz SWD, 4.00 ms SLE)：全流程仅 8.05–8.07 s。
+  - EmberProbe (8 MHz SWD, 4.00 ms SLE)：全流程 8.77–8.98 s 。
 
-> Full 1–48 channel benchmark tables and OpenOCD stage breakdowns: [SLE Benchmark Report (2026-12-10)](docs/sle-benchmark-2026-12-10.md).
-
----
-
-## Step 1: Flash the Near-DAP Firmware
-
-Start by flashing the unified Near-DAP firmware onto your E528H-WS63 board(s). For Dual-Board NearLink mode, flash the **same** firmware to both boards.
-
-**Which firmware package should I use?**
-- **Brand-new board / factory AT firmware / blank Flash**: Use the full package `e528h-near-dap-all.fwpkg` (flashes bootloader, application, and default NV settings).
-- **Upgrading an existing Near-DAP board**: Use the upgrade package `e528h-near-dap.fwpkg` (updates the application only while keeping saved NearLink pairings and Wi-Fi credentials).
-
-### Option A: Web Flasher (Recommended)
-
-Works in desktop **Chrome** or **Edge** for both brand-new factory boards and existing Near-DAP upgrades:
-
-1. Open this repository's **GitHub Pages** site (or start it locally as shown below).
-2. In the Release panel, choose **First-Time Full Package** (required for brand-new / factory boards) or **Upgrade App Only (Keep Settings)**, or drag and drop a local `.fwpkg` file onto the page.
-3. Connect one board at a time via USB-C, click the flash button, and select its USB serial port.
-4. If prompted to enter download mode, keep the tab in the foreground and press the **`RST`** button on the board (existing Near-DAP boards attempt a software reset automatically).
-
-> **Faster flashing on Windows**: Run the local flasher from the repository root and open [http://127.0.0.1:8000/](http://127.0.0.1:8000/) for faster transfers and more reliable port switching:
-> ```powershell
-> python .\tools\serve_web_flasher.py
-> ```
-
-### Option B: HiSpark BurnTool
-
-If you prefer the vendor desktop tool, download `.fwpkg` from **Releases**:
-
-1. Open **HiSpark BurnTool** (included with HiSpark Studio Tools), select chip **`WS63`**, and connect one board at a time to verify its COM port.
-2. Enable `Auto burn` and `Auto disconnect`, set baud rate to `115200`, and set `Force Read Time` to `10 ms`.
-3. Select `e528h-near-dap-all.fwpkg` (first-time flash) or `e528h-near-dap.fwpkg` (app upgrade), click `Connect`, press `RST` on the board, and wait for `All images burn successfully`.
-4. **Close BurnTool** when done so the COM port is released.
+> 完整对比矩阵、高频停流测试与分段分析见 [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md)。
 
 ---
 
-## Step 2: How to Use
+## 第一步：烧录 Near-DAP 固件
 
-### 1. Hardware Wiring
+拿到开发板后，先将 Near-DAP 统一固件刷入你的 E528H-WS63。如果使用双板星闪模式，两块开发板烧录**同一份**固件即可。
 
-Connect 3 wires between the target-side **E528H-WS63** and your target MCU:
+**固件版本选择：**
+- **新开发板 / 出厂 AT 固件 / 整片擦除恢复**：使用完整固件 `e528h-near-dap-all.fwpkg`（包含引导、应用与初始配置）。
+- **老版本 Near-DAP 升级**：使用升级固件 `e528h-near-dap.fwpkg`（仅更新应用，保留已保存的星闪配对与 Wi-Fi 配置）。
 
-| Target E528H-WS63 | Target MCU (SWD, 3.3 V) |
+### 方法 A：网页烧录（推荐）
+
+支持桌面版 **Chrome** 或 **Edge** 浏览器，无论是全新开发板还是已刷过 Near-DAP 的开发板都可直接在网页端完成烧录：
+
+1. 打开本仓库的 **GitHub Pages** 网页烧录台（或按下文方式在本地启动）。
+2. 在发行版页面选择 **「首次安装 · 完整固件」**（新板必选）或 **「仅升级应用 · 保留配置」**，也可直接将本地 `.fwpkg` 文件拖入页面。
+3. 一次插上一块开发板，点击 **「选择串口并烧录」** 并选中对应的 USB 串口。
+4. 如果页面提示等待进入下载模式，保持页面在前台并按一下板载 **`RST`** 按键即可自动完成烧录（已刷入 Near-DAP 的开发板会自动尝试软复位）。
+
+
+### 方法 B：使用官方 HiSpark BurnTool
+
+如果你更习惯官方桌面工具，也可以从仓库 **Releases** 页面下载 `.fwpkg` 后使用 BurnTool 烧录：
+
+1. 打开 **HiSpark BurnTool**（随 HiSpark Studio Tools 提供），芯片选择 **`WS63`**，每次只连接一块开发板以确认串口号。
+2. 勾选 `Auto burn` 和 `Auto disconnect`，波特率选择 `115200`，`Force Read Time` 设为 `10 ms`。
+3. 导入 `e528h-near-dap-all.fwpkg`（首次烧录）或 `e528h-near-dap.fwpkg`（仅升级应用），点击 `Connect` 后按一下板载 `RST` 键，等待提示 `All images burn successfully`。
+4. 烧录完成后**关闭 BurnTool** 以释放串口。
+
+---
+
+## 第二步：使用教程
+
+### 1. 硬件接线
+
+用杜邦线将目标端 **E528H-WS63** 与你的目标芯片连接（共 3 根线）：
+
+| E528H-WS63（目标端） | 目标 MCU（SWD，3.3 V 电平） |
 | --- | --- |
 | `IO12` | `SWCLK` |
 | `RX1` | `SWDIO` |
 | `GND` | `GND` |
 
-> With the USB-C port at the bottom, these 3 pins are the 5th through 7th holes from the top on the right edge (`GND` is right above `IO12`).
+> USB-C 接口朝下时，这 3 个焊盘位于板子右侧从上往下第 5 至第 7 个孔（`GND` 紧邻 `IO12` 上方）。
 
-![E528H-WS63 front view highlighting GND, SWCLK (IO12), and SWDIO (RX1) on the right edge](docs/images/e528h-ws63-swd-pinout.png)
+![E528H-WS63 正面俯视图，右侧标出了 GND、SWCLK（IO12）和 SWDIO（RX1）](docs/images/e528h-ws63-swd-pinout.png)
 
-**Wiring Notes:**
-- **Leave `TX1` unconnected**: Do not attach wires or external voltage to `TX1` (directly below `RX1`), as external voltage can backfeed the board when powered off.
-- **Separate power**: Power the E528H-WS63 and target MCU separately using **3.3 V** SWD logic levels.
-- **Optional hardware reset**: Standard 3-wire SWD does not require a reset line. If your target needs hardware reset, you may optionally wire `IO13` to target `nRESET`.
+**接线注意事项：**
+- **留空 `TX1`**：`RX1` 正下方的 `TX1` 引脚不要接任何线或外部电压，以免在断电时发生倒灌。
+- **独立供电**：目标板与 E528H-WS63 各自独立供电即可，SWD 信号为 **3.3 V 电平**。
+- **可选复位引脚**：常规三线调试无需连接复位脚；如果你的目标芯片需要硬件复位，可将 `IO13` 接到目标芯片的 `nRESET`。
 
 ---
 
-### 2. Start the Probe (Pick One Mode)
+### 2. 启动调试探针（三选一）
 
-Run the commands below in PowerShell from the repository root, replacing `COMx` with your board's actual COM port (visible in Windows Device Manager).
+以下命令均在仓库根目录的 PowerShell 终端中执行，请将 `COMx` 替换为你电脑上实际识别到的串口号（可在设备管理器中查看）。
 
-#### Mode 1: Dual-Board NearLink Wireless (Recommended)
+#### 方式一：双板星闪无线调试（推荐）
 
-1. **One-time driver setup**: Windows requires the Microsoft-signed [`usbip-win2`](https://github.com/vadimgrn/usbip-win2/releases) driver:
+1. **首次使用安装虚拟 USB 驱动（仅需一次）**：Windows 需安装微软签名的 [`usbip-win2`](https://github.com/vadimgrn/usbip-win2/releases) 驱动：
    ```powershell
    winget install vadimgrn.usbip-win2
    ```
-2. **Plug in the PC-side board and start the probe** (connect the second E528H-WS63 to your PC via USB-C):
+2. **插上主机端开发板并启动探针**（未接目标板的那块 E528H-WS63 插到电脑 USB-C 口）：
    ```powershell
    .\tools\start_virtual_dap.ps1 -Port COMx
    ```
-   This automatically pairs with your target-side board over NearLink and registers **`Near-DAP CMSIS-DAP`** as a standard USB debug probe in Windows. Press **`Ctrl+C`** when finished to cleanly detach the virtual probe.
+   脚本会自动配对连接目标端开发板，并在系统中枚举出一个标准 USB 调试器 **`Near-DAP CMSIS-DAP`**。调试完成后按 **`Ctrl+C`** 即可安全退出并释放连接。
 
-#### Mode 2: Single-Board Wired
+#### 方式二：单板有线调试
 
-If you only have one board right next to your PC, install the one-time driver above and run with `-Wired`:
+如果手头只有一块 E528H-WS63，且板子离电脑很近，先完成上方首次驱动安装，然后加上 `-Wired` 启动即可：
 
 ```powershell
 .\tools\start_virtual_dap.ps1 -Port COMx -Wired
 ```
 
-#### Mode 3: Single-Board Wi-Fi
+#### 方式三：单板 Wi-Fi 无线调试
 
-1. **Provision Wi-Fi via USB-C**: Temporarily connect the target-side E528H-WS63 to your PC and run the setup script (replace `<your-pc-lan-ip>` with your PC's IPv4 address; you will be prompted for your 2.4 GHz Wi-Fi SSID and password):
+1. **通过 USB-C 为开发板配网**：将接好目标芯片的 E528H-WS63 临时插到电脑，执行以下命令（`<你的电脑局域网IP>` 填调试电脑的 IPv4 地址，运行后会提示输入 2.4 GHz Wi-Fi 名称和密码）：
    ```powershell
-   $probe = .\tools\configure_wifi_dap.ps1 -Port COMx -ClientIPv4 <your-pc-lan-ip>
+   $probe = .\tools\configure_wifi_dap.ps1 -Port COMx -ClientIPv4 <你的电脑局域网IP>
    $probe
    ```
-   > For security, the probe only accepts connections from the specified PC IPv4 address. Wi-Fi credentials are forgotten on power loss by default; add `-Save` if you want the board to reconnect automatically after reboot.
-2. **Unplug the PC USB cable and expose the virtual probe**: Once it prints `State: READY` with an IP address, unplug the USB cable from your PC (keep the target board powered) and run on Windows:
+   > 出于安全考虑，探针只允许该局域网 IP 的电脑连接。默认配置断电不保存 Wi-Fi 密码；如果希望以后上电自动连回同一个 Wi-Fi，可在命令末尾加上 `-Save`。
+2. **拔掉电脑 USB 线，映射为本机虚拟探针**：看到 `State: READY` 后即可拔掉电脑与开发板之间的 USB 线（只需保持开发板供电），在 Windows 上运行：
    ```powershell
    .\tools\start_virtual_dap.ps1 -WifiHost $probe.IPv4
    ```
-   > If running in a new terminal, replace `$probe.IPv4` with the probe's IP address (for example, `192.168.1.50`). On Linux / macOS, you can skip this step and connect directly over Wi-Fi TCP in your host tool below.
-3. **Useful Wi-Fi management commands**:
+   > 如在新终端中启动，可将 `$probe.IPv4` 替换为探针的实际 IP 地址（如 `192.168.1.50`）。Linux / macOS 用户可不运行此脚本，直接在下方的上位机中通过 Wi-Fi TCP 地址连接探针。
+3. **常用 Wi-Fi 管理命令**：
    ```powershell
-   # Check Wi-Fi status and current IP address
+   # 查看当前 Wi-Fi 连接状态与 IP 地址
    .\tools\configure_wifi_dap.ps1 -Port COMx -Action Status
 
-   # Find ready probes on your local network (e.g. after a reboot with -Save)
+   # 在局域网内搜索已就绪（或开启了断电自动重连）的探针
    .\tools\configure_wifi_dap.ps1 -Action Discover
 
-   # Stop Wi-Fi mode and wipe saved credentials
+   # 停止 Wi-Fi 调试并清除已保存的 Wi-Fi 密码
    .\tools\configure_wifi_dap.ps1 -Port COMx -Action Stop
    ```
 
 ---
 
-### 3. Connect Your Host Debugger (EmberProbe Recommended)
+### 3. 连接上位机（推荐 EmberProbe）
 
-We recommend **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/en/)** as the host debugger for Near-DAP. EmberProbe is a free, open-source VS Code extension ([VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=BakeSheep.emberprobe) · [GitHub](https://github.com/BakeSheep/EmberProbe-MCU-Flash-Debug)) with bundled OpenOCD, offering **one-click configuration, ELF flashing, breakpoint debugging, live variable watch & waveform charts, live variable writes, and peripheral register inspection**.
+推荐配合 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)** 上位机使用 Near-DAP。EmberProbe 是一款开源免费的 VS Code 嵌入式调试扩展（[VS Code Marketplace 安装](https://marketplace.visualstudio.com/items?itemName=BakeSheep.emberprobe) · [GitHub](https://github.com/BakeSheep/EmberProbe-MCU-Flash-Debug)），内置 OpenOCD，提供**一键自动配置、ELF 烧录、断点单步调试、运行期实时变量与多通道波形观测、变量在线改写、外设寄存器查看**等完整功能。
 
-#### Using EmberProbe (Recommended)
+#### 在 EmberProbe 中使用（推荐）
 
-1. Install **EmberProbe** (`BakeSheep.emberprobe`) from the VS Code Marketplace and open your MCU project workspace.
-2. With your Near-DAP probe running from the previous step, expand **MCU Configuration** in the EmberProbe sidebar and click **Auto-detect Configuration**:
-   - EmberProbe automatically detects your `*.elf` firmware, target MCU, and the **`Near-DAP CMSIS-DAP`** probe.
-   - If multiple debug probes are attached, select `Near-DAP CMSIS-DAP` under **Connected probe**.
-3. **Direct Wi-Fi TCP (without running `start_virtual_dap.ps1`)**: Under **Manual Setup → Select Debugger**, use [tools/e528h-cmsis-dap-tcp.cfg](tools/e528h-cmsis-dap-tcp.cfg) after updating its `cmsis-dap tcp host` line to your probe's IP address.
-4. Click the sidebar actions to **flash firmware**, **start debugging**, or open **Live Watch / waveform charts**.
+1. 在 VS Code 扩展商店搜索安装 **EmberProbe**（`BakeSheep.emberprobe`），打开你的 MCU 工程工作区。
+2. 启动好上一步的 Near-DAP 探针后，在 VS Code 侧栏展开 EmberProbe 的 **「MCU 配置」**，点击 **「自动检测配置」**：
+   - EmberProbe 会自动匹配工程中的 `*.elf` 固件、MCU 目标以及已枚举的 **`Near-DAP CMSIS-DAP`** 探针。
+   - 如果电脑同时插着多台调试器，在 **「已连接调试器」** 列表中点选 `Near-DAP CMSIS-DAP` 即可锁定。
+3. **Wi-Fi 直连用户（未运行 `start_virtual_dap.ps1` 时）**：在 EmberProbe **「手动配置 → 选择调试器」** 中选用 [tools/e528h-cmsis-dap-tcp.cfg](tools/e528h-cmsis-dap-tcp.cfg)（使用前将其中的 `cmsis-dap tcp host` 地址改为你探针的局域网 IP）。
+4. 配置完成后，直接点击侧栏按钮即可开始 **烧录固件**、**启动调试** 或打开 **实时变量监控 / 波形图**。
 
-#### Other Compatible Debuggers (Optional)
+#### 其他兼容上位机（可选）
 
-Because Near-DAP presents a standard `CMSIS-DAP` interface, it also works with:
-- **Keil MDK / pyOCD / probe-rs**: Select `CMSIS-DAP` (`Near-DAP CMSIS-DAP`) in your debugger settings.
-- **OpenOCD CLI**:
-  - Virtual USB mode (NearLink / Wired / Wi-Fi bridge):
+如果习惯使用其他开发工具，Near-DAP 也原生兼容：
+- **Keil MDK / pyOCD / probe-rs**：在调试器设置中直接选择 `CMSIS-DAP`（`Near-DAP CMSIS-DAP`）。
+- **OpenOCD 命令行**：
+  - 虚拟 USB 模式（星闪 / 有线 / Wi-Fi 映射）：
     ```powershell
     openocd -f .\tools\e528h-cmsis-dap-usb.cfg -f target/stm32h7x.cfg
     ```
-  - Direct Wi-Fi TCP mode (OpenOCD builds with `cmsis-dap tcp`, replacing `<probe-ip>` with your probe's IP):
+  - Wi-Fi TCP 直连模式（支持 `cmsis-dap tcp` 的 OpenOCD，将 `<探针IP>` 替换为实际 IP）：
     ```powershell
-    openocd -f .\tools\e528h-cmsis-dap-tcp.cfg -c "cmsis-dap tcp host <probe-ip>" -f target/stm32h7x.cfg
+    openocd -f .\tools\e528h-cmsis-dap-tcp.cfg -c "cmsis-dap tcp host <探针IP>" -f target/stm32h7x.cfg
     ```
 
 ---
 
-## Status LED Guide
+## 板载指示灯说明
 
-The centered RGB LED indicates the active mode and link state:
+开发板正中的 RGB 灯会实时反映当前工作模式与通信状态：
 
-| LED Color | Meaning |
+| 灯光颜色 | 含义 |
 | --- | --- |
-| **Green** | **Wired** mode active |
-| **Blue** | **NearLink (SLE)** wireless mode (very slow breathing = waiting for peer; double-pulse = connecting; gentle breathing = ready) |
-| **Amber** | **Wi-Fi** mode (medium breathing = connecting / getting IP; gentle breathing = ready) |
-| **Red double-pulse** | Wi-Fi connection error, or an unauthorized IP tried to connect |
-| **Fast white pulse** | Board identification flash (to locate a specific physical board) |
+| **绿色** | 正在使用**有线模式** |
+| **蓝色** | 正在使用**星闪无线模式**（极慢呼吸 = 等待配对；双闪 = 连接中；柔和呼吸 = 已连上就绪） |
+| **琥珀色** | 正在使用**Wi-Fi 模式**（中速呼吸 = 配网/获取 IP 中；柔和呼吸 = 已就绪） |
+| **红色双闪** | Wi-Fi 连接异常，或拦截了未授权 IP 的连接请求 |
+| **白色快闪** | 正在响应闪灯定位（用于快速分辨手头多块开发板） |
 
-**Blink Rhythm:**
-- **Gentle breathing**: Connected and idle.
-- **Slow blink (~1 Hz)**: Normal CMSIS-DAP flashing or debugging.
-- **Fast blink / steady bright**: High-speed variable streaming.
+**闪烁节奏说明**：
+- **柔和呼吸**：已就绪待机。
+- **慢速闪烁（约 1 Hz）**：正常读写、单步、烧录等常规调试中。
+- **快速闪烁 / 高亮常亮**：高速变量采集推流中。
 
 ---
 
-## Multiple Boards & Tips
+## 多板环境与常见操作
 
-### Which physical board is `COMx`?
+### 桌上有好几块板子，分不清 `COMx` 对应哪一块？
 
-Make a board flash bright white for 3 seconds to locate it on your desk:
+运行定位命令，对应串口的那块板子会快闪白灯 3 秒：
 
 ```powershell
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Identify
 ```
 
-### Preventing cross-connections with 3+ boards nearby
+### 同一个房间里有多套 Near-DAP，如何防止连错板子？
 
-By default, a PC-side board connects to the strongest nearby idle board. In shared labs with multiple Near-DAP kits, bind your host board (`COMx`) and target board (`COMy`) to each other:
+两块板默认会自动连接信号最强的空闲设备。如果附近同时存在多套 Near-DAP，建议把主机板（`COMx`）和目标板（`COMy`）双向绑定：
 
 ```powershell
-# 1. Read each board's MAC address (shown as `local=...`; you can also list nearby targets with -RoleAction Scan)
+# 1. 分别查看两块板自身的 MAC 地址（输出中的 local 字段），也可使用 -RoleAction Scan 扫描附近目标板
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction Status
 .\tools\dap_bridge.ps1 -Port COMy -RoleAction Status
 
-# 2. Mutually bind both boards (saved across reboots)
-.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerSet -Peer <TARGET_MAC> -PeerSave
-.\tools\dap_bridge.ps1 -Port COMy -RoleAction PeerSet -Peer <HOST_MAC> -PeerSave
+# 2. 互相绑定（重启后依然有效）
+.\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerSet -Peer <目标板MAC> -PeerSave
+.\tools\dap_bridge.ps1 -Port COMy -RoleAction PeerSet -Peer <主机板MAC> -PeerSave
 ```
 
-To clear bindings or reset pairings later:
+以后如需解除绑定或重新配对，可执行：
 
 ```powershell
 .\tools\dap_bridge.ps1 -Port COMx -RoleAction PeerAnySave
@@ -255,46 +239,46 @@ To clear bindings or reset pairings later:
 
 ---
 
-## FAQ
+## 常见问题
 
-- **`usbip attach` fails when starting the virtual probe?**
-  Make sure `usbip-win2` is installed. Some Windows setups require running `start_virtual_dap.ps1` from an **Administrator** PowerShell terminal.
-- **An older IDE or tool doesn't detect `CMSIS-DAP`?**
-  For legacy tools that only support CMSIS-DAP v1 (HID), add `-Protocol hid`:
+- **启动虚拟 USB 调试器时提示 `usbip attach` 失败？**
+  请确认已安装 `usbip-win2`；部分 Windows 环境需要在**管理员权限**打开的 PowerShell 中运行 `start_virtual_dap.ps1`。
+- **部分老版本调试软件识别不到 `CMSIS-DAP`？**
+  部分仅支持旧版 CMSIS-DAP v1（HID）的工具，可以在启动命令末尾加上 `-Protocol hid`：
   ```powershell
   .\tools\start_virtual_dap.ps1 -Port COMx -Protocol hid
   ```
-- **Serial port access denied or busy?**
-  Close HiSpark BurnTool, serial monitors, or any other program holding the same `COM` port.
-- **Can wired, NearLink, and Wi-Fi interfere with each other on the same board?**
-  No. The board arbitrates access automatically (**Wired > NearLink > Wi-Fi**); simply plugging USB-C for power does not take over SWD. Reconnect your host debugger after switching modes.
+- **烧录或启动时提示串口打不开 / 被占用？**
+  请检查是否还开着 HiSpark BurnTool、串口调试助手或其他占用同一个 `COM` 口的程序。
+- **同一块板既插着 USB 线又开着无线，会冲突吗？**
+  不会。固件会按 **有线调试 > 星闪 > Wi-Fi** 自动分配使用权，单纯插着 USB-C 线供电不会抢占无线调试。切换连接方式后，在上位机重新连接即可。
 
 ---
 
-## Building from Source (Optional)
+## 从源码构建（可选）
 
-To compile the firmware packages yourself:
+如果你需要自行编译固件包：
 
-1. Obtain the [WS63 FBB SDK](https://gitcode.com/HiSpark/fbb_ws63) (verified commit: `aef5aca168ea0c067729dc66277c740827dd04c9`) and **HiSpark Studio Tools**.
-2. Place `fbb_ws63` beside this repository (or pass `-SdkDir`) and run from the repository root:
+1. 准备 [WS63 FBB SDK](https://gitcode.com/HiSpark/fbb_ws63)（已验证 Commit：`aef5aca168ea0c067729dc66277c740827dd04c9`）和 **HiSpark Studio Tools**。
+2. 将 `fbb_ws63` 放在本仓库同级目录（或通过 `-SdkDir` 指定路径），在仓库根目录运行：
    ```powershell
    .\build.ps1
    ```
-3. Output firmware packages: `build\unified\e528h-near-dap-all.fwpkg` (full package) and `build\unified\e528h-near-dap.fwpkg` (app upgrade only).
+3. 编译生成的固件位于 `build\unified\e528h-near-dap-all.fwpkg`（完整固件）和 `build\unified\e528h-near-dap.fwpkg`（仅应用升级）。
 
 ---
 
-## Further Reading
+## 延伸阅读
 
-- [SLE Performance Benchmarks (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 channel NearLink sampling and OpenOCD flashing benchmark archive
-- [Security Policy](SECURITY.md) — Threat model and guidance for trusted LAN / loopback use
-- [Wire & Control Protocol Spec](docs/protocol.md) — AT commands, framing, and transport internals for developers
-- [Contributing & Testing Guide](CONTRIBUTING.md)
+- [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 路星闪采样与 OpenOCD 烧录完整实测数据与分析
+- [安全说明与局域网边界](SECURITY.md) — 在公司或公共网络下使用 Wi-Fi / 调试接口前建议阅读
+- [通信协议与 AT 指令规范](docs/protocol.md) — 面向二次开发者的底层协议、指令表与工作机制
+- [参与贡献与离线测试指南](CONTRIBUTING.md)
 
 ---
 
-## License & Third-Party Notices
+## 许可证与第三方声明
 
-- **Near-DAP** is licensed under **GNU General Public License v3.0 or later** ([`LICENSE`](LICENSE)) with the **WS63 SDK Linking Exception** ([`LICENSE-EXCEPTION`](LICENSE-EXCEPTION)).
-- **Arm CMSIS-DAP** files under [`source/e528h_dap/cmsis_dap/`](source/e528h_dap/cmsis_dap/) are licensed under **Apache License 2.0** ([`LICENSE`](source/e528h_dap/cmsis_dap/LICENSE)); see [`NOTICE`](NOTICE) for modification details.
-- Check [`NOTICE`](NOTICE) and upstream SDK license terms before redistributing compiled `.fwpkg` images.
+- 本项目自研代码采用 **GNU General Public License v3.0 or later**（[`LICENSE`](LICENSE)）开源，并附带 **WS63 SDK 链接例外**（[`LICENSE-EXCEPTION`](LICENSE-EXCEPTION)）。
+- [`source/e528h_dap/cmsis_dap/`](source/e528h_dap/cmsis_dap/) 下的 Arm CMSIS-DAP 代码遵循 **Apache-2.0** 协议（[`LICENSE`](source/e528h_dap/cmsis_dap/LICENSE)），修改说明见 [`NOTICE`](NOTICE)。
+- 二次分发编译后的 `.fwpkg` 固件前，请查阅 [`NOTICE`](NOTICE) 与上游 SDK 的许可条款。

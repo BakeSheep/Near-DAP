@@ -55,7 +55,7 @@ if (-not $Python) {
         }
     }
 }
-$pythonPath = (Get-Command $Python -CommandType Application).Source
+$pythonPath = (Get-Command $Python -CommandType Application | Select-Object -First 1).Source
 
 $buildRoot = Join-Path $PSScriptRoot 'build/unified'
 $null = New-Item -ItemType Directory -Force -Path $buildRoot
