@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Security and concurrency hardening: bounded USB/IP `buf_len` validation, non-loopback bind warning, mutual exclusion between OpenOCD TCP bridge clients and USB/IP sessions, and graceful shutdown wait in `tools/start_virtual_dap.ps1`.
 
 ### Changed
+- Adopted Fast-R4 for SWD reads. The firmware disables Turbo, adds four NOPs before sampling SWDIO and uses DS0 on SWCLK. The Wi-Fi host recognizes both the original and Fast-R4 firmware identifiers for transfer aborts.
 - Expanded CMSIS-DAP transport packets to 1024 bytes on binary UART, SLE and TCP. USB/IP v2 retains its 512-byte bulk limit and HID retains 64-byte reports.
 - Added circular UART RX DMA with interrupt fallback and an opt-in TCP bridge pipeline depth.
 - Switched default USB VID/PID to the official `pid.codes` test range (`0x1209:0x0001`) pending dedicated PID registration upon public release.

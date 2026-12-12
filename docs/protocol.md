@@ -93,6 +93,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
 
 ### CMSIS-DAP Capabilities & Hardware Pins
 
+- **Fast-R4 timing**: The board reports `Near-DAP 2 Fast-R4` through `DAP_Info(0x09)`. Standard transfers use Fast timing for clock requests of 8 MHz or higher. Turbo is disabled. Read bits include four extra NOPs before the GPIO sample, including raw SWD sequences. Requested clocks do not measure the physical SWCLK frequency.
 - **Packet size**: Binary UART, SLE and TCP can carry 1024-byte CMSIS-DAP packets. Use the negotiated `DAP_Info(PacketSize)` for the connected transport. The virtual USB/IP v2 bridge limits this value to the bulk endpoint size (up to 512 bytes). HID uses 64-byte reports and one in-flight command.
 - **SWD Pins**: `SWDIO = RX1 (GPIO_16)`, `SWCLK = IO12 (GPIO_12)`, optional 4th-wire open-drain `nRESET = IO13 (GPIO_13)` (pulled up internally while connected so 3-wire users leave `IO13` unconnected with zero impact; released high-Z with pull disabled on `DAP_Disconnect`).
 - **Timestamps, Delays & Retries**: `TIMESTAMP_CLOCK = 1 MHz` (`uapi_tcxo_get_us()`), non-blocking `DAP_Delay` (`>=2 ms` yields RTOS CPU), time-budgeted SWD `WAIT` (`80 ms`) / `MATCH` (`100 ms`) retries allowing up to `8000` counts for Flash programming while remaining immediately abortable via `DAP_TransferAbort`.
@@ -162,7 +163,7 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
   - `4` = Autonomous Stream Control Response (`Len <= 1024`, `Reserved = 0`)
   - `5` = Unsolicited Autonomous Stream Data Batch (`Len <= 1452`, byte 7 = `frame_seq & 0xFF`, `1452 + 8 = 1460 B` full TCP MSS)
 - **OpenOCD compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. The Wi-Fi firmware reports `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility. The host `OpenOcdTcpBridge` uses the same default. For clients that support pipelining, pass `max_packet_count` to its constructor to increase the cap up to the backend's advertised depth.
-- A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host checks `DAP_Info(Product Firmware Version) = Near-DAP 2` before using this behavior with a remote endpoint.
+- A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host enables this behavior for the exact `DAP_Info(0x09)` strings `Near-DAP 2` and `Near-DAP 2 Fast-R4`. The TCP bridge continues to advertise `Near-DAP 2`.
 - The host retires the TCP connection when a stream control reply times out or carries the wrong subcommand. The same connection carries all bytes of a frame. The probe closes the connection when a send fails.
 - **Low-Latency Wi-Fi Firmware Optimizations & Resilience**:
   - Disables small-packet TX A-MSDU while Wi-Fi DAP is active (`hwifi_set_amsdu_tx_active(0)`).

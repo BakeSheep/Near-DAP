@@ -19,7 +19,7 @@
 #define IO_PORT_WRITE_CYCLES 10U
 #define DELAY_SLOW_CYCLES 4U
 #define DELAY_FAST_CYCLES 5U
-#define DAP_SWJ_TURBO_CLOCK 12000000U
+/* Leave DAP_SWJ_TURBO_CLOCK undefined. Requests >= 8 MHz use Fast timing. */
 #define DAP_DEFAULT_SWJ_CLOCK 100000U
 #define DAP_DEFAULT_PORT 1U
 #define DAP_SWD 1U
@@ -120,6 +120,12 @@ static inline __attribute__((always_inline)) void PIN_SWDIO_OUT(uint32_t value)
 }
 
 #define PIN_SWDIO_IN() PIN_SWDIO_TMS_IN()
+/* Extend the low phase of read bits only. Keep the GPIO load after the four NOPs. */
+static inline __attribute__((always_inline)) void PIN_SWDIO_SAMPLE_DELAY(void)
+{
+    __asm__ volatile ("nop\n\tnop\n\tnop\n\tnop" ::: "memory");
+}
+
 #define TIMESTAMP_GET() ((uint32_t)uapi_tcxo_get_us())
 
 /* Optional 4th wire open-drain nRESET on IO13 (GPIO_13); 3-wire SWD users leave it unconnected. */
@@ -166,7 +172,7 @@ uint8_t e528h_dap_get_serial_string(char *str);
 #define DAP_GetTargetBoardNameString(str) e528h_dap_no_string(str)
 static inline uint8_t DAP_GetProductFirmwareVersionString(char *str)
 {
-    static const char version[] = "Near-DAP 2";
+    static const char version[] = "Near-DAP 2 Fast-R4";
     memcpy(str, version, sizeof(version));
     return sizeof(version);
 }

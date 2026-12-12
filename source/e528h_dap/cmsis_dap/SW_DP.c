@@ -28,6 +28,7 @@
  * Section 4(b): added GCC -O2 pragma, placed Fast/Turbo SWD transfer paths in
  * .patch.text.on.itcm (Slow in .patch.text.on.sram), added balanced Fast/Turbo
  * half-cycle delays, out-of-loop XOR-fold parity, and cached clock_delay.
+ * Made Turbo optional and added a board delay before sampling SWDIO.
  *---------------------------------------------------------------------------*/
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -67,6 +68,7 @@ static inline __attribute__((always_inline)) void pin_delay_fast_high(void)
   __NOP(); __NOP(); __NOP();
 }
 
+#if defined(DAP_SWJ_TURBO_CLOCK)
 static inline __attribute__((always_inline)) void pin_delay_turbo_low(void)
 {
   __NOP(); __NOP(); __NOP();
@@ -75,6 +77,7 @@ static inline __attribute__((always_inline)) void pin_delay_turbo_low(void)
 static inline __attribute__((always_inline)) void pin_delay_turbo_high(void)
 {
 }
+#endif
 
 
 // SW Macros
@@ -98,6 +101,7 @@ static inline __attribute__((always_inline)) void pin_delay_turbo_high(void)
 #define SW_READ_BIT(bit)                \
   PIN_SWCLK_CLR();                      \
   PIN_DELAY_LOW();                      \
+  PIN_SWDIO_SAMPLE_DELAY();             \
   bit = PIN_SWDIO_IN();                 \
   PIN_SWCLK_SET();                      \
   PIN_DELAY_HIGH()
@@ -315,11 +319,13 @@ attr static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *data) {    
 #define PIN_DELAY_HIGH() pin_delay_fast_high()
 SWD_TransferFunction(Fast, SWD_ITCM_FUNC)
 
+#if defined(DAP_SWJ_TURBO_CLOCK)
 #undef  PIN_DELAY_LOW
 #undef  PIN_DELAY_HIGH
 #define PIN_DELAY_LOW()  pin_delay_turbo_low()
 #define PIN_DELAY_HIGH() pin_delay_turbo_high()
 SWD_TransferFunction(Turbo, SWD_ITCM_FUNC)
+#endif
 
 #undef  PIN_DELAY_LOW
 #undef  PIN_DELAY_HIGH
@@ -334,11 +340,13 @@ SWD_TransferFunction(Slow, SWD_SRAM_FUNC)
 //   return:  ACK[2:0]
 SWD_ITCM_ENTRY uint8_t SWD_Transfer(uint32_t request, uint32_t *data) {
   uint8_t fast = DAP_Data.fast_clock;
-  if (fast == 1U) {
-    return SWD_TransferFast(request, data);
-  }
+#if defined(DAP_SWJ_TURBO_CLOCK)
   if (fast >= 2U) {
     return SWD_TransferTurbo(request, data);
+  }
+#endif
+  if (fast != 0U) {
+    return SWD_TransferFast(request, data);
   }
   return SWD_TransferSlow(request, data);
 }

@@ -19,6 +19,7 @@ static errcode_t set_tx1_input(void)
     if (ret != ERRCODE_SUCC) {
         return ret;
     }
+    (void)uapi_pin_set_pull(GPIO_15, PIN_PULL_TYPE_DISABLE);
     return uapi_pin_set_mode(GPIO_15, PIN_MODE_0);
 }
 
@@ -124,9 +125,9 @@ void e528h_dap_port_off(void)
 
 void e528h_dap_port_setup(void)
 {
-    /* Moderate drive strength gives crisp 8-12 MHz SWD edges without excessive overshoot. */
-    (void)uapi_pin_set_ds(DAP_SWDIO_PIN, PIN_DS_3);
-    (void)uapi_pin_set_ds(DAP_SWCLK_PIN, PIN_DS_3);
+    /* Use DS0 on IO12 to soften SWCLK edges. The WS63 HAL may not support drive selection on RX1. */
+    (void)uapi_pin_set_ds(DAP_SWDIO_PIN, PIN_DS_0);
+    (void)uapi_pin_set_ds(DAP_SWCLK_PIN, PIN_DS_0);
     /* Preload SWDIO/SWCLK latches HIGH before enabling output drivers to prevent low attach glitches. */
     PIN_SWDIO_TMS_SET();
     PIN_SWCLK_TCK_SET();

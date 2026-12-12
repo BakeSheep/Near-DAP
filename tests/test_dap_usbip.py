@@ -958,6 +958,24 @@ class TestNearDapUsbip(unittest.TestCase):
             worker.join(timeout=3)
         self.assertFalse(errors)
 
+    def test_tcp_transfer_abort_checks_exact_firmware_response(self) -> None:
+        for name, supported in (
+            (b"Near-DAP 2\x00", True),
+            (b"Near-DAP 2 Fast-R4\x00", True),
+            (b"Near-DAP 2 Fast-R40\x00", False),
+            (b"Near-DAP 2 Fast-R4", False),
+            (b"", False),
+        ):
+            with self.subTest(name=name):
+                probe = Mock(spec=near_dap.WifiTcpDapBackend)
+                probe.exchange.side_effect = [
+                    b"\x00\x02\x00\x04",
+                    b"\x00\x00",
+                    bytes([0, len(name)]) + name,
+                ]
+                near_dap.WifiTcpDapBackend._probe_info(probe)
+                self.assertEqual(probe._supports_transfer_abort, supported)
+
     def test_tcp_transfer_abort_completes_only_the_original_request(self) -> None:
         started = threading.Event()
         cancelled = threading.Event()

@@ -32,7 +32,32 @@ flowchart LR
     TGT <-->|"SWCLK / SWDIO / GND"| MCU
 ```
 
-## 实测性能表现（星闪 SLE 无线模式）
+## STM32H750 有线开发基线（Fast-R4）
+
+2026-12-12 在同一块 E528H 和同一块 STM32H750 上对照测试。采用 **Fast-R4**，保留 IO12（SWCLK）和 RX1（SWDIO），关闭 Turbo，在读取 SWDIO 前增加 4 个 NOP。D5 仅用于故障诊断。
+
+| DPIDR 读取测试 | Fast-R4 | D5 |
+| --- | ---: | ---: |
+| 标准读取正确次数 | 11500/11500 | 11500/11500 |
+| 原始帧校验通过次数 | 1000/1000 | 1000/1000 |
+| 重连后读取正确次数 | 100/100 | 100/100 |
+| 首轮完整返回且逐字正确的块数 | 1600/1600 | 1599/1600 |
+| 8 MHz 请求档满包吞吐量中位数 | 106.15 KiB/s | 45.05 KiB/s |
+
+在 500 kHz、2 MHz、4 MHz 和 8 MHz 四个请求档下，每轮分别测试 16 字和 128 字的块读取。Fast-R4 追加一轮后累计通过 3200/3200 块，230400 个字均为 `0x6BA02477`。D5 在 500 kHz 的一次 128 字请求中返回 36 个字后报错 `0x08`。
+
+在仓库根目录用 PowerShell 复测满包吞吐量。串口为 2 Mbps，窗口为 1，每个 1024 字节响应含 255 个数据字。取三轮 `dpidr_block.swd_KiB_per_s` 的中位数。
+
+```powershell
+$port = Read-Host '有线探针串口'
+1..3 | ForEach-Object {
+    python tools/benchmark_dap.py --serial-port $port --swd-khz 8000 --samples 120 --warmup 12
+}
+```
+
+以上频率为软件请求值，实际 SWCLK 未用仪器测量。这组数据仅覆盖 H750 有线 DPIDR 读取，F407 兼容性、无线传输和 Flash 烧录仍需单独验证。
+
+## 历史性能数据（星闪 SLE 无线模式）
 
 以下数据均在 STM32H750（双板星闪 PHY=4M / MCS=10 / 2 Mbps UART）实板环境下测得：
 

@@ -50,6 +50,7 @@ from .constants import (
     DAP_HID_PACKET_SIZE,
     DAP_PACKET_SIZE,
     DAP_PRODUCT_FW_VERSION,
+    DAP_PRODUCT_FW_VERSION_R4,
     DEFAULT_HIGH_BAUD,
     DEFAULT_SLE_INTERVAL,
     DEFAULT_WIRED_HIGH_BAUD,
@@ -1953,7 +1954,12 @@ class WifiTcpDapBackend(DapBackend):
             if raw_sn:
                 self._serial = raw_sn
         version = self.exchange(b"\x00\x09")
-        self._supports_transfer_abort = version == bytes([0x00, len(DAP_PRODUCT_FW_VERSION)]) + DAP_PRODUCT_FW_VERSION
+        # TransferAbort has no reply on these endpoints. Unknown peers may reply,
+        # which would shift the FIFO by one, so match the entire DAP_Info frame.
+        self._supports_transfer_abort = any(
+            version == bytes([0x00, len(name)]) + name
+            for name in (DAP_PRODUCT_FW_VERSION, DAP_PRODUCT_FW_VERSION_R4)
+        )
 
     def _fallback_error_reply(self, trimmed: bytes) -> bytes:
         return _dap_error_reply(trimmed)

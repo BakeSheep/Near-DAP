@@ -24,9 +24,10 @@ Third-Party Components and Notices
      Extended DELAY_FAST_CYCLES macro and PIN_DELAY_FAST() from 0..3 up to
      0..8 NOP cycles for 160 MHz WS63 SWD timing calibration.
    - source/e528h_dap/cmsis_dap/SW_DP.c:
-     Added GCC -O2 pragma, placed hot SWD transfer functions in the
-     .patch.text.on.sram section (SWD_HOT_FUNC), and cached DAP_Data.clock_delay
-     in a local variable to minimize flash-wait jitter on WS63.
+     Added the GCC -O2 pragma, placed the fast paths in ITCM and the slow
+     path in SRAM, and cached DAP_Data.clock_delay. Adjusted half-cycle
+     delays and parity calculation. Made Turbo optional and added a board
+     delay before sampling SWDIO in transfers and raw sequences.
 
 2. External Build Dependency (Not Bundled in This Repository)
    - HiSpark WS63 FBB SDK (fbb_ws63): https://gitcode.com/HiSpark/fbb_ws63
