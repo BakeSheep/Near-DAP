@@ -20,7 +20,7 @@
 #include "tcxo.h"
 #include "timer.h"
 
-/* 1500-byte MTU + DLE lets 512-byte CMSIS-DAP packets travel in a single SLE air frame. */
+/* 1500-byte MTU + DLE lets 1024-byte CMSIS-DAP packets travel in a single SLE air frame. */
 #define SLE_DAP_MTU 1500U
 #define SLE_DAP_MIN_MTU (DAP_PACKET_SIZE + sizeof(uint32_t) + 8U)
 #define SLE_DAP_INTERVAL 0x0CU

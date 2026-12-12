@@ -10,7 +10,7 @@ import struct
 from .constants import (
     CMSIS_DAP_V2_GUID,
     DAP_HID_PACKET_SIZE,
-    DAP_PACKET_SIZE,
+    DAP_USB_MAX_PACKET_SIZE,
     DEFAULT_BCD_DEVICE,
     MS_OS_VENDOR_CODE,
     USB_SPEED_FULL,
@@ -119,7 +119,7 @@ class VirtualCmsisDapDescriptors:
         pid: int,
         serial_number: str,
         busid: str = "1-1",
-        max_packet_size: int = DAP_PACKET_SIZE,
+        max_packet_size: int = DAP_USB_MAX_PACKET_SIZE,
     ) -> None:
         self.protocol = protocol
         self.vid = vid
@@ -128,8 +128,9 @@ class VirtualCmsisDapDescriptors:
         self.busid = busid
         self.serial_number = serial_number
         if protocol == "v2":
-            self.max_packet_size = 512 if max_packet_size >= 512 else 64
-            self.usb_speed = USB_SPEED_HIGH if self.max_packet_size == 512 else USB_SPEED_FULL
+            high_speed = max_packet_size >= DAP_USB_MAX_PACKET_SIZE
+            self.max_packet_size = DAP_USB_MAX_PACKET_SIZE if high_speed else 64
+            self.usb_speed = USB_SPEED_HIGH if high_speed else USB_SPEED_FULL
         else:
             self.max_packet_size = DAP_HID_PACKET_SIZE
             self.usb_speed = USB_SPEED_FULL

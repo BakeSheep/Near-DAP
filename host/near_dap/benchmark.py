@@ -16,7 +16,7 @@ from contextlib import closing, redirect_stdout
 from typing import Optional
 
 from .backends import SerialDapBackend
-from .constants import TCP_REQ_TYPE, TCP_RSP_TYPE, TCP_SIGNATURE
+from .constants import DAP_PACKET_SIZE, TCP_REQ_TYPE, TCP_RSP_TYPE, TCP_SIGNATURE
 from .protocol import recv_exact
 
 TCP_HEADER = struct.Struct("<IHBB")
@@ -31,7 +31,7 @@ def read_tcp_response(connection: socket.socket) -> bytes:
     if header is None:
         raise OSError("DAP peer closed before sending a response")
     signature, length, packet_type, reserved = TCP_HEADER.unpack(header)
-    if signature != TCP_SIGNATURE or packet_type != TCP_RSP_TYPE or reserved or not 1 <= length <= 512:
+    if signature != TCP_SIGNATURE or packet_type != TCP_RSP_TYPE or reserved or not 1 <= length <= DAP_PACKET_SIZE:
         raise ValueError(f"Invalid CMSIS-DAP response header: {header.hex()}")
     payload = recv_exact(connection, length)
     if payload is None:
@@ -102,7 +102,7 @@ def benchmark(exchange, args, exchange_batch=None) -> dict:
     if not size or len(size) != 4 or size[:2] != b"\x00\x02":
         raise ValueError("Probe did not return DAP_Info(PacketSize)")
     packet_size = int.from_bytes(size[2:], "little")
-    if not 64 <= packet_size <= 512:
+    if not 64 <= packet_size <= DAP_PACKET_SIZE:
         raise ValueError(f"Unsupported probe packet size: {packet_size}")
     result: dict = {
         "product": product[2:].rstrip(b"\x00").decode("utf-8"),

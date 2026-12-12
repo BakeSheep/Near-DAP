@@ -10,11 +10,15 @@
 #include "DAP.h"
 #include "soc_osal.h"
 #include "tcxo.h"
+#include "timer.h"
 #include "uart.h"
 #include "uart_porting.h"
 #if defined(CONFIG_UART_SUPPORT_DMA)
 #include "dma.h"
+#include "dma_porting.h"
 #include "hal_dma.h"
+#include "hal_dmac_v151_regs_def.h"
+#include "hal_uart.h"
 #endif
 
 #define BIN_MAGIC_0 0xA5U
@@ -75,11 +79,18 @@
 #define BIN_STATUS_PAYLOAD_SIZE 53U
 #define BIN_STATUS_GIT_SHA_SIZE 8U
 
-#define BIN_UART_DRIVER_RX_SIZE 1024U
-#define BIN_RX_RING_SIZE 4096U
+#define BIN_UART_DRIVER_RX_SIZE 2048U
+#define BIN_RX_RING_SIZE 8192U
 #define BIN_RX_RING_MASK (BIN_RX_RING_SIZE - 1U)
+#define BIN_RX_DMA_NODES 4U
+#define BIN_RX_DMA_NODE_BYTES (BIN_RX_RING_SIZE / BIN_RX_DMA_NODES)
+#define BIN_RX_DMA_POLL_MIN_US 150U
+#define BIN_RX_DMA_POLL_ACTIVE_US 200U
+#define BIN_RX_DMA_POLL_IDLE_US 1000U
+#define BIN_RX_DMA_POLL_MAX_US 2000U
+#define BIN_RX_DMA_ACTIVE_WINDOW_US 50000ULL
 #define BIN_ENTER_DELAY_MS 25U
-#define BIN_FRAME_TIMEOUT_MS 25U
+#define BIN_FRAME_TIMEOUT_MS 50U
 
 #define BIN_CACHE_SLOTS 8U
 #define BIN_INFLIGHT_SLOTS 8U
@@ -155,10 +166,29 @@ typedef struct {
 } bin_stream_host_stats_t;
 
 static uint8_t g_uart_drv_rx_buf[BIN_UART_DRIVER_RX_SIZE];
-static uint8_t g_rx_ring[BIN_RX_RING_SIZE];
+static uint8_t g_rx_ring[BIN_RX_RING_SIZE] __attribute__((aligned(64)));
 static volatile uint32_t g_rx_head;
 static volatile uint32_t g_rx_tail;
 static volatile bool g_rx_sem_signaled;
+
+#if defined(CONFIG_UART_SUPPORT_DMA)
+typedef struct {
+    uint32_t src_addr;
+    uint32_t dst_addr;
+    uint32_t next;
+    dma_ctrl_data_t ctrl;
+} bin_rx_dma_lli_t;
+
+_Static_assert(sizeof(bin_rx_dma_lli_t) == 16U, "DMAC V151 LLI node must be 16 bytes");
+_Static_assert(BIN_RX_DMA_NODE_BYTES < 4096U, "DMAC V151 transfer size must be < 4096");
+
+static bin_rx_dma_lli_t g_uart_rx_lli[BIN_RX_DMA_NODES] __attribute__((aligned(64)));
+static volatile bool g_uart_rx_dma_active;
+static uint8_t g_uart_rx_dma_ch = (uint8_t)DMA_CHANNEL_NONE;
+#endif
+static timer_handle_t g_bin_rx_poll_timer;
+static bool g_bin_rx_poll_timer_ready;
+static volatile bool g_bin_rx_poll_timer_armed;
 
 static bin_tx_slot_t g_tx_ring[BIN_TX_RING_SLOTS];
 static volatile uint32_t g_tx_head;
@@ -228,6 +258,8 @@ static uint8_t g_wired_dap_rsp[DAP_PACKET_SIZE];
 static uint8_t g_cached_rsp_copy[DAP_PACKET_SIZE];
 static uint8_t g_async_rsp[DAP_PACKET_SIZE];
 static uint8_t g_sle_stream_req_copy[DAP_PACKET_SIZE];
+static bin_wired_request_t g_wired_rx_req;
+static bin_wired_request_t g_wired_tx_req;
 
 static bin_reply_cache_entry_t g_reply_cache[BIN_CACHE_SLOTS];
 static uint8_t g_reply_cache_next;
@@ -1030,8 +1062,188 @@ bool e528h_dap_bin_stream_available(void)
     return g_sle_stream_session_id == 0U && e528h_dap_bin_stream_tx_idle();
 }
 
+static void bin_rx_poll_timer_cb(uintptr_t data)
+{
+    (void)data;
+    unsigned int irq = osal_irq_lock();
+    g_bin_rx_poll_timer_armed = false;
+    bool need_up = !g_rx_sem_signaled;
+    if (need_up) {
+        g_rx_sem_signaled = true;
+    }
+    osal_irq_restore(irq);
+    if (need_up && g_bin_sem_ready) {
+        osal_sem_up(&g_bin_sem);
+    }
+}
+
+#if defined(CONFIG_UART_SUPPORT_DMA)
+static void bin_rx_dma_inv_range(uint32_t start, uint32_t end)
+{
+#if defined(CONFIG_SUPPORT_DATA_CACHE)
+    if (start == end) {
+        return;
+    }
+    if (end > start) {
+        uint32_t a = start & ~63U;
+        uint32_t b = (end + 63U) & ~63U;
+        if (b > BIN_RX_RING_SIZE) {
+            b = BIN_RX_RING_SIZE;
+        }
+        osal_dcache_region_inv(g_rx_ring + a, b - a);
+    } else {
+        uint32_t a = start & ~63U;
+        osal_dcache_region_inv(g_rx_ring + a, BIN_RX_RING_SIZE - a);
+        if (end > 0U) {
+            uint32_t b = (end + 63U) & ~63U;
+            if (b > BIN_RX_RING_SIZE) {
+                b = BIN_RX_RING_SIZE;
+            }
+            osal_dcache_region_inv(g_rx_ring, b);
+        }
+    }
+#else
+    (void)start;
+    (void)end;
+#endif
+}
+
+static void bin_rx_dma_sync_head(void)
+{
+    if (!g_uart_rx_dma_active || g_uart_rx_dma_ch >= B_DMA_CHANNEL_MAX_NUM) {
+        return;
+    }
+    dma_v151_regs_t *dma_regs = (dma_v151_regs_t *)(uintptr_t)g_dma_base_addr;
+    uint32_t dest = dma_regs->ch_config[g_uart_rx_dma_ch].dest;
+    uint32_t base = (uint32_t)(uintptr_t)g_rx_ring;
+    if (dest < base || dest > base + BIN_RX_RING_SIZE) {
+        return;
+    }
+    uint32_t new_head = (dest - base) & BIN_RX_RING_MASK;
+    uint32_t old_head = g_rx_head;
+    if (new_head != old_head) {
+        bin_rx_dma_inv_range(old_head, new_head);
+        __asm__ volatile("" ::: "memory");
+        g_rx_head = new_head;
+    }
+}
+
+static void bin_uart_frame_err_cb(uint32_t *buffer, uint32_t length)
+{
+    (void)buffer;
+    (void)length;
+    g_bin_rx_error_streak = g_bin_rx_error_streak + 1U;
+    if (!g_rx_sem_signaled && g_bin_sem_ready) {
+        g_rx_sem_signaled = true;
+        osal_sem_up(&g_bin_sem);
+    }
+}
+
+static bool start_uart0_rx_dma(void)
+{
+    if (!g_uart_dma_inited || !g_bin_rx_poll_timer_ready) {
+        return false;
+    }
+    uint32_t uart_data_addr = 0U;
+    if (hal_uart_ctrl(UART_BUS_0, UART_CTRL_GET_DMA_DATA_ADDR, (uintptr_t)&uart_data_addr) != ERRCODE_SUCC ||
+        uart_data_addr == 0U) {
+        return false;
+    }
+    uint8_t ch = uapi_dma_get_lli_channel(HAL_DMA_BURST_TRANSACTION_LENGTH_1, HAL_DMA_HANDSHAKING_UART_L_RX);
+    if (ch >= B_DMA_CHANNEL_MAX_NUM) {
+        return false;
+    }
+    dma_ch_user_peripheral_config_t user_cfg = {
+        .src = uart_data_addr,
+        .dest = (uint32_t)(uintptr_t)g_rx_ring,
+        .transfer_num = BIN_RX_DMA_NODE_BYTES,
+        .src_handshaking = HAL_DMA_HANDSHAKING_UART_L_RX,
+        .dest_handshaking = 0U,
+        .trans_type = HAL_DMA_TRANS_PERIPHERAL_TO_MEMORY_DMA,
+        .trans_dir = HAL_DMA_TRANSFER_DIR_PERIPHERAL_TO_MEM,
+        .priority = HAL_DMA_CH_PRIORITY_3,
+        .src_width = HAL_DMA_TRANSFER_WIDTH_8,
+        .dest_width = HAL_DMA_TRANSFER_WIDTH_8,
+        .burst_length = HAL_DMA_BURST_TRANSACTION_LENGTH_1,
+        .src_increment = HAL_DMA_ADDRESS_INC_NO_CHANGE,
+        .dest_increment = HAL_DMA_ADDRESS_INC_INCREMENT,
+        .protection = 1U,
+    };
+    if (uapi_dma_configure_peripheral_transfer_lli(ch, &user_cfg, NULL) != ERRCODE_SUCC) {
+        (void)uapi_dma_end_transfer(ch);
+        return false;
+    }
+
+    dma_ctrl_data_t ctrl;
+    ctrl.d32 = 0U;
+    ctrl.b.transfersize = BIN_RX_DMA_NODE_BYTES;
+    ctrl.b.sbsize = HAL_DMA_BURST_TRANSACTION_LENGTH_1;
+    ctrl.b.dbsize = HAL_DMA_BURST_TRANSACTION_LENGTH_1;
+    ctrl.b.swsize = HAL_DMA_TRANSFER_WIDTH_8;
+    ctrl.b.dwsize = HAL_DMA_TRANSFER_WIDTH_8;
+    ctrl.b.src_ms_sel = HAL_DMA_MASTER_SELECT_0;
+    ctrl.b.dest_ms_sel = HAL_DMA_MASTER_SELECT_0;
+    ctrl.b.src_inc = 0U;
+    ctrl.b.dest_inc = 1U;
+    ctrl.b.protection = 1U;
+    ctrl.b.tc_int_en = 0U; /* Circular ring: never fire TC ISR or release handshaking. */
+
+    for (uint32_t i = 0U; i < BIN_RX_DMA_NODES; i++) {
+        g_uart_rx_lli[i].src_addr = uart_data_addr;
+        g_uart_rx_lli[i].dst_addr = (uint32_t)(uintptr_t)(g_rx_ring + i * BIN_RX_DMA_NODE_BYTES);
+        g_uart_rx_lli[i].next = (uint32_t)(uintptr_t)&g_uart_rx_lli[(i + 1U) % BIN_RX_DMA_NODES];
+        g_uart_rx_lli[i].ctrl = ctrl;
+    }
+#if defined(CONFIG_SUPPORT_DATA_CACHE)
+    osal_dcache_region_clean(g_uart_rx_lli, sizeof(g_uart_rx_lli));
+    osal_dcache_region_clean(g_rx_ring, sizeof(g_rx_ring));
+    osal_dcache_region_inv(g_rx_ring, sizeof(g_rx_ring));
+#endif
+
+    dma_v151_regs_t *dma_regs = (dma_v151_regs_t *)(uintptr_t)g_dma_base_addr;
+    dma_regs->ch_config[ch].src = g_uart_rx_lli[0].src_addr;
+    dma_regs->ch_config[ch].dest = g_uart_rx_lli[0].dst_addr;
+    dma_regs->ch_config[ch].ctrl = g_uart_rx_lli[0].ctrl;
+    dma_regs->ch_config[ch].lli.d32 = g_uart_rx_lli[0].next;
+    dma_cfg_data_t ch_cfg;
+    ch_cfg.d32 = dma_regs->ch_config[ch].cfg.d32;
+    ch_cfg.b.tc_int_mask = 0U;
+    dma_regs->ch_config[ch].cfg = ch_cfg;
+
+    if (uapi_dma_start_transfer(ch) != ERRCODE_SUCC) {
+        (void)uapi_dma_end_transfer(ch);
+        return false;
+    }
+    g_uart_rx_dma_ch = ch;
+    g_uart_rx_dma_active = true;
+    return true;
+}
+
+static void stop_uart0_rx_dma(void)
+{
+    if (g_bin_rx_poll_timer_ready) {
+        (void)uapi_timer_stop(g_bin_rx_poll_timer);
+        g_bin_rx_poll_timer_armed = false;
+    }
+    unsigned int irq = osal_irq_lock();
+    bool active = g_uart_rx_dma_active;
+    uint8_t ch = g_uart_rx_dma_ch;
+    g_uart_rx_dma_active = false;
+    g_uart_rx_dma_ch = (uint8_t)DMA_CHANNEL_NONE;
+    osal_irq_restore(irq);
+    if (active && ch < B_DMA_CHANNEL_MAX_NUM) {
+        (void)uapi_dma_end_transfer(ch);
+    }
+}
+#else
+static inline void bin_rx_dma_sync_head(void)
+{
+}
+#endif
+
 bool e528h_dap_bin_rx_pending(void)
 {
+    bin_rx_dma_sync_head();
     return g_bin_active && (g_rx_head != g_rx_tail || g_resync_pos < g_resync_len);
 }
 
@@ -1168,6 +1380,7 @@ static void switch_uart0_to_binary(uint32_t baudrate)
         .parity = UART_PARITY_NONE,
     };
     bool use_tx_dma = false;
+    bool use_rx_dma = false;
 #if defined(CONFIG_UART_SUPPORT_DMA)
     if (!g_uart_dma_inited) {
         if (uapi_dma_init() == ERRCODE_SUCC && uapi_dma_open() == ERRCODE_SUCC) {
@@ -1175,14 +1388,15 @@ static void switch_uart0_to_binary(uint32_t baudrate)
         }
     }
     use_tx_dma = g_uart_dma_inited;
+    use_rx_dma = g_uart_dma_inited && g_bin_rx_poll_timer_ready;
 #endif
     uart_extra_attr_t extra_attr = {
         .tx_dma_enable = use_tx_dma,
         .tx_int_threshold = use_tx_dma
                                 ? UART_FIFO_INT_TX_LEVEL_1_2
                                 : ((baudrate >= 1500000U) ? UART_FIFO_INT_TX_LEVEL_1_2 : UART_FIFO_INT_TX_LEVEL_1_4),
-        .rx_dma_enable = false,
-        .rx_int_threshold = (baudrate <= 921600U) ? UART_FIFO_INT_RX_LEVEL_1_CHARACTER : UART_FIFO_INT_RX_LEVEL_1_4,
+        .rx_dma_enable = use_rx_dma,
+        .rx_int_threshold = UART_FIFO_INT_RX_LEVEL_1_CHARACTER,
     };
     uart_buffer_config_t buf_cfg = {
         .rx_buffer_size = sizeof(g_uart_drv_rx_buf),
@@ -1222,11 +1436,36 @@ static void switch_uart0_to_binary(uint32_t baudrate)
         return;
     }
     (void)osal_irq_set_priority(UART_0_IRQN, 5U);
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    if (use_rx_dma && start_uart0_rx_dma()) {
+        (void)uapi_uart_register_frame_error_callback(UART_BUS_0, bin_uart_frame_err_cb);
+    } else {
+        if (use_rx_dma) {
+            extra_attr.rx_dma_enable = false;
+            (void)uapi_uart_deinit(UART_BUS_0);
+            if (uapi_uart_init(UART_BUS_0, &pins, &attr, &extra_attr, &buf_cfg) != ERRCODE_SUCC) {
+                g_bin_active = false;
+                g_uart_tx_dma_active = false;
+                g_bin_baudrate = 115200U;
+                e528h_dap_sle_set_async_mode(false);
+                at_uart_init();
+                return;
+            }
+            (void)osal_irq_set_priority(UART_0_IRQN, 5U);
+        }
+        (void)uapi_uart_register_rx_callback(
+            UART_BUS_0,
+            UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE,
+            16U,
+            bin_uart_rx_cb);
+    }
+#else
     (void)uapi_uart_register_rx_callback(
         UART_BUS_0,
         UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE,
         16U,
         bin_uart_rx_cb);
+#endif
     g_bin_baudrate = baudrate;
     g_uart_tx_dma_active = use_tx_dma;
     g_bin_active = true;
@@ -1256,6 +1495,9 @@ static void switch_uart0_to_at(void)
         osal_msleep(1U);
     }
     wait_uart0_tx_idle(50U);
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    stop_uart0_rx_dma();
+#endif
     g_bin_baudrate = 115200U;
     g_uart_tx_dma_active = false;
     g_bin_rx_error_streak = 0U;
@@ -1292,17 +1534,17 @@ static void wait_wired_commands(void)
 static int bin_wired_task(void *arg)
 {
     (void)arg;
-    bin_wired_request_t req;
     for (;;) {
-        uint32_t size = sizeof(req);
-        if (osal_msg_queue_read_copy(g_wired_commands, &req, &size, OSAL_WAIT_FOREVER) != OSAL_SUCCESS) {
+        uint32_t size = sizeof(g_wired_rx_req);
+        if (osal_msg_queue_read_copy(g_wired_commands, &g_wired_rx_req, &size, OSAL_WAIT_FOREVER) != OSAL_SUCCESS) {
             continue;
         }
         if (!g_wired_retiring) {
             const e528h_dap_session_t session = { E528H_STREAM_SINK_UART, g_wired_generation };
-            uint16_t len = e528h_dap_execute(req.packet, req.len, g_wired_dap_rsp, session, req.native);
-            store_reply_cache(BIN_CMD_DAP_WIRED, req.seq, BIN_STATUS_OK, g_wired_dap_rsp, len);
-            send_bin_frame(BIN_CMD_DAP_WIRED, BIN_STATUS_OK, req.seq, g_wired_dap_rsp, len);
+            uint16_t len = e528h_dap_execute(g_wired_rx_req.packet, g_wired_rx_req.len, g_wired_dap_rsp, session,
+                                             g_wired_rx_req.native);
+            store_reply_cache(BIN_CMD_DAP_WIRED, g_wired_rx_req.seq, BIN_STATUS_OK, g_wired_dap_rsp, len);
+            send_bin_frame(BIN_CMD_DAP_WIRED, BIN_STATUS_OK, g_wired_rx_req.seq, g_wired_dap_rsp, len);
         }
         unsigned int irq = osal_irq_lock();
         g_wired_pending--;
@@ -1313,12 +1555,14 @@ static int bin_wired_task(void *arg)
 
 static bool queue_wired_command(uint16_t seq, const uint8_t *payload, uint16_t len, bool native)
 {
-    bin_wired_request_t req = { .seq = seq, .len = len, .native = native };
-    (void)memcpy(req.packet, payload, len);
+    g_wired_tx_req.seq = seq;
+    g_wired_tx_req.len = len;
+    g_wired_tx_req.native = native;
+    (void)memcpy(g_wired_tx_req.packet, payload, len);
     unsigned int irq = osal_irq_lock();
     g_wired_pending++;
     osal_irq_restore(irq);
-    if (osal_msg_queue_write_copy(g_wired_commands, &req, offsetof(bin_wired_request_t, packet) + len,
+    if (osal_msg_queue_write_copy(g_wired_commands, &g_wired_tx_req, offsetof(bin_wired_request_t, packet) + len,
                                   0) == OSAL_SUCCESS) {
         return true;
     }
@@ -1938,6 +2182,7 @@ static int bin_worker_task(void *arg)
     bin_parse_state_t state = BIN_PARSE_MAGIC_0;
     uint16_t idx = 0U;
     uint16_t body_len = 0U;
+    uint64_t parse_last_rx_us = 0ULL;
     uint8_t esc_win[6] = {0};
 
     for (;;) {
@@ -1949,6 +2194,7 @@ static int bin_worker_task(void *arg)
             state = BIN_PARSE_MAGIC_0;
             idx = 0U;
             body_len = 0U;
+            parse_last_rx_us = 0ULL;
             g_resync_pos = 0U;
             g_resync_len = 0U;
             (void)memset(esc_win, 0, sizeof(esc_win));
@@ -1968,12 +2214,16 @@ static int bin_worker_task(void *arg)
             switch_uart0_to_at();
             state = BIN_PARSE_MAGIC_0;
             idx = 0U;
+            parse_last_rx_us = 0ULL;
             (void)memset(esc_win, 0, sizeof(esc_win));
             continue;
         }
 
+        bin_rx_dma_sync_head();
         bool exited = false;
+        bool consumed_any = false;
         while (g_resync_pos < g_resync_len || g_rx_tail != g_rx_head) {
+            consumed_any = true;
             if (state == BIN_PARSE_BODY) {
                 uint16_t rem = (uint16_t)(body_len - idx);
                 if (g_resync_pos < g_resync_len) {
@@ -1995,6 +2245,7 @@ static int bin_worker_task(void *arg)
                     }
                 }
                 if (idx < body_len) {
+                    bin_rx_dma_sync_head();
                     continue;
                 }
                 uint8_t type = g_rx_hdr[0];
@@ -2046,6 +2297,7 @@ static int bin_worker_task(void *arg)
                 if (exited) {
                     break;
                 }
+                bin_rx_dma_sync_head();
                 continue;
             }
 
@@ -2104,10 +2356,90 @@ static int bin_worker_task(void *arg)
             if (exited) {
                 break;
             }
+            if (g_rx_tail == g_rx_head && g_resync_pos == g_resync_len) {
+                bin_rx_dma_sync_head();
+            }
         }
         if (exited) {
             continue;
         }
+        if (consumed_any) {
+            parse_last_rx_us = uapi_tcxo_get_us();
+        }
+
+#if defined(CONFIG_UART_SUPPORT_DMA)
+        if (g_uart_rx_dma_active) {
+            bin_rx_dma_sync_head();
+            if (g_rx_head != g_rx_tail || g_pending_enter_baud != 0U || should_fallback_on_rx_errors()) {
+                continue;
+            }
+            uint64_t now = uapi_tcxo_get_us();
+            if (state != BIN_PARSE_MAGIC_0 && parse_last_rx_us != 0ULL && now >= parse_last_rx_us &&
+                (now - parse_last_rx_us) >= (uint64_t)BIN_FRAME_TIMEOUT_MS * 1000ULL) {
+                if (state == BIN_PARSE_BODY) {
+                    uint8_t type = g_rx_hdr[0];
+                    uint16_t seq = get_u16_le(g_rx_hdr + 2);
+                    if (type >= BIN_CMD_PING && type <= BIN_CMD_REBOOT && type != BIN_CMD_TRANSFER_ABORT) {
+                        if (g_seq_armed && seq == g_expected_seq) {
+                            g_gap_nacked = true;
+                        }
+                        send_bin_frame(type, BIN_STATUS_CRC_ERR, seq, NULL, 0U);
+                    }
+                    if (idx > 0U && g_resync_pos == g_resync_len) {
+                        uint16_t resync_at = idx;
+                        for (uint16_t k = 0U; k + 1U < idx; k++) {
+                            if (g_rx_body[k] == BIN_MAGIC_0 && g_rx_body[k + 1U] == BIN_MAGIC_1) {
+                                resync_at = k;
+                                break;
+                            }
+                        }
+                        if (resync_at < idx) {
+                            uint16_t rem_bytes = (uint16_t)(idx - resync_at);
+                            (void)memcpy(g_resync_buf, g_rx_body + resync_at, rem_bytes);
+                            g_resync_pos = 0U;
+                            g_resync_len = rem_bytes;
+                        }
+                    }
+                }
+                state = BIN_PARSE_MAGIC_0;
+                idx = 0U;
+                continue;
+            }
+
+            uint32_t step_us = BIN_RX_DMA_POLL_IDLE_US;
+            if (state == BIN_PARSE_BODY && body_len > idx) {
+                uint32_t rem = (uint32_t)(body_len - idx);
+                uint32_t byte_us = (g_bin_baudrate >= 2000000U) ? 5U : ((g_bin_baudrate >= 1500000U) ? 7U : 11U);
+                step_us = rem * byte_us + 50U;
+                if (step_us < BIN_RX_DMA_POLL_MIN_US) {
+                    step_us = BIN_RX_DMA_POLL_MIN_US;
+                } else if (step_us > BIN_RX_DMA_POLL_MAX_US) {
+                    step_us = BIN_RX_DMA_POLL_MAX_US;
+                }
+            } else if ((now >= g_bin_last_valid_rx_us && (now - g_bin_last_valid_rx_us) < BIN_RX_DMA_ACTIVE_WINDOW_US) ||
+                       has_active_inflight()) {
+                step_us = BIN_RX_DMA_POLL_ACTIVE_US;
+            }
+
+            unsigned int irq = osal_irq_lock();
+            g_rx_sem_signaled = false;
+            bool need_arm = !g_bin_rx_poll_timer_armed;
+            if (need_arm) {
+                g_bin_rx_poll_timer_armed = true;
+            }
+            osal_irq_restore(irq);
+
+            if (need_arm) {
+                if (uapi_timer_start(g_bin_rx_poll_timer, step_us, bin_rx_poll_timer_cb, 0U) != ERRCODE_SUCC) {
+                    bin_rx_poll_timer_cb(0U);
+                    osal_msleep(1U);
+                    continue;
+                }
+            }
+            (void)osal_sem_down_timeout(&g_bin_sem, 10U);
+            continue;
+        }
+#endif
 
         unsigned int irq = osal_irq_lock();
         if (g_rx_head != g_rx_tail || g_pending_enter_baud != 0U || should_fallback_on_rx_errors()) {
@@ -2202,6 +2534,9 @@ void e528h_dap_bin_start(void)
     }
     if (osal_sem_init(&g_uart_tx_done_sem, 0) == OSAL_SUCCESS) {
         g_uart_tx_done_sem_ready = true;
+    }
+    if (uapi_timer_create(TIMER_INDEX_1, &g_bin_rx_poll_timer) == ERRCODE_SUCC) {
+        g_bin_rx_poll_timer_ready = true;
     }
     if (!g_bin_tx_mutex_ready || !g_bin_state_mutex_ready || !g_tx_ready_sem_ready ||
         osal_msg_queue_create("bin_wired", BIN_INFLIGHT_SLOTS, &g_wired_commands, 0,

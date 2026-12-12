@@ -159,10 +159,12 @@ class UsbipSession:
             req, op = item
             try:
                 rsp = op.result()
-                if self.desc.protocol == "hid" and len(req) >= 2 and req[0] == 0x00 and len(rsp) >= 3 and rsp[0] == 0x00:
+                if len(req) >= 2 and req[0] == 0x00 and len(rsp) >= 3 and rsp[0] == 0x00:
                     if req[1] == 0xFF and len(rsp) == 4 and rsp[1] == 0x02:
-                        rsp = bytes([0x00, 0x02, DAP_HID_PACKET_SIZE, 0x00])
-                    elif req[1] == 0xFE and len(rsp) == 3 and rsp[1] == 0x01:
+                        reported_size = struct.unpack_from("<H", rsp, 2)[0]
+                        if reported_size > self.desc.max_packet_size:
+                            rsp = struct.pack("<BBH", 0x00, 0x02, self.desc.max_packet_size)
+                    elif self.desc.protocol == "hid" and req[1] == 0xFE and len(rsp) == 3 and rsp[1] == 0x01:
                         rsp = bytes([0x00, 0x01, 0x01])
             except Exception as exc:
                 if self.verbose:

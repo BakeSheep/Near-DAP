@@ -838,11 +838,12 @@ class SerialDapBackend(DapBackend):
         timeout_s: float = 1.5,
     ) -> Optional[Tuple[int, bytes]]:
         seq = self._alloc_seq()
-        frame = encode_bin_frame(msg_type, seq, payload)
+        max_payload = max(DAP_PACKET_SIZE, self._packet_size)
+        frame = encode_bin_frame(msg_type, seq, payload, max_payload=max_payload)
         self._serial.write(frame)
         deadline = time.monotonic() + timeout_s
         while True:
-            parsed = pop_bin_frame(self._bin_rx_buf, max_payload=DAP_PACKET_SIZE)
+            parsed = pop_bin_frame(self._bin_rx_buf, max_payload=max_payload)
             if parsed is not None:
                 r_type, r_status, r_seq, r_payload = parsed
                 if r_type == msg_type and r_seq == seq:
@@ -867,8 +868,8 @@ class SerialDapBackend(DapBackend):
             key = (msg_type, use_seq)
             with self._pending_lock:
                 self._pending[key] = op
-            frame = encode_bin_frame(msg_type, use_seq, payload)
             try:
+                frame = encode_bin_frame(msg_type, use_seq, payload, max_payload=max(DAP_PACKET_SIZE, self._packet_size))
                 self._enqueue_bin_tx(frame)
             except Exception:
                 with self._pending_lock:
@@ -1523,7 +1524,7 @@ class SerialDapBackend(DapBackend):
             with self._pending_lock:
                 self._pending[key] = op
             try:
-                frame = encode_bin_frame(cmd, seq, trimmed)
+                frame = encode_bin_frame(cmd, seq, trimmed, max_payload=max(DAP_PACKET_SIZE, self._packet_size))
                 self._enqueue_bin_tx(frame)
             except Exception:
                 with self._pending_lock:
@@ -1578,7 +1579,14 @@ class SerialDapBackend(DapBackend):
                     if crc_retries > 2:
                         time.sleep(0.002)
                     if op.prepare_retry():
-                        self._enqueue_bin_tx(encode_bin_frame(op._cmd, op._seq, op._trimmed))
+                        self._enqueue_bin_tx(
+                            encode_bin_frame(
+                                op._cmd,
+                                op._seq,
+                                op._trimmed,
+                                max_payload=max(DAP_PACKET_SIZE, self._packet_size),
+                            )
+                        )
                     continue
                 reply = None
                 break
@@ -1590,7 +1598,14 @@ class SerialDapBackend(DapBackend):
                 print(f"[Near-DAP] Binary frame timeout (seq={op._seq}, attempt={timeout_idx}), retrying...")
             time.sleep(0.02)
             if op.prepare_retry():
-                self._enqueue_bin_tx(encode_bin_frame(op._cmd, op._seq, op._trimmed))
+                self._enqueue_bin_tx(
+                    encode_bin_frame(
+                        op._cmd,
+                        op._seq,
+                        op._trimmed,
+                        max_payload=max(DAP_PACKET_SIZE, self._packet_size),
+                    )
+                )
 
         if reply is None and self.wireless and not self._resolve_stop.is_set():
             if op._trimmed[0] == 0x00:  # ID_DAP_Info local fallback while target offline
@@ -1930,7 +1945,7 @@ class WifiTcpDapBackend(DapBackend):
         rsp_sz = self.exchange(bytes([0x00, 0xFF]))
         if len(rsp_sz) >= 4 and rsp_sz[0] == 0x00 and rsp_sz[1] == 0x02:
             pkt_sz = struct.unpack_from("<H", rsp_sz, 2)[0]
-            if 64 <= pkt_sz <= 1024:
+            if 64 <= pkt_sz <= DAP_PACKET_SIZE:
                 self._packet_size = pkt_sz
         rsp_sn = self.exchange(bytes([0x00, 0x03]))
         if len(rsp_sn) >= 3 and rsp_sn[0] == 0x00 and rsp_sn[1] > 0:

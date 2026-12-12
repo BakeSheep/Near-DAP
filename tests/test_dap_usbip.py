@@ -2999,6 +2999,82 @@ class TestNearDapUsbip(unittest.TestCase):
         finally:
             backend.close()
 
+    def test_binary_frame_1024_byte_limit(self) -> None:
+        payload_1024 = bytes((i * 7) & 0xFF for i in range(1024))
+        frame_1024 = near_dap.encode_bin_frame(near_dap.BIN_CMD_DAP_SLE, 0x0042, payload_1024)
+        rx = bytearray(frame_1024)
+        self.assertEqual(near_dap.pop_bin_frame(rx), (near_dap.BIN_CMD_DAP_SLE, 0, 0x0042, payload_1024))
+        with self.assertRaises(ValueError):
+            near_dap.encode_bin_frame(near_dap.BIN_CMD_DAP_SLE, 1, b"\x00" * 1025)
+
+    def test_usbip_v2_limits_large_dap_packets_to_bulk_endpoint_size(self) -> None:
+        backend = near_dap.MockDapBackend("NEARDAP-1024TEST", packet_size=1024, packet_count=6)
+        desc = near_dap.VirtualCmsisDapDescriptors(
+            protocol="v2",
+            vid=near_dap.DEFAULT_VID,
+            pid=near_dap.DEFAULT_PID,
+            serial_number=backend.get_serial_number(),
+            max_packet_size=backend.packet_size,
+        )
+        self.assertEqual(desc.max_packet_size, 512)
+        usbip = near_dap.UsbipServer("127.0.0.1", 0, desc, backend)
+        t_usbip = threading.Thread(target=usbip.serve_forever, daemon=True)
+        t_usbip.start()
+        try:
+            with socket.create_connection(("127.0.0.1", usbip.bound_port), timeout=2.0) as s:
+                s.sendall(struct.pack(">HHI32s", near_dap.USBIP_VERSION, near_dap.OP_REQ_IMPORT, 0, b"1-1"))
+                self.assertIsNotNone(near_dap.recv_exact(s, 8 + 312))
+                st, ln, _ = usbip_submit(s, 1, near_dap.USBIP_DIR_OUT, 1, 2, out_data=b"\x00\xff")
+                self.assertEqual((st, ln), (0, 2))
+                st, ln, rsp = usbip_submit(s, 2, near_dap.USBIP_DIR_IN, 1, 512)
+                self.assertEqual((st, ln, rsp), (0, 4, struct.pack("<BBH", 0x00, 0x02, 512)))
+        finally:
+            usbip.stop()
+            t_usbip.join(timeout=2.0)
+
+    def test_tcp_bridge_1024_byte_blocks_and_pipeline_cap(self) -> None:
+        backend = near_dap.MockDapBackend("NEARDAP-1024TEST", packet_size=1024, packet_count=6)
+
+        def send_tcp(sock: socket.socket, payload: bytes) -> None:
+            sock.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(payload), near_dap.TCP_REQ_TYPE, 0) + payload)
+
+        def recv_tcp(sock: socket.socket) -> bytes:
+            hdr = near_dap.recv_exact(sock, 8)
+            self.assertIsNotNone(hdr)
+            sig, length, ptype, _rsv = struct.unpack("<IHBB", hdr)
+            self.assertEqual((sig, ptype), (near_dap.TCP_SIGNATURE, near_dap.TCP_RSP_TYPE))
+            body = near_dap.recv_exact(sock, length)
+            self.assertIsNotNone(body)
+            return body
+
+        for cap, expected_count in ((1, 1), (3, 3), (6, 6), (7, 6)):
+            bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, backend, max_packet_count=cap)
+            t_tcp = threading.Thread(target=bridge.serve_forever, daemon=True)
+            t_tcp.start()
+            try:
+                with socket.create_connection(("127.0.0.1", bridge.bound_port), timeout=2.0) as c:
+                    # DAP_Info(PacketSize) returns full 1024 B over TCP
+                    send_tcp(c, b"\x00\xff")
+                    self.assertEqual(recv_tcp(c), struct.pack("<BBH", 0x00, 0x02, 1024))
+                    # DAP_Info(PacketCount) respects max_packet_count cap
+                    send_tcp(c, b"\x00\xfe")
+                    self.assertEqual(recv_tcp(c), bytes([0x00, 0x01, expected_count]))
+                    # 254-word write (5 + 254*4 = 1021 B) and 255-word read (4 + 255*4 = 1024 B)
+                    write_req = struct.pack("<BBHB", 0x06, 0x00, 254, 0x00) + (b"\x12\x34\x56\x78" * 254)
+                    send_tcp(c, write_req)
+                    self.assertEqual(recv_tcp(c), struct.pack("<BHB", 0x06, 254, 0x01))
+                    # Pipeline 6 back-to-back 1024 B reads before draining responses
+                    read_req = struct.pack("<BBHB", 0x06, 0x00, 255, 0x02)
+                    for _ in range(6):
+                        send_tcp(c, read_req)
+                    for _ in range(6):
+                        rsp = recv_tcp(c)
+                        self.assertEqual(len(rsp), 1024)
+                        self.assertEqual(rsp[:4], struct.pack("<BHB", 0x06, 255, 0x01))
+            finally:
+                bridge.stop()
+                t_tcp.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

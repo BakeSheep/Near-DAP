@@ -16,7 +16,7 @@ This document summarizes the control and transport protocols implemented by the 
 | `AT+E5SCAN?` | List nearby Near-DAP targets seen during recent `HOST` scanning, sorted by priority (`pinned-to-us > unpinned > pinned-to-other`) then RSSI (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
 | `AT+E5SCAN[=<MS>]` | Run an active multi-target SLE discovery scan without auto-connecting (`200..3000 ms`, default `1200 ms`, `1` = default), then restore the previous role and print sorted `+E5SCAN:` entries. Returns `ERROR` while an SLE stream or target session is active. |
 | `AT+E5ID[=<MS>]` | Flash the onboard WS2812 LED fast-pulsing white to locate the physical board (`0..10000 ms`, default `3000 ms`; `0` cancels). |
-| `AT+E5VER?` | Query firmware version, capabilities, link RSSI, Wi-Fi summary, and build commit: `+E5VER:<FW_VER>,<PROTO_VER>,<PKT_SIZE>,<MAX_STREAM_VARS>,<SWD_OWNER>,<SLE_RSSI>,<FEATURES_HEX>,<WIFI_STATE>,<WIFI_RSSI>,<GIT_SHA>` (e.g. `+E5VER:0.2.0,2,512,48,NONE,-26,007F,OFF,0,1b1e152`). |
+| `AT+E5VER?` | Query firmware version, capabilities, link RSSI, Wi-Fi summary, and build commit: `+E5VER:<FW_VER>,<PROTO_VER>,<PKT_SIZE>,<MAX_STREAM_VARS>,<SWD_OWNER>,<SLE_RSSI>,<FEATURES_HEX>,<WIFI_STATE>,<WIFI_RSSI>,<GIT_SHA>` (e.g. `+E5VER:0.2.0,2,1024,48,NONE,-26,007F,OFF,0,1b1e152`). |
 | `AT+E5BIN[=<BAUD>]` | Upgrade UART0 to echo-free binary framing (`115200`, `460800`, `921600`, `1500000`, `2000000`; default `2000000` if omitted) |
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
 | `AT+E5WIFI=<SSID_HEX>,<KEY_HEX>,<IPV4>[,SAVE]` | Connect to 2.4 GHz WPA2-PSK Wi-Fi and start TCP DAP server on port `4441` allowing only `<IPV4>`. RAM-only by default; append `,SAVE` to persist into WS63 NV Key `0x5281` for auto-reconnect on boot. |
@@ -31,12 +31,12 @@ For `DAP_Transfer` and `DAP_TransferBlock`, the tagged `+E5DAP:<TAG4><HEX>` line
 
 ## 2. High-Speed Binary UART Protocol (`AT+E5BIN`)
 
-After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested baud rate using framed binary messages so stray SDK log lines can be skipped cleanly:
+After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested baud rate using framed binary messages so stray SDK log lines can be skipped cleanly:
 
 ```text
 +--------+------+--------+-------+-------+--------------------+--------+
 | Magic  | Type | Flags/ |  Seq  |  Len  |      Payload       | CRC-16 |
-| 0xA55A |  u8  | Status | u16le | u16le |   0..512 bytes     | u16le  |
+| 0xA55A |  u8  | Status | u16le | u16le |   0..1024 bytes    | u16le  |
 +--------+------+--------+-------+-------+--------------------+--------+
   2 B      1 B     1 B      2 B     2 B        Len B              2 B
 ```
@@ -45,8 +45,8 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 - Request flag bit 0 on `DAP_WIRED` and `DAP_SLE` identifies the native Near-DAP backend for the fast activity indicator. Use zero for standard CMSIS-DAP clients. Older firmware ignores request flags. For replies this byte encodes the response status.
 - **Command Types (`Type`)**:
   - `0x01` `PING` — returns 53-byte status payload (29-byte v2 base + 6-byte pinned peer MAC + 8-byte v0.2 capability/RSSI block + 2-byte Wi-Fi state/RSSI + 8-byte build Git SHA; older 29/35/43-byte firmware remains compatible).
-  - `0x02` `DAP_WIRED` — executes local SWD CMSIS-DAP command (up to 512 B).
-  - `0x03` `DAP_SLE` — executes SLE-forwarded CMSIS-DAP command (up to 512 B, up to 6 in-flight).
+  - `0x02` `DAP_WIRED` — executes local SWD CMSIS-DAP command (up to 1024 B).
+  - `0x03` `DAP_SLE` — executes SLE-forwarded CMSIS-DAP command (up to 1024 B, up to 6 in-flight).
   - `0x04` `SET_ROLE` — `[mode (0=AUTO,1=HOST,2=TARGET,3=UNPAIR), persist]`.
   - `0x05` `EXIT_BIN` — replies OK, drains TX, and restores UART0 to 115200 AT mode.
   - `0x06` `SET_PEER` — `[pinned (0/1), persist (0/1), optional 6-byte MAC]`.
@@ -62,7 +62,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - `0x10` `REBOOT` — retires the binary session, replies `OK`, drains UART TX, and performs a clean chip reboot.
 - **Response status** is `0x00` OK, `0x01` SLE link unavailable, `0x02` parameter error or failed management action, `0x03` CRC/ordering NACK, `0x04` unknown command, or `0x05` busy.
 - **UART Self-Recovery**: If UART0 is in high-speed binary mode (`>115200` baud) and receives `4+` UART framing/break errors after at least `250 ms` without valid binary frames (for example, when a tool opens the port at 115200 AT after a crashed bridge), or receives ASCII `AT+E5` / `AT+RST` while quiet (`>=250 ms` since the last valid binary frame), firmware cleanly retires the binary session and falls back to `115200` AT mode automatically.
-- **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 25 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
+- **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 50 ms truncated-frame timeout. Hosts start a new session before submitting requests. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
 
 ### 53-Byte Status Payload (`<BBHIBBBBBHH` + 6B local MAC + 6B peer MAC + 6B pinned MAC + 8B v0.2 extension + 2B Wi-Fi summary + 8B build Git SHA)
 
@@ -70,7 +70,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 | --- | --- | --- |
 | 0 | `u8` | Protocol version (`2` with `NEW_SESSION` and `TRANSFER_ABORT`) |
 | 1 | `u8` | Flags: bit0 `sle_enabled`, bit1 `connected`, bit2 `host_ready`, bit3 `peer_pinned`, bit4 `advertising`, bit5 `scanning`, bit6 `pipelined`, bit7 `stream_supported` |
-| 2 | `u16le` | `DAP_PACKET_SIZE` (`512`) |
+| 2 | `u16le` | `DAP_PACKET_SIZE` (`1024`; older firmware may report `512`) |
 | 4 | `u32le` | Current UART baud rate |
 | 8 | `u8` | Saved boot mode (`0=AUTO`, `1=HOST`, `2=TARGET`) |
 | 9 | `u8` | Active role (`0=TARGET`, `1=HOST`) |
@@ -93,6 +93,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
 
 ### CMSIS-DAP Capabilities & Hardware Pins
 
+- **Packet size**: Binary UART, SLE and TCP can carry 1024-byte CMSIS-DAP packets. Use the negotiated `DAP_Info(PacketSize)` for the connected transport. The virtual USB/IP v2 bridge limits this value to the bulk endpoint size (up to 512 bytes). HID uses 64-byte reports and one in-flight command.
 - **SWD Pins**: `SWDIO = RX1 (GPIO_16)`, `SWCLK = IO12 (GPIO_12)`, optional 4th-wire open-drain `nRESET = IO13 (GPIO_13)` (pulled up internally while connected so 3-wire users leave `IO13` unconnected with zero impact; released high-Z with pull disabled on `DAP_Disconnect`).
 - **Timestamps, Delays & Retries**: `TIMESTAMP_CLOCK = 1 MHz` (`uapi_tcxo_get_us()`), non-blocking `DAP_Delay` (`>=2 ms` yields RTOS CPU), time-budgeted SWD `WAIT` (`80 ms`) / `MATCH` (`100 ms`) retries allowing up to `8000` counts for Flash programming while remaining immediately abortable via `DAP_TransferAbort`.
 - **Atomic Batches & Busy Connect**: Supports `ID_DAP_ExecuteCommands (0x7F)` (non-nested, excluding `Connect`/`Disconnect`/`TransferAbort`); `DAP_Connect` returns `[0x02, 0x00]` (`DAP_PORT_DISABLED`) when a higher-priority session holds the SWD port.
@@ -112,7 +113,7 @@ After replying `+E5BIN:OK,<BAUD>,512` and `OK`, UART0 switches to the requested 
   - While single-board Wi-Fi DAP is `READY`, while a wired USB-UART DAP session holds the local SWD port, or throughout an active wired binary session (`BIN_SESSION_FLAG_WIRED` / wired DAP traffic until exit or role switch), `TARGET` SLE radio is paused so nearby unpinned SLE hosts cannot hijack the target board between debug operations.
 - **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10` (fallback `2M PHY / MCS 8`), default `0x0C` (`1.50 ms`) interactive connection interval (automatically boosted to `0x20` / `4.00 ms` while SLE autonomous streaming runs and restored on stop unless overridden by `SET_INTV`), `1.5 s` (`0x96`) supervision timeout, zero slave latency, and periodic idle RSSI polling (`sle_read_remote_device_rssi`).
 - **Air Frame**:
-  - `[tag (u32le), dap_payload (1..512 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
+  - `[tag (u32le), dap_payload (1..1024 B)]` — normal CMSIS-DAP request / reply. The binary UART host assigns its own radio tag so delayed radio replies cannot match reused UART sequence numbers.
     The two high bits of binary DAP tags are `10` for standard clients and `11` for the native backend. SLE targets echo the tag.
   - `[0x53430000 | seq16, ctrl_payload]` — autonomous stream control request / reply.
   - `[0x53440000 | frame_seq16, stream_batch_payload (24..1452 B)]` — unidirectional Target → Host stream batch notification (`~1200 B` default, zero per-frame ACK).
@@ -155,12 +156,12 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
 ```
 
 - `Type`:
-  - `1` = CMSIS-DAP Request (`Len <= 512`, `Reserved = 0`)
-  - `2` = CMSIS-DAP Response (`Len <= 512`, `Reserved = 0`)
-  - `3` = Autonomous Stream Control Request (`Len <= 512`, `Reserved = 0`)
-  - `4` = Autonomous Stream Control Response (`Len <= 512`, `Reserved = 0`)
+  - `1` = CMSIS-DAP Request (`Len <= 1024`, `Reserved = 0`)
+  - `2` = CMSIS-DAP Response (`Len <= 1024`, `Reserved = 0`)
+  - `3` = Autonomous Stream Control Request (`Len <= 1024`, `Reserved = 0`)
+  - `4` = Autonomous Stream Control Response (`Len <= 1024`, `Reserved = 0`)
   - `5` = Unsolicited Autonomous Stream Data Batch (`Len <= 1452`, byte 7 = `frame_seq & 0xFF`, `1452 + 8 = 1460 B` full TCP MSS)
-- **OpenOCD Compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. Both the Wi-Fi firmware and host `OpenOcdTcpBridge` report `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility (`near_dap`'s `WifiTcpDapBackend` / `TcpDapBackend` restores pipeline depth `6` for USB/IP v2 clients).
+- **OpenOCD compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. The Wi-Fi firmware reports `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility. The host `OpenOcdTcpBridge` uses the same default. For clients that support pipelining, pass `max_packet_count` to its constructor to increase the cap up to the backend's advertised depth.
 - A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host checks `DAP_Info(Product Firmware Version) = Near-DAP 2` before using this behavior with a remote endpoint.
 - The host retires the TCP connection when a stream control reply times out or carries the wrong subcommand. The same connection carries all bytes of a frame. The probe closes the connection when a send fails.
 - **Low-Latency Wi-Fi Firmware Optimizations & Resilience**:

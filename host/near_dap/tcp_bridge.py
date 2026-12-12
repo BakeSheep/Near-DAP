@@ -50,12 +50,21 @@ class OpenOcdTcpBridge:
     Only one TCP debug client is served at a time so stateful SWD sequences
     cannot be interleaved by a concurrent connection. Standard OpenOCD clients
     using only ``TCP_REQ_TYPE`` (1) receive ``TCP_RSP_TYPE`` (2) with
-    ``DAP_Info(PacketCount)`` capped to 1 and never see unsolicited stream frames.
+    ``DAP_Info(PacketCount)`` capped to 1 by default and never see unsolicited
+    stream frames. Clients supporting pipelining can opt into a larger cap.
     """
 
-    def __init__(self, host: str, port: int, backend: DapBackend, verbose: bool = False) -> None:
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        backend: DapBackend,
+        verbose: bool = False,
+        max_packet_count: int = 1,
+    ) -> None:
         self.backend = backend
         self.verbose = verbose
+        self._max_packet_count = max(1, int(max_packet_count))
         self._state_cond = threading.Condition()
         self._client_state = "idle"  # "idle" | "active" | "closing"
         self._stop = threading.Event()
@@ -179,9 +188,12 @@ class OpenOcdTcpBridge:
                     rsp = op.result()
                     if client_closed.is_set():
                         continue
-                    # OpenOCD's cmsis_dap_tcp backend breaks on non-blocking peek_socket when packet_count > 1.
-                    if is_pkt_count_query and len(rsp) >= 3 and rsp[0] == 0x00 and rsp[1] == 0x01 and rsp[2] > 1:
-                        rsp = bytes([0x00, 0x01, 1]) + rsp[3:]
+                    # Unpatched Windows OpenOCD's cmsis_dap_tcp backend breaks on non-blocking peek when
+                    # packet_count > 1; callers opt into pipelining via max_packet_count > 1 once patched.
+                    if is_pkt_count_query and len(rsp) >= 3 and rsp[:2] == b"\x00\x01":
+                        pkt_count_cap = max(1, min(self._max_packet_count, self.backend.packet_count))
+                        if rsp[2] > pkt_count_cap:
+                            rsp = bytes([0x00, 0x01, pkt_count_cap]) + rsp[3:]
                     send_tcp_frame(TCP_RSP_TYPE, rsp)
                 except Exception as exc:
                     if self.verbose:
