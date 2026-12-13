@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "core/session.h"
 #include "DAP_config.h"
 
 #define DAP_AT_MAX_PACKET_SIZE 64U
@@ -66,29 +67,6 @@
 #define STREAM_STATUS_TIMER_FAIL 4U
 #define STREAM_STATUS_STOP_TIMEOUT 5U
 #define STREAM_STATUS_UNAVAILABLE 6U
-
-typedef enum {
-    E528H_DAP_NONE = -1,
-    /* Active transports are ordered from highest to lowest SWD priority. */
-    E528H_STREAM_SINK_UART = 0,
-    E528H_STREAM_SINK_SLE = 1,
-    E528H_STREAM_SINK_WIFI = 2,
-} e528h_stream_sink_t;
-
-typedef struct {
-    e528h_stream_sink_t sink;
-    uint32_t generation;
-} e528h_dap_session_t;
-
-static inline bool e528h_dap_same_session(e528h_dap_session_t a, e528h_dap_session_t b)
-{
-    return a.sink == b.sink && a.generation == b.generation;
-}
-
-static inline bool e528h_dap_higher_priority(e528h_stream_sink_t candidate, e528h_stream_sink_t current)
-{
-    return candidate != E528H_DAP_NONE && (current == E528H_DAP_NONE || candidate < current);
-}
 
 #define SLE_TAG_MASK 0xFFFF0000U
 #define SLE_TAG_STREAM_CTRL 0x53430000U /* "SC" */

@@ -5,7 +5,13 @@
  */
 
 #include "DAP_config.h"
+#include "board/resources.h"
 #include "gpio.h"
+
+_Static_assert(DAP_SWDIO_PIN == E528H_BOARD_PIN_SWDIO, "SWDIO pin mismatch with board/resources.h");
+_Static_assert(DAP_SWCLK_PIN == E528H_BOARD_PIN_SWCLK, "SWCLK pin mismatch with board/resources.h");
+_Static_assert(DAP_NRESET_PIN == E528H_BOARD_PIN_NRESET, "nRESET pin mismatch with board/resources.h");
+_Static_assert(GPIO_15 == E528H_BOARD_PIN_TX1_HIZ, "TX1 high-Z pin mismatch with board/resources.h");
 #include "pinctrl.h"
 #include "soc_osal.h"
 #include "uart.h"

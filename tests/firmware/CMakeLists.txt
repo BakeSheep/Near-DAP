@@ -83,3 +83,9 @@ near_dap_add_fw_test(test_uart_lifetime
     "${CMAKE_CURRENT_LIST_DIR}/test_uart_lifetime.c"
     "${NEAR_DAP_FW_DIR}/transport/uart0_state.c"
 )
+
+near_dap_add_fw_test(test_identify
+    "${CMAKE_CURRENT_LIST_DIR}/test_identify.c"
+    "${NEAR_DAP_FW_DIR}/board/resources.c"
+    "${NEAR_DAP_FW_DIR}/services/identify.c"
+)

@@ -5,6 +5,7 @@
  */
 
 #include "e528h_dap_transport.h"
+#include "board/resources.h"
 #include "arch_encoding.h"
 #include "DAP.h"
 #include "gpio.h"
@@ -13,6 +14,7 @@
 #include "tcxo.h"
 
 #define LED_PIN GPIO_05
+_Static_assert(LED_PIN == E528H_BOARD_PIN_LED, "LED_PIN must match board/resources.h");
 #define LED_PIN_MODE PIN_MODE_4
 #define LED_PIN_MASK (1U << LED_PIN)
 #define LED_GPIO ((gpio_group_regs_t *)(uintptr_t)GPIO_CHANNEL_0_BASE_ADDR)
@@ -83,6 +85,9 @@ static uint32_t g_one_ticks;
 
 static void note_activity(e528h_stream_sink_t sink, led_pattern_t pattern)
 {
+    if (!e528h_dap_sink_is_valid(sink)) {
+        return;
+    }
     uint64_t until_us = uapi_tcxo_get_us() + LED_ACTIVITY_US;
     unsigned int irq = osal_irq_lock();
     g_activity[sink] = (led_activity_t){ .until_us = until_us, .pattern = pattern };
@@ -119,6 +124,9 @@ void e528h_dap_led_note_stream(e528h_stream_sink_t sink)
 
 void e528h_dap_led_clear_activity(e528h_stream_sink_t sink)
 {
+    if (!e528h_dap_sink_is_valid(sink)) {
+        return;
+    }
     unsigned int irq = osal_irq_lock();
     g_activity[sink].until_us = 0U;
     osal_irq_restore(irq);
@@ -194,6 +202,9 @@ static void calibrate_pixel_timing(void)
         cycles_per_us = samples[1];
     } else if (valid > 0U) {
         cycles_per_us = samples[0];
+    }
+    if (cycles_per_us < 40U || cycles_per_us > 480U) {
+        cycles_per_us = CPU_CLOCK / 1000000U;
     }
     g_bit_ticks = cycles_per_us * LED_BIT_NS / 1000U;
     g_zero_ticks = cycles_per_us * LED_ZERO_HIGH_NS / 1000U;
@@ -298,7 +309,7 @@ static int led_task(void *arg)
                     sink = E528H_STREAM_SINK_WIFI;
                 }
             }
-            if (sink != E528H_DAP_NONE) {
+            if (e528h_dap_sink_is_valid(sink)) {
                 irq = osal_irq_lock();
                 led_activity_t activity = g_activity[sink];
                 osal_irq_restore(irq);

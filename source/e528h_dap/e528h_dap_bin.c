@@ -7,6 +7,7 @@
 #include <string.h>
 #include "chip_core_irq.h"
 #include "e528h_dap_transport.h"
+#include "services/identify.h"
 #include "transport/uart0_state.h"
 #include "DAP.h"
 #include "soc_osal.h"
@@ -2186,18 +2187,18 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (!g_seq_armed || seq == g_expected_seq) {
                 bin_seq_advance(seq);
             }
-            uint32_t duration_ms = BIN_IDENTIFY_DEFAULT_MS;
+            bool use_default = (len == 0U);
+            uint32_t duration_ms = 0U;
             if (len == 2U) {
                 duration_ms = get_u16_le(payload);
-            } else if (len != 0U) {
+            } else if (!use_default) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
-            if (duration_ms > BIN_IDENTIFY_MAX_MS) {
+            if (!e528h_identify_trigger(duration_ms, use_default)) {
                 send_bin_frame(type, BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
-            e528h_dap_led_identify(duration_ms);
             send_bin_frame(type, BIN_STATUS_OK, seq, NULL, 0U);
             return BIN_ACTION_CONTINUE;
         }
