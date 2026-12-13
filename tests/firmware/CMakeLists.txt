@@ -133,3 +133,13 @@ near_dap_add_fw_test(test_wifi_session
     "${CMAKE_CURRENT_LIST_DIR}/test_wifi_session.c"
     "${NEAR_DAP_FW_DIR}/transport/wifi_session.c"
 )
+
+near_dap_add_fw_test(test_service_resources
+    "${CMAKE_CURRENT_LIST_DIR}/test_service_resources.c"
+    "${NEAR_DAP_FAKES_DIR}/serial_service.c"
+    "${NEAR_DAP_FW_DIR}/board/resources.c"
+    "${NEAR_DAP_FW_DIR}/core/arbiter.c"
+    "${NEAR_DAP_FW_DIR}/stream/tx.c"
+)
+target_include_directories(test_service_resources PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+target_compile_definitions(test_service_resources PRIVATE E528H_ENABLE_TEST_SERVICES=1)
