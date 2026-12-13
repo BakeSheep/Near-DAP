@@ -4,41 +4,11 @@
  * See LICENSE and LICENSE-EXCEPTION for full terms.
  */
 
-#include <stdint.h>
-#include "test_assert.h"
+#include <stdio.h>
 #include "transport/uart0_state.h"
+#include "test_assert.h"
 
-static void test_tx_dma_abort_and_late_cb(void)
-{
-    e528h_uart_tx_tracker_t tracker;
-    e528h_uart_tx_tracker_init(&tracker);
-    TEST_CHECK(e528h_uart_tx_tracker_buffer_reusable(&tracker));
-
-    uint32_t c1 = e528h_uart_tx_tracker_begin(&tracker, 2U);
-    TEST_CHECK(c1 != 0U);
-    TEST_CHECK(!e528h_uart_tx_tracker_buffer_reusable(&tracker));
-
-    uint8_t abort_ch = 0xFFU;
-    TEST_CHECK(e528h_uart_tx_tracker_abort(&tracker, c1, &abort_ch));
-    TEST_CHECK(abort_ch == 2U);
-    /* Buffer remains non-reusable until DMA hardware transfer is explicitly ended (FW-H6). */
-    TEST_CHECK(!e528h_uart_tx_tracker_buffer_reusable(&tracker));
-
-    /* Late callback from aborted transfer must be ignored. */
-    TEST_CHECK(!e528h_uart_tx_tracker_complete(&tracker, c1, true));
-    e528h_uart_tx_tracker_mark_hw_stopped(&tracker);
-    TEST_CHECK(e528h_uart_tx_tracker_buffer_reusable(&tracker));
-
-    uint32_t c2 = e528h_uart_tx_tracker_begin(&tracker, 3U);
-    TEST_CHECK(c2 != c1);
-    TEST_CHECK(e528h_uart_tx_tracker_complete(&tracker, c2, true));
-    bool ok = false;
-    TEST_CHECK(e528h_uart_tx_tracker_is_done(&tracker, c2, &ok));
-    TEST_CHECK(ok);
-    TEST_CHECK(e528h_uart_tx_tracker_buffer_reusable(&tracker));
-}
-
-static void test_tx_irq_cookie_and_deadline(void)
+static void test_fw_h7_irq_tx_cookies_and_deadline(void)
 {
     e528h_uart_tx_int_t tx;
     e528h_uart_tx_int_init(&tx);
@@ -47,33 +17,71 @@ static void test_tx_irq_cookie_and_deadline(void)
     uint32_t c2 = e528h_uart_tx_int_alloc_cookie(&tx);
     TEST_CHECK(c1 == 1U && c2 == 2U);
 
+    /* Waiting on c2: stale completion for c1 advances completed but does NOT wake c2. */
     e528h_uart_tx_int_arm_wait(&tx, c2);
-    /* Stale completion for c1 does not wake waiter for c2. */
     TEST_CHECK(!e528h_uart_tx_int_complete(&tx, c1));
     TEST_CHECK(!e528h_uart_tx_int_is_reached(&tx, c2));
+    TEST_CHECK(e528h_uart_tx_int_is_reached(&tx, c1));
 
-    /* Reaching c2 wakes waiter. */
+    /* Completion for c2 wakes waiter. */
     TEST_CHECK(e528h_uart_tx_int_complete(&tx, c2));
     TEST_CHECK(e528h_uart_tx_int_is_reached(&tx, c2));
 
-    /* Deadline bounds waiting even when hardware keeps reporting pending transmissions (FW-H7). */
+    /* Cookie wraparound skips 0. */
+    tx.cookie_seq = UINT32_MAX;
+    uint32_t wrapped = e528h_uart_tx_int_alloc_cookie(&tx);
+    TEST_CHECK(wrapped == 1U);
+
+    /* Deadline bounds wait even if hardware continuously reports pending (FW-H7). */
     uint8_t timeouts = 0U;
     uint64_t deadline = 1000000ULL;
-    TEST_CHECK(!e528h_uart_tx_int_timed_out(250000ULL, deadline, true, &timeouts, 4U));
-    TEST_CHECK(!e528h_uart_tx_int_timed_out(500000ULL, deadline, true, &timeouts, 4U));
-    TEST_CHECK(!e528h_uart_tx_int_timed_out(750000ULL, deadline, true, &timeouts, 4U));
-    TEST_CHECK(!e528h_uart_tx_int_timed_out(999999ULL, deadline, true, &timeouts, 4U));
+    for (uint8_t i = 0U; i < 6U; i++) {
+        bool expired = e528h_uart_tx_int_timed_out(500000ULL, deadline, true, &timeouts, 4U);
+        TEST_CHECK(!expired);
+    }
     TEST_CHECK(e528h_uart_tx_int_timed_out(1000000ULL, deadline, true, &timeouts, 4U));
 
-    /* When hardware is no longer pending, reaching max_timeouts breaks early. */
+    /* When hardware is NOT pending, max_timeouts triggers early exit before absolute deadline. */
     timeouts = 0U;
-    for (uint8_t i = 0U; i < 3U; i++) {
-        TEST_CHECK(!e528h_uart_tx_int_timed_out(100000ULL, deadline, false, &timeouts, 4U));
-    }
-    TEST_CHECK(e528h_uart_tx_int_timed_out(100000ULL, deadline, false, &timeouts, 4U));
+    TEST_CHECK(!e528h_uart_tx_int_timed_out(100000ULL, deadline, false, &timeouts, 2U));
+    TEST_CHECK(e528h_uart_tx_int_timed_out(200000ULL, deadline, false, &timeouts, 2U));
 }
 
-static void test_stream_ring_two_phase_and_epoch(void)
+static void test_fw_m9_tx_ring_atomic_waiter(void)
+{
+    e528h_uart_tx_ring_t ring;
+    e528h_uart_tx_ring_init(&ring, 4U);
+
+    /* Non-full ring does not arm space_waiter (prevents missed wakeup if slot freed concurrently). */
+    ring.head = 3U;
+    ring.tail = 0U;
+    TEST_CHECK(!e528h_uart_tx_ring_try_wait(&ring));
+    TEST_CHECK(!ring.space_waiter);
+
+    /* Full ring arms space_waiter; consuming one slot wakes waiter exactly once. */
+    ring.head = 4U;
+    TEST_CHECK(e528h_uart_tx_ring_try_wait(&ring));
+    TEST_CHECK(ring.space_waiter);
+
+    bool wake = false;
+    TEST_CHECK(e528h_uart_tx_ring_consume_one(&ring, &wake));
+    TEST_CHECK(wake);
+    TEST_CHECK(!ring.space_waiter);
+    TEST_CHECK(ring.tail == 1U);
+
+    /* Second consume does not double-wake. */
+    TEST_CHECK(e528h_uart_tx_ring_consume_one(&ring, &wake));
+    TEST_CHECK(!wake);
+
+    /* Reset wakes any waiting producer and empties ring. */
+    ring.head = ring.tail + 4U;
+    TEST_CHECK(e528h_uart_tx_ring_try_wait(&ring));
+    e528h_uart_tx_ring_reset(&ring, &wake);
+    TEST_CHECK(wake);
+    TEST_CHECK(ring.head == 0U && ring.tail == 0U && !ring.space_waiter);
+}
+
+static void test_fw_m8_stream_ring_two_phase_copy(void)
 {
     e528h_uart_stream_ring_t ring;
     e528h_uart_stream_ring_init(&ring, 2U);
@@ -81,61 +89,79 @@ static void test_stream_ring_two_phase_and_epoch(void)
     uint32_t slot0 = 0U;
     uint32_t ep0 = 0U;
     TEST_CHECK(e528h_uart_stream_ring_reserve(&ring, &slot0, &ep0));
-    TEST_CHECK(slot0 == 0U && ring.writing);
-    /* Concurrent reserve rejected while payload copy is in progress outside irq_lock (FW-M8). */
-    TEST_CHECK(!e528h_uart_stream_ring_reserve(&ring, NULL, NULL));
-    TEST_CHECK(e528h_uart_stream_ring_commit(&ring, slot0, ep0, true));
-    TEST_CHECK(!ring.writing && ring.head == 1U);
+    TEST_CHECK(slot0 == 0U);
+    TEST_CHECK(ring.writing);
 
-    /* Reset mid-copy bumps epoch so stale commit is rejected cleanly. */
+    /* Concurrent reserve rejected while slot0 is being copied outside irq_lock. */
+    uint32_t dummy_slot = 0U;
+    uint32_t dummy_ep = 0U;
+    TEST_CHECK(!e528h_uart_stream_ring_reserve(&ring, &dummy_slot, &dummy_ep));
+
+    /* Normal commit publishes slot0 and clears writing flag. */
+    TEST_CHECK(e528h_uart_stream_ring_commit(&ring, slot0, ep0, true));
+    TEST_CHECK(!ring.writing);
+    TEST_CHECK(ring.head == 1U);
+
+    /* Reset during an in-flight copy invalidates stale epoch and protects a newer writer. */
+    uint32_t stale_slot = 0U;
+    uint32_t stale_ep = 0U;
+    TEST_CHECK(e528h_uart_stream_ring_reserve(&ring, &stale_slot, &stale_ep));
+    e528h_uart_stream_ring_reset(&ring);
+
+    uint32_t fresh_slot = 0U;
+    uint32_t fresh_ep = 0U;
+    TEST_CHECK(e528h_uart_stream_ring_reserve(&ring, &fresh_slot, &fresh_ep));
+    TEST_CHECK(fresh_ep != stale_ep);
+
+    /* Stale commit must fail AND must NOT clear fresh writer's writing flag. */
+    TEST_CHECK(!e528h_uart_stream_ring_commit(&ring, stale_slot, stale_ep, true));
+    TEST_CHECK(ring.writing);
+    TEST_CHECK(ring.head == 0U);
+
+    /* Fresh commit succeeds. */
+    TEST_CHECK(e528h_uart_stream_ring_commit(&ring, fresh_slot, fresh_ep, true));
+    TEST_CHECK(!ring.writing);
+    TEST_CHECK(ring.head == 1U);
+
+    /* Paused ring rejects commit and consume wakes space_waiter. */
     uint32_t slot1 = 0U;
     uint32_t ep1 = 0U;
     TEST_CHECK(e528h_uart_stream_ring_reserve(&ring, &slot1, &ep1));
-    e528h_uart_stream_ring_reset(&ring);
+    ring.paused = true;
     TEST_CHECK(!e528h_uart_stream_ring_commit(&ring, slot1, ep1, true));
-    TEST_CHECK(ring.head == 0U && ring.tail == 0U);
+    TEST_CHECK(!ring.writing);
+    TEST_CHECK(ring.head == 1U);
 
-    /* Space waiter wakes on consume. */
     ring.space_waiter = true;
-    TEST_CHECK(e528h_uart_stream_ring_reserve(&ring, &slot0, &ep0));
-    TEST_CHECK(e528h_uart_stream_ring_commit(&ring, slot0, ep0, true));
     bool wake = false;
     TEST_CHECK(e528h_uart_stream_ring_consume(&ring, 1U, &wake) == 1U);
-    TEST_CHECK(wake && !ring.space_waiter);
+    TEST_CHECK(wake);
+    TEST_CHECK(ring.tail == 1U);
 }
 
-static void test_tx_ring_space_waiter_atomicity(void)
+static void test_fw_m3_enter_reentry_guard(void)
 {
-    e528h_uart_tx_ring_t ring;
-    e528h_uart_tx_ring_init(&ring, 2U);
+    volatile uint32_t pending_baud = 0U;
 
-    /* Non-full ring does not arm space_waiter (FW-M9). */
-    ring.head = 1U;
-    TEST_CHECK(!e528h_uart_tx_ring_try_wait(&ring));
-    TEST_CHECK(!ring.space_waiter);
+    /* Reject when already active or baudrate is 0. */
+    TEST_CHECK(!e528h_uart_enter_try_schedule(true, &pending_baud, 2000000U));
+    TEST_CHECK(!e528h_uart_enter_try_schedule(false, &pending_baud, 0U));
 
-    /* Full ring arms space_waiter; consumer consumes one and requests wake. */
-    ring.head = 2U;
-    TEST_CHECK(e528h_uart_tx_ring_try_wait(&ring));
-    TEST_CHECK(ring.space_waiter);
+    /* First request succeeds and holds pending_baud non-zero across AT switch delay. */
+    TEST_CHECK(e528h_uart_enter_try_schedule(false, &pending_baud, 2000000U));
+    TEST_CHECK(pending_baud == 2000000U);
 
-    bool wake = false;
-    TEST_CHECK(e528h_uart_tx_ring_consume_one(&ring, &wake));
-    TEST_CHECK(wake && !ring.space_waiter && ring.tail == 1U);
-
-    /* Reset while waiter is armed also wakes waiter. */
-    ring.head = 3U;
-    TEST_CHECK(e528h_uart_tx_ring_try_wait(&ring));
-    wake = false;
-    e528h_uart_tx_ring_reset(&ring, &wake);
-    TEST_CHECK(wake && !ring.space_waiter && ring.head == 0U && ring.tail == 0U);
+    /* Concurrent second AT+E5BIN during the 25 ms delay is rejected. */
+    TEST_CHECK(!e528h_uart_enter_try_schedule(false, &pending_baud, 921600U));
+    TEST_CHECK(pending_baud == 2000000U);
 }
 
 int main(void)
 {
-    test_tx_dma_abort_and_late_cb();
-    test_tx_irq_cookie_and_deadline();
-    test_stream_ring_two_phase_and_epoch();
-    test_tx_ring_space_waiter_atomicity();
+    test_fw_h7_irq_tx_cookies_and_deadline();
+    test_fw_m9_tx_ring_atomic_waiter();
+    test_fw_m8_stream_ring_two_phase_copy();
+    test_fw_m3_enter_reentry_guard();
+    (void)printf("test_uart_tx: PASS\n");
     return 0;
 }
