@@ -122,6 +122,9 @@ void SWJ_Sequence (uint32_t count, const uint8_t *data) {
   val = 0U;
   n = 0U;
   while (count--) {
+    if (DAP_TransferAbort) {
+      break;
+    }
     if (n == 0U) {
       val = *data++;
       n = 8U;
@@ -156,9 +159,9 @@ void SWD_Sequence (uint32_t info, const uint8_t *swdo, uint8_t *swdi) {
   }
 
   if (info & SWD_SEQUENCE_DIN) {
-    while (n) {
+    while (n && !DAP_TransferAbort) {
       val = 0U;
-      for (k = 8U; k && n; k--, n--) {
+      for (k = 8U; k && n && !DAP_TransferAbort; k--, n--) {
         SW_READ_BIT(bit);
         val >>= 1;
         val  |= bit << 7;
@@ -167,9 +170,9 @@ void SWD_Sequence (uint32_t info, const uint8_t *swdo, uint8_t *swdi) {
       *swdi++ = (uint8_t)val;
     }
   } else {
-    while (n) {
+    while (n && !DAP_TransferAbort) {
       val = *swdo++;
-      for (k = 8U; k && n; k--, n--) {
+      for (k = 8U; k && n && !DAP_TransferAbort; k--, n--) {
         SW_WRITE_BIT(val);
         val >>= 1;
       }

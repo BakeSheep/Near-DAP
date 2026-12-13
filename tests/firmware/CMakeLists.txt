@@ -111,3 +111,15 @@ near_dap_add_fw_test(test_arbiter
     "${CMAKE_CURRENT_LIST_DIR}/test_arbiter.c"
     "${NEAR_DAP_FW_DIR}/core/arbiter.c"
 )
+
+near_dap_add_fw_test(test_stream_stop
+    "${CMAKE_CURRENT_LIST_DIR}/test_stream_stop.c"
+    "${NEAR_DAP_FW_DIR}/stream/tx.c"
+    "${NEAR_DAP_FW_DIR}/cmsis_dap/DAP.c"
+)
+
+near_dap_add_fw_test(test_stream_queue
+    "${CMAKE_CURRENT_LIST_DIR}/test_stream_queue.c"
+    "${NEAR_DAP_FW_DIR}/stream/tx.c"
+    "${NEAR_DAP_FW_DIR}/stream/read_plan.c"
+)

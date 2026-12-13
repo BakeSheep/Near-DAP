@@ -442,7 +442,9 @@ static uint32_t DAP_SWJ_Clock(const uint8_t *request, uint8_t *response) {
           (uint32_t)(*(request+2) << 16) |
           (uint32_t)(*(request+3) << 24);
 
-  if (clock == 0U) {
+#define DAP_SWJ_CLOCK_MIN_HZ 1000U
+
+  if (clock < DAP_SWJ_CLOCK_MIN_HZ) {
     *response = DAP_ERROR;
     return ((4U << 16) | 1U);
   }
@@ -712,6 +714,7 @@ static uint32_t DAP_TransferConfigure(const uint8_t *request, uint8_t *response)
 #if (DAP_SWD != 0)
 #define DAP_WAIT_TIMEOUT_US  80000U
 #define DAP_MATCH_TIMEOUT_US 100000U
+#define DAP_YIELD_INTERVAL_US 2000U
 
 DAP_HOT_FUNC static uint8_t SWD_TransferWait(uint32_t request, uint32_t *data) {
   uint8_t response_value = SWD_Transfer(request, data);
@@ -720,8 +723,19 @@ DAP_HOT_FUNC static uint8_t SWD_TransferWait(uint32_t request, uint32_t *data) {
   }
   uint32_t retry = DAP_Data.transfer.retry_count;
   uint32_t start = TIMESTAMP_GET();
-  while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort &&
-         ((uint32_t)(TIMESTAMP_GET() - start) < DAP_WAIT_TIMEOUT_US)) {
+  uint32_t last_yield = start;
+  while ((response_value == DAP_TRANSFER_WAIT) && retry-- && !DAP_TransferAbort) {
+    uint32_t now = TIMESTAMP_GET();
+    if ((uint32_t)(now - start) >= DAP_WAIT_TIMEOUT_US) {
+      break;
+    }
+    if ((uint32_t)(now - last_yield) >= DAP_YIELD_INTERVAL_US) {
+      e528h_dap_yield_1ms();
+      last_yield = TIMESTAMP_GET();
+      if (DAP_TransferAbort) {
+        break;
+      }
+    }
     response_value = SWD_Transfer(request, data);
   }
   return response_value;
@@ -810,11 +824,19 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
           }
         }
         uint32_t match_start = TIMESTAMP_GET();
+        uint32_t match_last_yield = match_start;
         do {
           // Read register until its value matches or retry/time budget expires
           response_value = SWD_TransferWait(request_value, &data);
           if (response_value != DAP_TRANSFER_OK) {
             break;
+          }
+          if ((data & DAP_Data.transfer.match_mask) != match_value) {
+            uint32_t now = TIMESTAMP_GET();
+            if ((uint32_t)(now - match_last_yield) >= DAP_YIELD_INTERVAL_US) {
+              e528h_dap_yield_1ms();
+              match_last_yield = TIMESTAMP_GET();
+            }
           }
         } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort &&
                  ((uint32_t)(TIMESTAMP_GET() - match_start) < DAP_MATCH_TIMEOUT_US));
