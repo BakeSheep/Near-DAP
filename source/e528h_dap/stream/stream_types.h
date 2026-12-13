@@ -151,7 +151,7 @@ typedef struct {
 } e528h_stream_cfg_t;
 
 typedef struct {
-    uint32_t samples_captured;
+    uint64_t samples_captured;
     uint32_t samples_dropped_overrun;
     uint32_t batches_built;
     uint32_t batches_sent;

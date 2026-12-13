@@ -657,8 +657,8 @@ STREAM_HOT_FUNC static bool record_sample(stream_batch_state_t *bs, const e528h_
 {
     /* Protect 64-bit stats updates against RV32 torn reads in build_stats_rsp (FW-H3). */
     unsigned int irq = osal_irq_lock();
-    uint32_t sample_idx = g_stream_rt.stats.samples_captured;
-    if (sample_idx == 0U) {
+    uint64_t sample_idx = g_stream_rt.stats.samples_captured;
+    if (sample_idx == 0ULL) {
         g_stream_rt.stats.start_ts_us = ts_us;
         g_stream_rt.stats.swd_read_cyc_min = dur_cyc;
         g_stream_rt.stats.swd_read_cyc_max = dur_cyc;
@@ -672,7 +672,7 @@ STREAM_HOT_FUNC static bool record_sample(stream_batch_state_t *bs, const e528h_
     }
     g_stream_rt.stats.swd_read_cyc_sum += dur_cyc;
     g_stream_rt.stats.last_ts_us = ts_us;
-    g_stream_rt.stats.samples_captured = sample_idx + 1U;
+    g_stream_rt.stats.samples_captured = sample_idx + 1ULL;
     osal_irq_restore(irq);
 
     /* If delta-us mode would overflow 16-bit delta, flush current batch first. */
@@ -682,7 +682,7 @@ STREAM_HOT_FUNC static bool record_sample(stream_batch_state_t *bs, const e528h_
     }
 
     if (bs->count_in_batch == 0U) {
-        bs->first_idx = sample_idx;
+        bs->first_idx = (uint32_t)sample_idx;
         bs->base_ts_us = ts_us;
     }
 

@@ -298,6 +298,7 @@ $port = Read-Host '有线探针串口'
 - [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 路星闪采样与 OpenOCD 烧录完整实测数据与分析
 - [安全说明与局域网边界](SECURITY.md) — 在公司或公共网络下使用 Wi-Fi / 调试接口前建议阅读
 - [通信协议与 AT 指令规范](docs/protocol.md) — 面向二次开发者的底层协议、指令表与工作机制
+- [固件架构与扩展开发指南](docs/firmware-architecture.md) — 模块边界、12 任务预算、板级外设/DMA 资源表与扩展接入清单
 - [参与贡献与离线测试指南](CONTRIBUTING.md)
 
 ---

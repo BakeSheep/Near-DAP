@@ -208,12 +208,34 @@ static void test_fw_m2_match_value_failure_no_mismatch_flag(void)
     TEST_CHECK(rsp[2] == (DAP_TRANSFER_OK | DAP_TRANSFER_MISMATCH));
 }
 
+static void test_row298_unsigned_shift_high_bit_bytes(void)
+{
+    uint8_t rsp[DAP_PACKET_SIZE];
+    setup_connected_swd();
+
+    /* High-bit MSB (0x80..0xFF) in DAP_SWJ_Clock, DAP_SWJ_Pins, and DAP_WriteABORT
+     * must decode cleanly via unsigned shifts without signed-int left-shift UB. */
+    uint8_t clock_pkt[5] = { ID_DAP_SWJ_Clock, 0x00U, 0x00U, 0x00U, 0x80U };
+    uint32_t res = DAP_ExecuteCommand(clock_pkt, rsp);
+    TEST_CHECK((res & 0xFFFFU) == 2U && rsp[0] == ID_DAP_SWJ_Clock && rsp[1] == DAP_OK);
+
+    uint8_t pins_pkt[7] = { ID_DAP_SWJ_Pins, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U, 0xFFU };
+    res = DAP_ExecuteCommand(pins_pkt, rsp);
+    TEST_CHECK((res & 0xFFFFU) == 2U && rsp[0] == ID_DAP_SWJ_Pins);
+
+    uint8_t abort_pkt[6] = { ID_DAP_WriteABORT, 0x00U, 0x1EU, 0x00U, 0x00U, 0x80U };
+    g_fake_swd_ack = DAP_TRANSFER_OK;
+    res = DAP_ExecuteCommand(abort_pkt, rsp);
+    TEST_CHECK((res & 0xFFFFU) == 2U && rsp[0] == ID_DAP_WriteABORT && rsp[1] == DAP_OK);
+}
+
 int main(void)
 {
     test_crit01_read_match_mask_timestamp_overflow_rejected();
     test_crit01_write_match_value_timestamp_accounted();
     test_transfer_block_and_atomic_limits();
     test_fw_m2_match_value_failure_no_mismatch_flag();
+    test_row298_unsigned_shift_high_bit_bytes();
     (void)printf("test_dap_validate: PASS\n");
     return 0;
 }

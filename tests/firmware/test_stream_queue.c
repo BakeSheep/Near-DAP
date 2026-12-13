@@ -202,10 +202,42 @@ static void test_fw_m20_read_plan_equivalence(void)
     TEST_CHECK((single.single_mem_csw & 0x3FU) == (E528H_AP_CSW_ADDRINC_OFF | E528H_AP_CSW_SIZE_16));
 }
 
+static void test_row300_samples_captured_32bit_wraparound(void)
+{
+    /* Audit row 300: crossing 2^32 samples must preserve accurate avg/min/max us
+     * without dividing by zero or overflowing while wire offset 8 emits low 32 bits. */
+    e528h_stream_stats_t st;
+    (void)memset(&st, 0, sizeof(st));
+    st.last_err_var_idx = 0xFFU;
+    st.swd_read_cyc_min = 2400U;  /* 10 us @ 240 MHz */
+    st.swd_read_cyc_max = 7200U;  /* 30 us @ 240 MHz */
+
+    uint8_t rsp[DAP_PACKET_SIZE];
+
+    /* Exact 2^32 boundary: low 32 bits == 0, internal 64-bit count == 0x100000000ULL. */
+    st.samples_captured = 0x100000000ULL;
+    st.swd_read_cyc_sum = st.samples_captured * 4800ULL; /* 20 us avg */
+    uint16_t rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 1U, 0x0010U, 240U, &st, rsp);
+    TEST_CHECK(rsp_len == E528H_STREAM_STATS_RSP_SIZE);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 8U) == 0U);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 32U) == 10U);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 36U) == 30U);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 40U) == 20U);
+
+    /* One sample past 2^32: low 32 bits == 1, avg must stay 20 us instead of overflowing. */
+    st.samples_captured = 0x100000001ULL;
+    st.swd_read_cyc_sum = st.samples_captured * 4800ULL;
+    rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 1U, 0x0010U, 240U, &st, rsp);
+    TEST_CHECK(rsp_len == E528H_STREAM_STATS_RSP_SIZE);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 8U) == 1U);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 40U) == 20U);
+}
+
 int main(void)
 {
     test_tx_queue_backlog_coalesce_and_preempt_stats();
     test_fw_m20_read_plan_equivalence();
+    test_row300_samples_captured_32bit_wraparound();
     (void)printf("test_stream_queue: PASS\n");
     return 0;
 }

@@ -333,12 +333,12 @@ uint16_t e528h_stream_stats_encode(uint8_t subcmd, uint8_t status, bool running,
         rsp[6] = 0xFFU;
         return E528H_STREAM_STATS_RSP_SIZE;
     }
-    uint32_t captured = stats->samples_captured;
+    uint64_t captured = stats->samples_captured;
     uint32_t cpu_mhz = (cycles_per_us > 0U) ? cycles_per_us : E528H_STREAM_DEFAULT_CPU_MHZ;
-    uint32_t min_us = (captured > 0U) ? ((stats->swd_read_cyc_min + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
-    uint32_t max_us = (captured > 0U) ? ((stats->swd_read_cyc_max + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
+    uint32_t min_us = (captured > 0ULL) ? ((stats->swd_read_cyc_min + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
+    uint32_t max_us = (captured > 0ULL) ? ((stats->swd_read_cyc_max + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
     uint32_t avg_us =
-        (captured > 0U) ? (uint32_t)(((stats->swd_read_cyc_sum / captured) + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
+        (captured > 0ULL) ? (uint32_t)(((stats->swd_read_cyc_sum / captured) + (cpu_mhz / 2U)) / cpu_mhz) : 0U;
 
     rsp[0] = subcmd;
     rsp[1] = status;
@@ -347,7 +347,7 @@ uint16_t e528h_stream_stats_encode(uint8_t subcmd, uint8_t status, bool running,
     e528h_stream_wr_u16_le(rsp + 4U, session_id);
     rsp[6] = stats->last_err_var_idx;
     rsp[7] = stats->last_err_ack;
-    e528h_stream_wr_u32_le(rsp + 8U, captured);
+    e528h_stream_wr_u32_le(rsp + 8U, (uint32_t)captured);
     e528h_stream_wr_u32_le(rsp + 12U, stats->samples_dropped_overrun);
     e528h_stream_wr_u32_le(rsp + 16U, stats->batches_built);
     e528h_stream_wr_u32_le(rsp + 20U, stats->batches_sent);
