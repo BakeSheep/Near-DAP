@@ -1117,9 +1117,20 @@ static void check_sle_stream_keepalive(void)
         e528h_uart0_stream_abort();
         e528h_dap_sle_set_stream_interval_boost(false);
         e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
+        /* Retry SLE stream stop and escalate to link restart if stop fails while still linked (FW-M5). */
         const uint8_t stop_cmd[] = { STREAM_SUBCMD_STOP };
-        uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
-        (void)e528h_dap_sle_send_async(tag, stop_cmd, sizeof(stop_cmd));
+        bool stop_sent = false;
+        for (uint8_t attempt = 0U; attempt < 3U && !stop_sent; attempt++) {
+            uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
+            if (e528h_dap_sle_send_async(tag, stop_cmd, sizeof(stop_cmd))) {
+                stop_sent = true;
+            } else if (attempt + 1U < 3U && e528h_dap_sle_link_ready()) {
+                osal_msleep(20U);
+            }
+        }
+        if (!stop_sent && e528h_dap_sle_link_ready()) {
+            e528h_dap_sle_restart_host_link();
+        }
     }
 }
 

@@ -123,3 +123,8 @@ near_dap_add_fw_test(test_stream_queue
     "${NEAR_DAP_FW_DIR}/stream/tx.c"
     "${NEAR_DAP_FW_DIR}/stream/read_plan.c"
 )
+
+near_dap_add_fw_test(test_sle_state
+    "${CMAKE_CURRENT_LIST_DIR}/test_sle_state.c"
+    "${NEAR_DAP_FW_DIR}/transport/sle_state.c"
+)
