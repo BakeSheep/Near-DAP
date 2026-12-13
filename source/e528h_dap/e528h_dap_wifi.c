@@ -10,6 +10,7 @@
 #include <string.h>
 #include "at.h"
 #include "e528h_dap_transport.h"
+#include "transport/link_policy.h"
 #include "DAP.h"
 #include "lwip/netifapi.h"
 #include "lwip/sockets.h"
@@ -77,6 +78,11 @@
 
 _Static_assert(E528H_STREAM_TX_HEADROOM >= WIFI_DAP_HEADER_SIZE,
                "Stream TX headroom must fit Wi-Fi DAP header");
+_Static_assert((int32_t)WIFI_SEC_TYPE_OPEN == E528H_WIFI_SEC_OPEN, "WIFI_SEC_TYPE_OPEN enum mismatch");
+_Static_assert((int32_t)WIFI_SEC_TYPE_WPA2PSK == E528H_WIFI_SEC_WPA2PSK, "WIFI_SEC_TYPE_WPA2PSK enum mismatch");
+_Static_assert((int32_t)WIFI_SEC_TYPE_SAE == E528H_WIFI_SEC_SAE, "WIFI_SEC_TYPE_SAE enum mismatch");
+_Static_assert((int32_t)WIFI_SEC_TYPE_WPA3_WPA2_PSK_MIX == E528H_WIFI_SEC_WPA3_WPA2_PSK_MIX,
+               "WIFI_SEC_TYPE_WPA3_WPA2_PSK_MIX enum mismatch");
 
 typedef struct {
     void *next;
@@ -326,6 +332,7 @@ static bool load_wifi_nv_config(void)
         (void)memcpy(g_config.station.ssid, nv.ssid, ssid_len);
         (void)memcpy(g_config.station.pre_shared_key, nv.key, key_len);
         g_config.station.security_type = WIFI_SEC_TYPE_WPA2PSK;
+        g_config.station.strengthen_verify = 1;
         g_config.station.ip_type = DHCP;
         g_config.peer = peer;
         g_config.generation++;
@@ -377,6 +384,13 @@ static ip4_addr_t acquire_address(const wifi_dap_config_t *config, struct netif 
     const ip4_addr_t no_address = {0};
     for (unsigned int i = 0; i < WIFI_DAP_ASSOC_POLLS && config_is_current(config->generation); i++) {
         if (station_is_connected()) {
+            wifi_conn_sec_stru conn_sec = { .sec_type = WIFI_SEC_TYPE_INVALID, .pairwise = 0 };
+            if (wifi_sta_get_last_conn_security_type(&conn_sec) != ERRCODE_SUCC ||
+                !e528h_wifi_security_type_allowed((int32_t)conn_sec.sec_type)) {
+                (void)wifi_sta_disconnect();
+                record_wifi_alert(WIFI_REASON_AUTH_FAIL);
+                return no_address;
+            }
             publish_state(config->generation, WIFI_DAP_DHCP, no_address);
             if (netifapi_dhcp_start(netif) != ERR_OK) {
                 record_wifi_alert(WIFI_REASON_DHCP_TIMEOUT);
@@ -1007,6 +1021,7 @@ bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *pee
     (void)memcpy(g_config.station.ssid, ssid, ssid_length);
     (void)memcpy(g_config.station.pre_shared_key, key, key_length);
     g_config.station.security_type = WIFI_SEC_TYPE_WPA2PSK;
+    g_config.station.strengthen_verify = 1;
     g_config.station.ip_type = DHCP;
     g_config.peer = peer;
     g_config.generation++;

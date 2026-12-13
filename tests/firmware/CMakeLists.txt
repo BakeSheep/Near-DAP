@@ -73,3 +73,8 @@ if(NOT MSVC)
         COMPILE_OPTIONS "-Wno-missing-prototypes;-Wno-shadow;-Wno-unused-parameter"
     )
 endif()
+
+near_dap_add_fw_test(test_link_policy
+    "${CMAKE_CURRENT_LIST_DIR}/test_link_policy.c"
+    "${NEAR_DAP_FW_DIR}/transport/link_policy.c"
+)

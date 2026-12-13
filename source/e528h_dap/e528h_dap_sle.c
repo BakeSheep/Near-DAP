@@ -7,6 +7,7 @@
 #include <stddef.h>
 #include <string.h>
 #include "e528h_dap_transport.h"
+#include "transport/link_policy.h"
 #include "DAP.h"
 #include "efuse.h"
 #include "los_tick.h"
@@ -1069,13 +1070,19 @@ static void auth_complete(uint16_t conn_id, const sle_addr_t *addr, errcode_t st
     if (status == ERRCODE_SUCC || conn_id != g_connection || !same_address(addr, &g_peer_address)) {
         return;
     }
-    SLE_LOG("E528H SLE DAP: auth failed (0x%x), clearing bond\r\n", status);
-    if (g_active_role == E528H_ROLE_HOST) {
+    bool is_host = (g_active_role == E528H_ROLE_HOST);
+    bool remove_bond = e528h_sle_should_remove_bond(E528H_SLE_FAIL_AUTH, is_host, g_peer_pinned, (uint32_t)status);
+    SLE_LOG("E528H SLE DAP: auth failed (0x%x), disconnecting\r\n", status);
+    if (is_host) {
         backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
-        (void)sle_remove_paired_remote_device(&g_peer_address);
+        if (remove_bond) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(&g_peer_address));
+        }
         (void)sle_disconnect_remote_device(&g_peer_address);
     } else if (addr != NULL) {
-        (void)sle_remove_paired_remote_device(addr);
+        if (remove_bond) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(addr));
+        }
         (void)sle_disconnect_remote_device(addr);
     }
 }
@@ -1085,16 +1092,21 @@ static void pair_complete(uint16_t conn_id, const sle_addr_t *addr, errcode_t st
     if (conn_id != g_connection || !same_address(addr, &g_peer_address)) {
         return;
     }
-    if (g_active_role == E528H_ROLE_HOST) {
+    bool is_host = (g_active_role == E528H_ROLE_HOST);
+    if (is_host) {
         if (check_status("pair complete", status)) {
             exchange_mtu(conn_id);
         } else {
             backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
-            (void)sle_remove_paired_remote_device(&g_peer_address);
+            if (e528h_sle_should_remove_bond(E528H_SLE_FAIL_PAIR, true, g_peer_pinned, (uint32_t)status)) {
+                (void)check_status("remove bond", sle_remove_paired_remote_device(&g_peer_address));
+            }
             (void)sle_disconnect_remote_device(&g_peer_address);
         }
     } else if (!check_status("pair complete", status)) {
-        (void)sle_remove_paired_remote_device(addr);
+        if (e528h_sle_should_remove_bond(E528H_SLE_FAIL_PAIR, false, g_peer_pinned, (uint32_t)status)) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(addr));
+        }
         (void)sle_disconnect_remote_device(addr);
     }
 }
@@ -1122,7 +1134,9 @@ static void mtu_changed(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_
     };
     if (!check_status("MTU result", status) || info == NULL || info->mtu_size < SLE_DAP_MIN_MTU) {
         backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
-        (void)sle_remove_paired_remote_device(&g_peer_address);
+        if (e528h_sle_should_remove_bond(E528H_SLE_FAIL_MTU, true, g_peer_pinned, (uint32_t)status)) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(&g_peer_address));
+        }
         (void)sle_disconnect_remote_device(&g_peer_address);
         return;
     }
@@ -1130,7 +1144,9 @@ static void mtu_changed(uint8_t client_id, uint16_t conn_id, ssap_exchange_info_
     (void)check_status("host set data len", sle_set_data_len(conn_id, SLE_DAP_MTU));
     if (!check_status("discover DAP property", ssapc_find_structure(g_client, conn_id, &find))) {
         backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
-        (void)sle_remove_paired_remote_device(&g_peer_address);
+        if (e528h_sle_should_remove_bond(E528H_SLE_FAIL_DISCOVERY, true, g_peer_pinned, (uint32_t)ERRCODE_FAIL)) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(&g_peer_address));
+        }
         (void)sle_disconnect_remote_device(&g_peer_address);
     }
 }
@@ -1162,7 +1178,9 @@ static void discovery_complete(uint8_t client_id, uint16_t conn_id, ssapc_find_s
         request_fast_phy(conn_id, SLE_PHY_4M);
     } else {
         backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
-        (void)sle_remove_paired_remote_device(&g_peer_address);
+        if (e528h_sle_should_remove_bond(E528H_SLE_FAIL_DISCOVERY, true, g_peer_pinned, (uint32_t)status)) {
+            (void)check_status("remove bond", sle_remove_paired_remote_device(&g_peer_address));
+        }
         (void)sle_disconnect_remote_device(&g_peer_address);
     }
 }
