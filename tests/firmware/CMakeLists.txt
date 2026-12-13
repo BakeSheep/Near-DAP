@@ -61,3 +61,15 @@ enable_testing()
 near_dap_add_fw_test(test_session_identity
     "${CMAKE_CURRENT_LIST_DIR}/test_session_identity.c"
 )
+
+near_dap_add_fw_test(test_dap_validate
+    "${CMAKE_CURRENT_LIST_DIR}/test_dap_validate.c"
+    "${NEAR_DAP_FW_DIR}/protocol/dap_validate.c"
+    "${NEAR_DAP_FW_DIR}/cmsis_dap/DAP.c"
+)
+# Third-party Arm CMSIS-DAP source does not target strict prototype warnings on host.
+if(NOT MSVC)
+    set_source_files_properties("${NEAR_DAP_FW_DIR}/cmsis_dap/DAP.c" PROPERTIES
+        COMPILE_OPTIONS "-Wno-missing-prototypes;-Wno-shadow;-Wno-unused-parameter"
+    )
+endif()

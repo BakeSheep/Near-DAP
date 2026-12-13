@@ -35,7 +35,7 @@
 #include "DAP_config.h"
 #include "DAP.h"
 
-#if defined(__GNUC__)
+#if defined(__GNUC__) && !defined(NEAR_DAP_HOST_TEST)
 #define DAP_HOT_FUNC __attribute__((section(".patch.text.on.sram")))
 #else
 #define DAP_HOT_FUNC
@@ -739,7 +739,7 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
   uint32_t  check_write;
   uint32_t  match_value;
   uint32_t  match_retry;
-  uint32_t  data;
+  uint32_t  data = 0U;
 #if (TIMESTAMP_CLOCK != 0U)
   uint32_t  timestamp;
 #endif
@@ -818,7 +818,8 @@ static uint32_t DAP_SWD_Transfer(const uint8_t *request, uint8_t *response) {
           }
         } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort &&
                  ((uint32_t)(TIMESTAMP_GET() - match_start) < DAP_MATCH_TIMEOUT_US));
-        if ((data & DAP_Data.transfer.match_mask) != match_value) {
+        if ((response_value == DAP_TRANSFER_OK) &&
+            ((data & DAP_Data.transfer.match_mask) != match_value)) {
           response_value |= DAP_TRANSFER_MISMATCH;
         }
         if (response_value != DAP_TRANSFER_OK) {
@@ -1089,7 +1090,8 @@ static uint32_t DAP_JTAG_Transfer(const uint8_t *request, uint8_t *response) {
             break;
           }
         } while (((data & DAP_Data.transfer.match_mask) != match_value) && match_retry-- && !DAP_TransferAbort);
-        if ((data & DAP_Data.transfer.match_mask) != match_value) {
+        if ((response_value == DAP_TRANSFER_OK) &&
+            ((data & DAP_Data.transfer.match_mask) != match_value)) {
           response_value |= DAP_TRANSFER_MISMATCH;
         }
         if (response_value != DAP_TRANSFER_OK) {

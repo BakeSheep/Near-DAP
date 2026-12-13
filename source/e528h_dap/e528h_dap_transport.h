@@ -160,6 +160,8 @@ typedef struct {
 
 uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
                           e528h_dap_session_t session, bool native);
+uint16_t e528h_dap_execute_capped(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
+                                 size_t max_rsp_capacity, e528h_dap_session_t session, bool native);
 void e528h_dap_abort_transfer(e528h_dap_session_t session);
 void e528h_dap_release_session(e528h_dap_session_t session);
 bool e528h_dap_session_is_current(e528h_dap_session_t session);

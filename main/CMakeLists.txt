@@ -39,6 +39,7 @@ set(SOURCES
     "${dap_dir}/e528h_dap_sle.c"
     "${dap_dir}/e528h_dap_stream.c"
     "${dap_dir}/e528h_dap_wifi.c"
+    "${dap_dir}/protocol/dap_validate.c"
     "${dap_dir}/cmsis_dap/DAP.c"
     "${dap_dir}/cmsis_dap/SW_DP.c"
 )
