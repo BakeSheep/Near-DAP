@@ -118,6 +118,31 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 5. **UART0 RX/TX DMA 生命周期**：RX DMA 模式下 `rx_head` 仅由 `bin_worker_task` 单一写入，`rx_pending()` 严格只读；TX DMA 超时必须先 `uapi_dma_end_transfer()` 并校对传输 `cookie`，迟到中断回调直接丢弃。
 6. **回调函数零阻塞**：SLE/Wi-Fi SDK 回调及定时器 ISR 仅更新状态机并投递队列/信号量，绝不执行睡眠或慢速同步操作。
 
+### SWD 仲裁与两段式接管状态机（`core/arbiter.c`）
+
+传输优先级严格固定为 `UART (3) > SLE (2) > WIFI (1) > NONE (0)`，并按 `(sink, generation)` 识别会话归属。当高优先级会话请求抢占正在运行的低优先级自主采样流时，采用**无锁跨模块停流 + Token 提交**的两段式交接，避免 `g_dap_mutex` 与 `g_stream_ctrl_mutex` 互锁：
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle: owner = NONE
+    Idle --> DapOwned: request(DAP) / GRANTED
+    Idle --> StreamOwned: request(STREAM) / GRANTED
+    DapOwned --> DapOwned: 更高优先级 request(DAP) / 直接抢占并记录旧会话 preempted
+    DapOwned --> StreamOwned: 同会话或更高优先级 request(STREAM) / GRANTED
+    DapOwned --> Idle: DAP_Disconnect 或 release_session
+    StreamOwned --> TakeoverPending: 更高优先级 request(DAP) / NEED_STOP_STREAM + token
+    TakeoverPending --> DapOwned: 解锁 -> force_stop(victim) -> commit(token) / GRANTED
+    TakeoverPending --> StreamOwned: 请求方断连或被更高优先级覆盖 / cancel(token) 或 SUPERSEDED
+    StreamOwned --> DapOwned: 正常 STREAM_STOP 且 KEEP_CONNECTED
+    StreamOwned --> Idle: STREAM_STOP（未保留连接）或中止释放
+```
+
+### 无线安全策略与信任边界（`transport/link_policy.c`）
+
+- **Wi-Fi 加密白名单（`CRIT-02`）**：STA 关联强制开启 `strengthen_verify = 1`；关联成功后、启动 DHCP 之前校验 `wifi_sta_get_last_conn_security_type()`，仅放行 `WPA2PSK`、`SAE`、`WPA3_WPA2_PSK_MIX`，遇到同名 `OPEN`/`WEP`/`WPA1` 降级 AP 立即断开并上报 `AUTH_FAIL`。
+- **Wi-Fi 凭据清理（`FW-M12`–`FW-M14`）**：`AT+E5WIFI` 与非持久化配置一律向 NV Key `0x5281` 写入全零记录，且仅在写入成功时清除 `g_config_saved`；工作线程栈上的 `pre_shared_key` 在调用 `wifi_sta_connect()` 后立即通过 `memset_s` 清零（SDK 内部残留副本边界详见 [SECURITY.md](../SECURITY.md)）。
+- **SLE 配对保护（`CRIT-03`）**：MTU/属性发现超时或瞬态干扰仅触发断连与退避，不再自动清除 NV 配对记录；已被用户 `PEER` 固定对端时亦不因一般配对/鉴权异常误删绑定，仅在显式密钥不匹配（非固定对端）或用户主动执行 `AT+E5ROLE=UNPAIR` 时清除配对。
+
 ---
 
 ## 5. 新增可选扩展服务接入清单

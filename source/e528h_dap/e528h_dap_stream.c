@@ -569,14 +569,6 @@ e528h_stream_sink_t e528h_dap_stream_running_sink(void)
     return sink;
 }
 
-uint32_t e528h_dap_stream_rate_hz(void)
-{
-    unsigned int irq = osal_irq_lock();
-    uint32_t rate = g_stream_rt.running ? g_stream_rt.cfg.sample_rate_hz : 0U;
-    osal_irq_restore(irq);
-    return rate;
-}
-
 void e528h_dap_stream_start_tasks(void)
 {
     e528h_stream_sampler_init_runtime();

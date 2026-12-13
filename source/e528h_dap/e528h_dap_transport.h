@@ -221,6 +221,5 @@ bool e528h_dap_stream_force_stop(e528h_dap_session_t session);
 bool e528h_dap_stream_is_ready(void);
 bool e528h_dap_stream_session_active(e528h_dap_session_t session);
 e528h_stream_sink_t e528h_dap_stream_running_sink(void);
-uint32_t e528h_dap_stream_rate_hz(void);
 
 #endif
