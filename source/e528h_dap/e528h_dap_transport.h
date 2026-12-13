@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "core/arbiter.h"
 #include "core/session.h"
 #include "DAP_config.h"
 
@@ -144,8 +145,10 @@ void e528h_dap_abort_transfer(e528h_dap_session_t session);
 void e528h_dap_release_session(e528h_dap_session_t session);
 bool e528h_dap_session_is_current(e528h_dap_session_t session);
 e528h_stream_sink_t e528h_dap_port_owner(void);
+void e528h_dap_get_arbiter_snapshot(e528h_arbiter_snapshot_t *snap_out);
 bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session);
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted);
+void e528h_dap_abort_stream_start(e528h_dap_session_t session);
 
 void e528h_dap_led_start(void);
 void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool native);

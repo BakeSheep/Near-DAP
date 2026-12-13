@@ -40,6 +40,7 @@ set(SOURCES
     "${dap_dir}/e528h_dap_stream.c"
     "${dap_dir}/e528h_dap_wifi.c"
     "${dap_dir}/board/resources.c"
+    "${dap_dir}/core/arbiter.c"
     "${dap_dir}/protocol/at.c"
     "${dap_dir}/protocol/bin_frame.c"
     "${dap_dir}/protocol/dap_validate.c"

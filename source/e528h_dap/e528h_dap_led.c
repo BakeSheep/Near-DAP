@@ -297,7 +297,9 @@ static int led_task(void *arg)
             base = LED_COLOR_BOOT;
             pattern = LED_BOOT;
         } else {
-            e528h_stream_sink_t sink = e528h_dap_port_owner();
+            e528h_arbiter_snapshot_t arb_snap;
+            e528h_dap_get_arbiter_snapshot(&arb_snap);
+            e528h_stream_sink_t sink = arb_snap.owner.sink;
             e528h_stream_sink_t stream = e528h_dap_stream_running_sink();
             if (e528h_dap_higher_priority(stream, sink)) {
                 sink = stream;

@@ -1614,7 +1614,8 @@ static bool stop_stream_locked(bool abort)
 static uint16_t fail_stream_start(const stream_cfg_t *cfg, uint8_t *rsp, uint8_t status)
 {
     if (cfg->port_acquired) {
-        e528h_dap_release_port_for_stream(cfg->transport, false, false);
+        /* Preserve pre-existing DAP_Connect ownership when stream start fails (FW-M21). */
+        e528h_dap_abort_stream_start(cfg->transport);
     }
     if (cfg->wired_sle_paused) {
         e528h_dap_sle_set_wired_busy(false);

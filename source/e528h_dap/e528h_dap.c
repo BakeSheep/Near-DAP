@@ -6,6 +6,7 @@
 
 #include <string.h>
 #include "app_init.h"
+#include "core/arbiter.h"
 #include "e528h_dap_transport.h"
 #include "protocol/dap_at.h"
 #include "protocol/dap_validate.h"
@@ -17,20 +18,47 @@ extern void hal_reboot_chip(void);
 
 static osal_mutex g_dap_mutex;
 static bool g_dap_mutex_ready;
-static e528h_dap_session_t g_dap_owner = { .sink = E528H_DAP_NONE };
-static e528h_dap_session_t g_preempted[] = {
-    [E528H_STREAM_SINK_UART] = { .sink = E528H_DAP_NONE },
-    [E528H_STREAM_SINK_SLE] = { .sink = E528H_DAP_NONE },
-    [E528H_STREAM_SINK_WIFI] = { .sink = E528H_DAP_NONE },
+static e528h_arbiter_t g_arbiter;
+static e528h_arbiter_snapshot_t g_arbiter_snap = {
+    .owner = { .sink = E528H_DAP_NONE, .generation = 0U },
+    .stream_owns_port = false,
+    .takeover_pending = false,
+    .takeover_requester = { .sink = E528H_DAP_NONE, .generation = 0U },
+    .active_transfer = { .sink = E528H_DAP_NONE, .generation = 0U },
 };
-static bool g_stream_owns_port;
-static bool g_dap_takeover_pending;
-static e528h_dap_session_t g_active_transfer = { .sink = E528H_DAP_NONE };
+
+static bool arbiter_session_current_cb(e528h_dap_session_t session, void *ctx)
+{
+    (void)ctx;
+    return e528h_dap_session_is_current(session);
+}
+
+static void publish_arbiter_snapshot_locked(void)
+{
+    e528h_arbiter_snapshot_t snap;
+    e528h_arbiter_snapshot(&g_arbiter, &snap);
+    unsigned int irq = osal_irq_lock();
+    g_arbiter_snap = snap;
+    osal_irq_restore(irq);
+}
+
+static void apply_arbiter_effects_locked(const e528h_arb_effects_t *fx)
+{
+    if (fx == NULL) {
+        return;
+    }
+    if (fx->cleared_led_sink != E528H_DAP_NONE) {
+        e528h_dap_led_clear_activity(fx->cleared_led_sink);
+    }
+    if (fx->need_dap_setup) {
+        DAP_Setup();
+    }
+}
 
 void e528h_dap_abort_transfer(e528h_dap_session_t session)
 {
     unsigned int irq = osal_irq_lock();
-    if (e528h_dap_same_session(session, g_active_transfer)) {
+    if (e528h_arbiter_should_abort_transfer(&g_arbiter, session)) {
         DAP_TransferAbort = 1U;
     }
     osal_irq_restore(irq);
@@ -41,26 +69,32 @@ void e528h_dap_release_session(e528h_dap_session_t session)
     if (!g_dap_mutex_ready) {
         return;
     }
-    bool released_wired = false;
+    e528h_arb_effects_t fx;
     (void)osal_mutex_lock(&g_dap_mutex);
-    if (!g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
-        released_wired = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
-        DAP_Setup();
-        e528h_dap_led_clear_activity(session.sink);
-        g_dap_owner.sink = E528H_DAP_NONE;
-    }
+    (void)e528h_arbiter_release(&g_arbiter, session, &fx);
+    apply_arbiter_effects_locked(&fx);
+    publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
-    if (released_wired) {
-        e528h_dap_sle_set_wired_dap_busy(false);
+    if (fx.wired_owner_changed) {
+        e528h_dap_sle_set_wired_dap_busy(fx.wired_owner_active);
     }
+}
+
+void e528h_dap_get_arbiter_snapshot(e528h_arbiter_snapshot_t *snap_out)
+{
+    if (snap_out == NULL) {
+        return;
+    }
+    unsigned int irq = osal_irq_lock();
+    *snap_out = g_arbiter_snap;
+    osal_irq_restore(irq);
 }
 
 e528h_stream_sink_t e528h_dap_port_owner(void)
 {
-    unsigned int irq = osal_irq_lock();
-    e528h_stream_sink_t owner = g_dap_owner.sink;
-    osal_irq_restore(irq);
-    return owner;
+    e528h_arbiter_snapshot_t snap;
+    e528h_dap_get_arbiter_snapshot(&snap);
+    return snap.owner.sink;
 }
 
 bool e528h_dap_session_is_current(e528h_dap_session_t session)
@@ -77,55 +111,51 @@ bool e528h_dap_session_is_current(e528h_dap_session_t session)
     }
 }
 
-static void claim_port_locked(e528h_dap_session_t session)
-{
-    if (g_dap_owner.sink != E528H_DAP_NONE && !e528h_dap_same_session(session, g_dap_owner)) {
-        g_preempted[g_dap_owner.sink] = g_dap_owner;
-        e528h_dap_led_clear_activity(g_dap_owner.sink);
-        DAP_Setup();
-    }
-    g_dap_owner = session;
-}
-
 bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
 {
     if (!g_dap_mutex_ready) {
         return false;
     }
+    e528h_arb_decision_t dec;
     (void)osal_mutex_lock(&g_dap_mutex);
-    /* A client can start streaming on the SWD port it already opened with DAP_Connect. */
-    bool available = e528h_dap_session_is_current(session) && !g_dap_takeover_pending && !g_stream_owns_port &&
-                     (e528h_dap_same_session(session, g_dap_owner) ||
-                      e528h_dap_higher_priority(session.sink, g_dap_owner.sink));
-    if (available) {
-        claim_port_locked(session);
-        g_stream_owns_port = true;
+    e528h_arb_status_t st = e528h_arbiter_request(&g_arbiter, session, E528H_ARB_REQ_STREAM, false, &dec);
+    if (st == E528H_ARB_NEED_STOP_STREAM) {
+        /* Stream callers already stopped lower-priority streams under g_stream_ctrl_mutex; cancel if still active. */
+        e528h_arbiter_cancel(&g_arbiter, dec.takeover_token);
+        st = E528H_ARB_DENY_BUSY;
+    } else if (st == E528H_ARB_GRANTED) {
+        apply_arbiter_effects_locked(&dec.effects);
     }
+    publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
-    return available;
+    return st == E528H_ARB_GRANTED;
+}
+
+static void release_port_for_stream_internal(e528h_dap_session_t session, bool keep_connected, bool aborted,
+                                             bool start_failed)
+{
+    if (!g_dap_mutex_ready) {
+        return;
+    }
+    e528h_arb_effects_t fx;
+    (void)osal_mutex_lock(&g_dap_mutex);
+    (void)e528h_arbiter_release_stream(&g_arbiter, session, keep_connected, aborted, start_failed, &fx);
+    apply_arbiter_effects_locked(&fx);
+    publish_arbiter_snapshot_locked();
+    osal_mutex_unlock(&g_dap_mutex);
+    if (fx.wired_owner_changed) {
+        e528h_dap_sle_set_wired_dap_busy(fx.wired_owner_active);
+    }
 }
 
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted)
 {
-    bool released_wired = false;
-    (void)osal_mutex_lock(&g_dap_mutex);
-    if (g_stream_owns_port && e528h_dap_same_session(session, g_dap_owner)) {
-        g_stream_owns_port = false;
-        if (aborted) {
-            g_preempted[session.sink] = session;
-        }
-        if (keep_connected) {
-            g_preempted[session.sink].sink = E528H_DAP_NONE;
-        } else {
-            released_wired = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
-            DAP_Setup();
-            g_dap_owner.sink = E528H_DAP_NONE;
-        }
-    }
-    osal_mutex_unlock(&g_dap_mutex);
-    if (released_wired) {
-        e528h_dap_sle_set_wired_dap_busy(false);
-    }
+    release_port_for_stream_internal(session, keep_connected, aborted, false);
+}
+
+void e528h_dap_abort_stream_start(e528h_dap_session_t session)
+{
+    release_port_for_stream_internal(session, false, false, true);
 }
 
 static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
@@ -150,7 +180,7 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
         osal_mutex_unlock(&g_dap_mutex);
         return response_size;
     }
-    if (command == ID_DAP_Disconnect && !e528h_dap_same_session(session, g_dap_owner)) {
+    if (command == ID_DAP_Disconnect && !e528h_arbiter_is_owner(&g_arbiter, session)) {
         response[0] = command;
         response[1] = DAP_OK;
         osal_mutex_unlock(&g_dap_mutex);
@@ -162,56 +192,69 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
         osal_mutex_unlock(&g_dap_mutex);
         return 2U;
     }
-    if (command != ID_DAP_Connect && e528h_dap_same_session(session, g_preempted[session.sink])) {
+
+    bool wired_owner_before = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
+    e528h_arb_decision_t dec;
+    e528h_arb_status_t st =
+        e528h_arbiter_request(&g_arbiter, session, E528H_ARB_REQ_DAP, command == ID_DAP_Connect, &dec);
+    if (st == E528H_ARB_NEED_STOP_STREAM) {
+        publish_arbiter_snapshot_locked();
+        /* Stopping a stream takes g_stream_ctrl_mutex and releases the port; drop arbiter lock first. */
         osal_mutex_unlock(&g_dap_mutex);
-        return response_size;
-    }
-    if (e528h_dap_session_is_current(session) && !g_dap_takeover_pending && g_stream_owns_port &&
-        e528h_dap_higher_priority(session.sink, g_dap_owner.sink)) {
-        e528h_dap_session_t previous = g_dap_owner;
-        g_dap_takeover_pending = true;
-        /* Stopping a stream takes the stream control mutex and releases the port itself. */
-        osal_mutex_unlock(&g_dap_mutex);
-        (void)e528h_dap_stream_force_stop(previous);
+        (void)e528h_dap_stream_force_stop(dec.stop_victim);
         (void)osal_mutex_lock(&g_dap_mutex);
-        g_dap_takeover_pending = false;
+        wired_owner_before = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
+        st = e528h_arbiter_commit(&g_arbiter, session, dec.takeover_token, E528H_ARB_REQ_DAP, &dec);
     }
-    bool wired_owner_before = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
-    if (!g_dap_takeover_pending && !g_stream_owns_port &&
-        (e528h_dap_same_session(session, g_dap_owner) || e528h_dap_higher_priority(session.sink, g_dap_owner.sink))) {
+
+    if (st == E528H_ARB_GRANTED) {
+        apply_arbiter_effects_locked(&dec.effects);
         unsigned int irq = osal_irq_lock();
         if (!e528h_dap_session_is_current(session)) {
             osal_irq_restore(irq);
+            e528h_arb_effects_t rel_fx;
+            (void)e528h_arbiter_release(&g_arbiter, session, &rel_fx);
+            apply_arbiter_effects_locked(&rel_fx);
+            publish_arbiter_snapshot_locked();
+            bool wired_owner_after = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
             osal_mutex_unlock(&g_dap_mutex);
+            if (wired_owner_before != wired_owner_after) {
+                e528h_dap_sle_set_wired_dap_busy(wired_owner_after);
+            }
             return response_size;
         }
         DAP_TransferAbort = 0U;
         if (abortable) {
-            g_active_transfer = session;
+            e528h_arbiter_begin_transfer(&g_arbiter, session);
         }
         osal_irq_restore(irq);
-        claim_port_locked(session);
+        publish_arbiter_snapshot_locked();
+
         if (command != ID_DAP_Disconnect) {
             e528h_dap_led_note_command(session.sink, command, native);
         }
         response_size = (uint16_t)DAP_ExecuteCommand(packet, response);
+
         irq = osal_irq_lock();
-        g_active_transfer.sink = E528H_DAP_NONE;
+        e528h_arbiter_end_transfer(&g_arbiter);
         osal_irq_restore(irq);
+
         if (command == ID_DAP_Disconnect) {
-            DAP_Setup();
-            e528h_dap_led_clear_activity(session.sink);
-            g_dap_owner.sink = E528H_DAP_NONE;
+            e528h_arb_effects_t rel_fx;
+            (void)e528h_arbiter_release(&g_arbiter, session, &rel_fx);
+            apply_arbiter_effects_locked(&rel_fx);
         } else if (command == ID_DAP_Connect && response[1] == DAP_PORT_SWD) {
-            g_preempted[session.sink].sink = E528H_DAP_NONE;
+            e528h_arbiter_clear_preempted(&g_arbiter, session);
         }
-    } else if (command == ID_DAP_Connect) {
+    } else if (command == ID_DAP_Connect && st != E528H_ARB_DENY_STALE) {
         /* Report busy port as DAP_PORT_DISABLED per CMSIS-DAP spec instead of ID_DAP_Invalid. */
         response[0] = ID_DAP_Connect;
         response[1] = DAP_PORT_DISABLED;
         response_size = 2U;
     }
-    bool wired_owner_after = (g_dap_owner.sink == E528H_STREAM_SINK_UART);
+
+    publish_arbiter_snapshot_locked();
+    bool wired_owner_after = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
     osal_mutex_unlock(&g_dap_mutex);
     if (wired_owner_before != wired_owner_after) {
         e528h_dap_sle_set_wired_dap_busy(wired_owner_after);
@@ -263,6 +306,8 @@ void e528h_dap_reboot_now(void)
 
 static void e528h_dap_entry(void)
 {
+    e528h_arbiter_init(&g_arbiter, arbiter_session_current_cb, NULL);
+    publish_arbiter_snapshot_locked();
     if (osal_mutex_init(&g_dap_mutex) == OSAL_SUCCESS) {
         g_dap_mutex_ready = true;
     }
