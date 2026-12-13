@@ -7,6 +7,7 @@
 #include <string.h>
 #include "chip_core_irq.h"
 #include "e528h_dap_transport.h"
+#include "transport/uart0_state.h"
 #include "DAP.h"
 #include "soc_osal.h"
 #include "tcxo.h"
@@ -209,6 +210,11 @@ static volatile bool g_stream_tx_paused;
 static volatile uint32_t g_uart_tx_waiting;
 static volatile uint32_t g_uart_tx_completed;
 static uint32_t g_uart_tx_cookie;
+#if defined(CONFIG_UART_SUPPORT_DMA)
+static e528h_uart_tx_tracker_t g_uart_tx_dma_tracker;
+static osal_semaphore g_uart_tx_dma_sem;
+static bool g_uart_tx_dma_sem_ready;
+#endif
 
 static osal_semaphore g_bin_sem;
 static bool g_bin_sem_ready;
@@ -711,6 +717,103 @@ static uint32_t frame_stream_slot_inplace(bin_stream_slot_t *s)
     return BIN_HEADER_SIZE + (uint32_t)slen + BIN_CRC_SIZE;
 }
 
+#if defined(CONFIG_UART_SUPPORT_DMA)
+static void uart0_tx_dma_cb(uint8_t intr, uint8_t channel, uintptr_t arg)
+{
+    (void)channel;
+    unsigned int irq = osal_irq_lock();
+    bool matched = e528h_uart_tx_tracker_complete(&g_uart_tx_dma_tracker, (uint32_t)arg, intr == 0U);
+    osal_irq_restore(irq);
+    if (matched && g_uart_tx_dma_sem_ready) {
+        osal_sem_up(&g_uart_tx_dma_sem);
+    }
+}
+
+static bool uart0_send_frame_dma(const uint8_t *data, uint32_t len)
+{
+    uint32_t uart_data_addr = 0U;
+    if (!g_uart_tx_dma_sem_ready || len > 4095U ||
+        hal_uart_ctrl(UART_BUS_0, UART_CTRL_GET_DMA_DATA_ADDR, (uintptr_t)&uart_data_addr) != ERRCODE_SUCC ||
+        uart_data_addr == 0U) {
+        return false;
+    }
+
+    uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
+    while (osal_sem_down_timeout(&g_uart_tx_dma_sem, 0U) == OSAL_SUCCESS) {
+    }
+    dma_ch_user_peripheral_config_t user_cfg = {
+        .src = (uint32_t)(uintptr_t)data,
+        .dest = uart_data_addr,
+        .transfer_num = (uint16_t)len,
+        .src_handshaking = 0U,
+        .dest_handshaking = HAL_DMA_HANDSHAKING_UART_L_TX,
+        .trans_type = HAL_DMA_TRANS_MEMORY_TO_PERIPHERAL_DMA,
+        .trans_dir = HAL_DMA_TRANSFER_DIR_MEM_TO_PERIPHERAL,
+        .priority = HAL_DMA_CH_PRIORITY_0,
+        .src_width = HAL_DMA_TRANSFER_WIDTH_8,
+        .dest_width = HAL_DMA_TRANSFER_WIDTH_8,
+        .burst_length = HAL_DMA_BURST_TRANSACTION_LENGTH_1,
+        .src_increment = HAL_DMA_ADDRESS_INC_INCREMENT,
+        .dest_increment = HAL_DMA_ADDRESS_INC_NO_CHANGE,
+        .protection = 1U,
+    };
+#if defined(CONFIG_SUPPORT_DATA_CACHE)
+    osal_dcache_region_clean((void *)data, len);
+#endif
+    unsigned int irq = osal_irq_lock();
+    uint32_t cookie = e528h_uart_tx_tracker_begin(&g_uart_tx_dma_tracker, (uint8_t)DMA_CHANNEL_NONE);
+    osal_irq_restore(irq);
+
+    uint8_t dma_ch = (uint8_t)DMA_CHANNEL_NONE;
+    if (uapi_dma_configure_peripheral_transfer_single(&user_cfg, &dma_ch, uart0_tx_dma_cb, (uintptr_t)cookie) !=
+        ERRCODE_SUCC) {
+        irq = osal_irq_lock();
+        (void)e528h_uart_tx_tracker_abort(&g_uart_tx_dma_tracker, cookie, NULL);
+        e528h_uart_tx_tracker_mark_hw_stopped(&g_uart_tx_dma_tracker);
+        osal_irq_restore(irq);
+        uart_porting_unlock(UART_BUS_0, tx_lock);
+        return false;
+    }
+
+    irq = osal_irq_lock();
+    g_uart_tx_dma_tracker.dma_channel = dma_ch;
+    osal_irq_restore(irq);
+
+    if (uapi_dma_start_transfer(dma_ch) != ERRCODE_SUCC) {
+        (void)uapi_dma_end_transfer(dma_ch);
+        irq = osal_irq_lock();
+        (void)e528h_uart_tx_tracker_abort(&g_uart_tx_dma_tracker, cookie, NULL);
+        e528h_uart_tx_tracker_mark_hw_stopped(&g_uart_tx_dma_tracker);
+        osal_irq_restore(irq);
+        uart_porting_unlock(UART_BUS_0, tx_lock);
+        return false;
+    }
+
+    (void)osal_sem_down_timeout(&g_uart_tx_dma_sem, BIN_UART_TX_DONE_TIMEOUT_MS);
+
+    bool ok = false;
+    uint8_t abort_ch = (uint8_t)DMA_CHANNEL_NONE;
+    irq = osal_irq_lock();
+    bool done = e528h_uart_tx_tracker_is_done(&g_uart_tx_dma_tracker, cookie, &ok);
+    bool need_abort = !done && e528h_uart_tx_tracker_abort(&g_uart_tx_dma_tracker, cookie, &abort_ch);
+    osal_irq_restore(irq);
+
+    if (need_abort) {
+        /* Stop DMA hardware before reusing the TX slot or falling back to polled UART TX. */
+        if (abort_ch < B_DMA_CHANNEL_MAX_NUM) {
+            (void)uapi_dma_end_transfer(abort_ch);
+        }
+        wait_uart0_tx_idle(20U);
+        irq = osal_irq_lock();
+        e528h_uart_tx_tracker_mark_hw_stopped(&g_uart_tx_dma_tracker);
+        osal_irq_restore(irq);
+    }
+
+    uart_porting_unlock(UART_BUS_0, tx_lock);
+    return done && ok;
+}
+#endif
+
 static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
 {
     if (data == NULL || len == 0U) {
@@ -718,16 +821,7 @@ static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
     }
 #if defined(CONFIG_UART_SUPPORT_DMA)
     if (g_uart_tx_dma_active) {
-        uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
-        uart_write_dma_config_t dma_cfg = {
-            .src_width = HAL_DMA_TRANSFER_WIDTH_8,
-            .dest_width = HAL_DMA_TRANSFER_WIDTH_8,
-            .burst_length = HAL_DMA_BURST_TRANSACTION_LENGTH_1,
-            .priority = HAL_DMA_CH_PRIORITY_0,
-        };
-        int32_t dma_ret = uapi_uart_write_by_dma(UART_BUS_0, data, len, &dma_cfg);
-        uart_porting_unlock(UART_BUS_0, tx_lock);
-        if (dma_ret == 0 || dma_ret == (int32_t)len) {
+        if (uart0_send_frame_dma(data, len)) {
             return true;
         }
         return uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len;
@@ -1116,11 +1210,8 @@ static void bin_rx_dma_sync_head(void)
     dma_v151_regs_t *dma_regs = (dma_v151_regs_t *)(uintptr_t)g_dma_base_addr;
     uint32_t dest = dma_regs->ch_config[g_uart_rx_dma_ch].dest;
     uint32_t base = (uint32_t)(uintptr_t)g_rx_ring;
-    if (dest < base || dest > base + BIN_RX_RING_SIZE) {
-        return;
-    }
-    uint32_t new_head = (dest - base) & BIN_RX_RING_MASK;
     uint32_t old_head = g_rx_head;
+    uint32_t new_head = e528h_uart_rx_dma_calc_head(dest, base, BIN_RX_RING_SIZE, old_head);
     if (new_head != old_head) {
         bin_rx_dma_inv_range(old_head, new_head);
         __asm__ volatile("" ::: "memory");
@@ -1243,8 +1334,18 @@ static inline void bin_rx_dma_sync_head(void)
 
 bool e528h_dap_bin_rx_pending(void)
 {
-    bin_rx_dma_sync_head();
-    return g_bin_active && (g_rx_head != g_rx_tail || g_resync_pos < g_resync_len);
+    bool dma_active = false;
+    uint32_t dest = 0U;
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    uint8_t ch = g_uart_rx_dma_ch;
+    if (g_uart_rx_dma_active && ch < B_DMA_CHANNEL_MAX_NUM) {
+        dma_v151_regs_t *dma_regs = (dma_v151_regs_t *)(uintptr_t)g_dma_base_addr;
+        dest = dma_regs->ch_config[ch].dest;
+        dma_active = true;
+    }
+#endif
+    return e528h_uart_rx_has_pending_readonly(g_bin_active, dma_active, dest, (uint32_t)(uintptr_t)g_rx_ring,
+                                              BIN_RX_RING_SIZE, g_rx_head, g_rx_tail, g_resync_pos, g_resync_len);
 }
 
 static bool drain_stream_tx(uint32_t timeout_us)
@@ -2535,6 +2636,12 @@ void e528h_dap_bin_start(void)
     if (osal_sem_init(&g_uart_tx_done_sem, 0) == OSAL_SUCCESS) {
         g_uart_tx_done_sem_ready = true;
     }
+#if defined(CONFIG_UART_SUPPORT_DMA)
+    e528h_uart_tx_tracker_init(&g_uart_tx_dma_tracker);
+    if (osal_sem_init(&g_uart_tx_dma_sem, 0) == OSAL_SUCCESS) {
+        g_uart_tx_dma_sem_ready = true;
+    }
+#endif
     if (uapi_timer_create(TIMER_INDEX_1, &g_bin_rx_poll_timer) == ERRCODE_SUCC) {
         g_bin_rx_poll_timer_ready = true;
     }
