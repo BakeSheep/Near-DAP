@@ -39,10 +39,33 @@ jobs:
         run: |
           python tools/dap_usbip.py --help
           python tools/benchmark_dap.py --help
+          python tests/firmware/hil/takeover.py --help
           python -m pip install --quiet setuptools wheel
           python -m pip install --no-build-isolation --no-deps -e .
           near-dap --help
           near-dap-bench --help
+
+  firmware-unit-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cmake_args: "-DCMAKE_BUILD_TYPE=Release -DNEAR_DAP_ENABLE_SANITIZERS=ON"
+          - os: windows-latest
+            cmake_args: "-DCMAKE_BUILD_TYPE=Release"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure and build firmware host unit tests
+        run: |
+          cmake -S tests/firmware -B build/firmware-tests ${{ matrix.cmake_args }}
+          cmake --build build/firmware-tests --config Release
+
+      - name: Run firmware host unit tests
+        run: ctest --test-dir build/firmware-tests -C Release --output-on-failure --no-tests=error
 
   lint:
     runs-on: ubuntu-latest

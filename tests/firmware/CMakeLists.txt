@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Near-DAP Contributors
+
+cmake_minimum_required(VERSION 3.16)
+project(near_dap_firmware_tests C)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+option(NEAR_DAP_ENABLE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+
+set(NEAR_DAP_FW_DIR "${CMAKE_CURRENT_LIST_DIR}/../../source/e528h_dap")
+set(NEAR_DAP_FAKES_DIR "${CMAKE_CURRENT_LIST_DIR}/fakes")
+
+add_library(near_dap_fw_fakes STATIC
+    "${NEAR_DAP_FAKES_DIR}/fake_clock.c"
+    "${NEAR_DAP_FAKES_DIR}/fake_osal.c"
+)
+
+target_include_directories(near_dap_fw_fakes PUBLIC
+    "${NEAR_DAP_FAKES_DIR}"
+    "${NEAR_DAP_FW_DIR}"
+    "${NEAR_DAP_FW_DIR}/cmsis_dap"
+)
+
+target_compile_definitions(near_dap_fw_fakes PUBLIC
+    NEAR_DAP_HOST_TEST=1
+)
+
+function(near_dap_apply_flags target_name)
+    if(MSVC)
+        target_compile_options(${target_name} PRIVATE /W4 /WX)
+    else()
+        target_compile_options(${target_name} PRIVATE
+            -Wall
+            -Wextra
+            -Werror
+            -Wshadow
+            -Wstrict-prototypes
+            -Wmissing-prototypes
+        )
+        if(NEAR_DAP_ENABLE_SANITIZERS)
+            target_compile_options(${target_name} PRIVATE -fsanitize=address,undefined -fno-omit-frame-pointer)
+            target_link_options(${target_name} PRIVATE -fsanitize=address,undefined)
+        endif()
+    endif()
+endfunction()
+
+near_dap_apply_flags(near_dap_fw_fakes)
+
+function(near_dap_add_fw_test test_name)
+    add_executable(${test_name} ${ARGN})
+    target_link_libraries(${test_name} PRIVATE near_dap_fw_fakes)
+    near_dap_apply_flags(${test_name})
+    add_test(NAME ${test_name} COMMAND ${test_name})
+endfunction()
+
+enable_testing()
+
+near_dap_add_fw_test(test_session_identity
+    "${CMAKE_CURRENT_LIST_DIR}/test_session_identity.c"
+)
