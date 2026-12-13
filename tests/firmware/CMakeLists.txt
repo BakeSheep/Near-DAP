@@ -128,3 +128,8 @@ near_dap_add_fw_test(test_sle_state
     "${CMAKE_CURRENT_LIST_DIR}/test_sle_state.c"
     "${NEAR_DAP_FW_DIR}/transport/sle_state.c"
 )
+
+near_dap_add_fw_test(test_wifi_session
+    "${CMAKE_CURRENT_LIST_DIR}/test_wifi_session.c"
+    "${NEAR_DAP_FW_DIR}/transport/wifi_session.c"
+)

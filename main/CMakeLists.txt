@@ -52,6 +52,7 @@ set(SOURCES
     "${dap_dir}/transport/sle_state.c"
     "${dap_dir}/transport/uart0.c"
     "${dap_dir}/transport/uart0_state.c"
+    "${dap_dir}/transport/wifi_session.c"
     "${dap_dir}/cmsis_dap/DAP.c"
     "${dap_dir}/cmsis_dap/SW_DP.c"
 )
