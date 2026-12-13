@@ -89,3 +89,20 @@ near_dap_add_fw_test(test_identify
     "${NEAR_DAP_FW_DIR}/board/resources.c"
     "${NEAR_DAP_FW_DIR}/services/identify.c"
 )
+
+near_dap_add_fw_test(test_uart_rx
+    "${CMAKE_CURRENT_LIST_DIR}/test_uart_rx.c"
+    "${NEAR_DAP_FW_DIR}/transport/uart0_state.c"
+    "${NEAR_DAP_FW_DIR}/protocol/bin_frame.c"
+)
+
+near_dap_add_fw_test(test_uart_tx
+    "${CMAKE_CURRENT_LIST_DIR}/test_uart_tx.c"
+    "${NEAR_DAP_FW_DIR}/transport/uart0_state.c"
+)
+
+near_dap_add_fw_test(test_bin_frame
+    "${CMAKE_CURRENT_LIST_DIR}/test_bin_frame.c"
+    "${NEAR_DAP_FW_DIR}/protocol/bin_frame.c"
+    "${NEAR_DAP_FW_DIR}/transport/uart0_state.c"
+)
