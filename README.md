@@ -4,19 +4,19 @@
 [![CMSIS-DAP](https://img.shields.io/badge/CMSIS--DAP-v2.1.2-brightgreen.svg)](source/e528h_dap/cmsis_dap/LICENSE)
 [![Python](https://img.shields.io/badge/Python-3.8%2B%20零第三方依赖-informational.svg)](pyproject.toml)
 
-**Near-DAP** 可以把 1 块或 2 块 **E528H-WS63** 开发板变成无线（**星闪 SLE / Wi-Fi**）或**有线** **CMSIS-DAP** 调试探针。推荐搭配 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)**（VS Code 扩展）作为上位机进行烧录、断点调试与实时变量波形观测，同时兼容 Keil MDK、OpenOCD、pyOCD、probe-rs 等常见调试工具。
+**Near-DAP** 可以把 1 块或 2 块 **E528H-WS63** 开发板变成无线（**星闪 SLE / Wi-Fi**）或**有线** **CMSIS-DAP** 调试探针。推荐搭配 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)**（VS Code 扩展）作为上位机，**无需安装 `usbip` 驱动或运行桥接脚本即可原生直连**，完整支持 48 路板载硬件自主流采样、高速烧录、断点调试与 RTT 日志；同时也通过虚拟 USB / TCP 兼容 Keil MDK、OpenOCD、pyOCD、probe-rs 等常见调试工具。
 
 ---
 
-      值得注意的是，当前Near-DAP仍然处于开发过程中，部分能力还未接入EmberProbe上位机，若使用过程中遇到了已实现功能中的bug，欢迎提交issues。
+> 如在使用过程中遇到问题或有功能建议，欢迎提交 [Issues](https://github.com/BakeSheep/Near-DAP/issues)。
 
 ## 三种使用模式
 
 | 模式 | 所需硬件 | 适用场景 | 支持系统 |
 | --- | --- | --- | --- |
-| **双板星闪无线（推荐）** | 2 块 E528H-WS63（1 块接电脑 + 1 块接目标板） | 无需 Wi-Fi 路由器，低延迟、即插即用，适合日常桌面与无线调试 | Windows 10/11 |
+| **双板星闪无线（推荐）** | 2 块 E528H-WS63（1 块接电脑 + 1 块接目标板） | 无需 Wi-Fi 路由器，低延迟、即插即用，适合日常桌面与无线调试 | Windows / Linux（EmberProbe 原生直连）；Windows 10/11（虚拟 USB 模式） |
 | **单板 Wi-Fi 无线** | 1 块 E528H-WS63（接目标板并连入 2.4 GHz Wi-Fi） | 适合远距离、跨房间调试，或在 macOS / Linux 下使用 | Windows / Linux / macOS |
-| **单板有线直连** | 1 块 E528H-WS63（同时接电脑与目标板） | 只需一块板，一根 USB 线直连目标板调试 | Windows 10/11 |
+| **单板有线直连** | 1 块 E528H-WS63（同时接电脑与目标板） | 只需一块板，一根 USB 线直连目标板调试 | Windows / Linux（EmberProbe 原生直连）；Windows 10/11（虚拟 USB 模式） |
 
 ```mermaid
 flowchart LR
@@ -32,51 +32,40 @@ flowchart LR
     TGT <-->|"SWCLK / SWDIO / GND"| MCU
 ```
 
-## STM32H750 有线开发基线（Fast-R4）
+## 实测性能基准（三种模式对照）
 
-2026-12-12 在同一块 E528H 和同一块 STM32H750 上对照测试。采用 **Fast-R4**，保留 IO12（SWCLK）和 RX1（SWDIO），关闭 Turbo，在读取 SWDIO 前增加 4 个 NOP。D5 仅用于故障诊断。
+以下数据于 **2026-12-14** 在同一块 **STM32H750** 目标板（Flash 镜像 `105,764 B` / `103.3 KiB`、SWD `8 MHz`，均通过 `500 kHz–12 MHz` 扫频）上，由统一基准套件 [`tools/benchmark_suite.py`](tools/benchmark_suite.py) 实测取得：
 
-| DPIDR 读取测试 | Fast-R4 | D5 |
-| --- | ---: | ---: |
-| 标准读取正确次数 | 11500/11500 | 11500/11500 |
-| 原始帧校验通过次数 | 1000/1000 | 1000/1000 |
-| 重连后读取正确次数 | 100/100 | 100/100 |
-| 首轮完整返回且逐字正确的块数 | 1600/1600 | 1599/1600 |
-| 8 MHz 请求档满包吞吐量中位数 | 106.15 KiB/s | 45.05 KiB/s |
+### 核心链路、读写与烧录
 
-在 500 kHz、2 MHz、4 MHz 和 8 MHz 四个请求档下，每轮分别测试 16 字和 128 字的块读取。Fast-R4 追加一轮后累计通过 3200/3200 块，230400 个字均为 `0x6BA02477`。D5 在 500 kHz 的一次 128 字请求中返回 36 个字后报错 `0x08`。
+| 指标 | USB 有线 | 双板星闪 SLE | 单板 Wi-Fi（板卡↔路由器） |
+| --- | ---: | ---: | ---: |
+| `DAP_Info` RTT P50（w=1） | 2.021 ms | 6.105 ms | 3.148 ms |
+| 6 级流水 DPIDR 速率（w=6） | 2,006.38 req/s | 344.22 req/s | 1,518.56 req/s |
+| 满包块读吞吐（w=1 / w=6） | 107.23 / 156.02 KiB/s | 60.25 / 128.03 KiB/s | 186.76 / 256.46 KiB/s |
+| 64 KiB SRAM 写 / 读（0 差错） | 111.71 / 166.18 KiB/s | 19.47 / 87.22 KiB/s | 173.84 / 178.04 KiB/s |
+| Flash 镜像读回校验（SHA-256） | 166.64 KiB/s · PASS | 88.04 KiB/s · PASS | 175.62 KiB/s · PASS |
+| OpenOCD 全流程烧录（103.3 KiB） | 4.222 s（8 MHz） | 7.200 s（4 MHz / 1.5 ms） | 4.249 s（8 MHz，SSH 隧道） |
+| EmberProbe 端到端烧录（103.3 KiB） | 4.297 s · PASS | 7.549 s · PASS | 4.375 s · PASS |
+| 目标复位自恢复（10/10） | 均 24.66 ms | 均 23.79 ms | 均 24.70 ms |
+| 45 s 高负载采样烤机（零丢包） | 7.431 MiB · PASS | 7.171 MiB · PASS | 8.446 MiB · PASS |
 
-在仓库根目录用 PowerShell 复测满包吞吐量。串口为 2 Mbps，窗口为 1，每个 1024 字节响应含 255 个数据字。取三轮 `dpidr_block.swd_KiB_per_s` 的中位数。
+### 1–48 路板载硬件自主流实时采样
 
-```powershell
-$port = Read-Host '有线探针串口'
-1..3 | ForEach-Object {
-    python tools/benchmark_dap.py --serial-port $port --swd-khz 8000 --samples 120 --warmup 12
-}
-```
+| 采样场景（`u32` 变量） | USB 有线 | 双板星闪 SLE | 单板 Wi-Fi（板卡↔路由器） |
+| --- | ---: | ---: | ---: |
+| 传统轮询基线（pipe6 单路） | 3,279.1 Hz | 514.9 Hz | 1,509.8 Hz |
+| **1 路峰值**（相对轮询提速） | **28,785.3 Hz** *(8.78×)* | **27,013.3 Hz** *(52.46×)* | **25,369.3 Hz** *(16.80×)* |
+| **4 路**（连续 / 离散） | 9,704.0 / 9,398.1 Hz | 9,366.3 / 9,182.4 Hz | **10,656.5** / 6,748.9 Hz |
+| **8 路**（连续 / 离散） | 5,159.5 / 5,008.4 Hz | 4,962.6 / 4,818.9 Hz | **6,992.1** / 3,711.0 Hz |
+| **16 路**（连续 / 离散） | 2,609.6 / 2,527.6 Hz | 2,581.9 / 2,497.1 Hz | **3,865.0** / 1,962.7 Hz |
+| **48 路**（连续 / 离散） | 865.9 / 864.3 Hz | 858.0 / 857.6 Hz | **1,232.9** / 528.5 Hz |
+| 纯链路合成极限（synthetic） | E2E 175.24 KiB/s | 空口 257.59 · E2E 169.47 KiB/s | E2E **882.24 KiB/s** |
 
-以上频率为软件请求值，实际 SWCLK 未用仪器测量。这组数据仅覆盖 H750 有线 DPIDR 读取，F407 兼容性、无线传输和 Flash 烧录仍需单独验证。
+- **EmberProbe 端到端 Unlimited 采样**：三种模式下 1–48 路连续与离散均通过 `0 CRC 错 / 0 序列缺口`（1 路实测 `23.56 kHz` 有线 / `21.95 kHz` 星闪 / `21.41 kHz` Wi-Fi；48 路连续实测 `865.7 Hz` 有线 / `864.0 Hz` 星闪 / `842.5 Hz` Wi-Fi）。
+- **在线改参不停流（`MEM_OP` 50 次写读校验）**：三种模式一致率均为 `50/50`，写/读 P50 分别为 `2.74/2.69 ms`（有线）、`9.70/10.65 ms`（星闪）、`4.61/4.37 ms`（Wi-Fi）。
 
-## 历史性能数据（星闪 SLE 无线模式）
-
-以下数据均在 STM32H750（双板星闪 PHY=4M / MCS=10 / 2 Mbps UART）实板环境下测得：
-
-- 板载硬件流相比传统轮询提速超 100 倍：传统主机轮询受限于 4.00 ms 无线往返周期仅约 245–247 Hz；启用 Near-DAP 板载硬件定时器自主流采样后，单 u32 变量端到端可达 25.8 kHz（32 kHz 设定），SLE 4M 空口物理载荷可达 256.3 KiB/s（受 2 Mbps UART 限制）。
-- 1–48 路 u32 自主并发采样实测（8 / 12 MHz SWD）：
-
-| u32 变量数 | 连续地址 E2E 实测 | 离散地址 E2E 实测 | 净吞吐 / 总采样点数 | 说明 |
-|---:|---|---|---|---|
-| 1 路 | 25,815 Hz *(26.7 kHz 板端)* | 同左 | 154.4 KiB/s · 25.8k 点/秒 | 16 kHz 零丢包实测 13,987 Hz；EmberProbe 25k 档 21.4 kHz |
-| 4 路 | 9,331 Hz *(零丢包 8,683 Hz)* | 9,084 Hz *(零丢包 8,559 Hz)* | 167.4 KiB/s · 37.3k 点/秒 | 8 MHz / 12 MHz 下均可正常启停并接近串口带宽上限 |
-| 8 路 | 4,987 Hz | 4,913 Hz | 169.0 KiB/s · 39.9k 点/秒 | 12 MHz SWD 下 3.5 s 全零丢包零错帧跑满串口瓶颈 |
-| 16 路 | 2,596 Hz *(1452 B 批包)* | 2,516 Hz | 170.2 KiB/s · 41.5k 点/秒 | 连续与离散均可完全打满 2 Mbps 串口天花板（零丢包） |
-| 48 路 | 864.2 Hz *(1452 B 批包)* | 864.8 Hz *(1452 B 批包)* | 166.7 KiB/s · 41.5k 点/秒 | 满 48 槽硬件流，连续/离散均 0 Overrun、零丢包 |
-
-- 星闪无线 OpenOCD 烧录与校验（STM32H750 105,764 B / 103.3 KiB 全流程 erase + program + verify + reset）：
-  - Near-dap/host (8 MHz SWD, 4.00 ms SLE)：全流程仅 8.05–8.07 s。
-  - EmberProbe (8 MHz SWD, 4.00 ms SLE)：全流程 8.77–8.98 s 。
-
-> 完整对比矩阵、高频停流测试与分段分析见 [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md)。
+> 完整分段烧录数据、EmberProbe 全矩阵与复测命令见 [三模式统一基准测试报告 (2026-12-14)](docs/benchmark-report.md)。以上 SWD 频率为软件请求值，测试对象为 STM32H750。
 
 ---
 
@@ -109,9 +98,7 @@ $port = Read-Host '有线探针串口'
 
 ---
 
-## 第二步：使用教程
-
-### 1. 硬件接线
+## 第二步：硬件接线
 
 用杜邦线将目标端 **E528H-WS63** 与你的目标芯片连接（共 3 根线）：
 
@@ -132,11 +119,37 @@ $port = Read-Host '有线探针串口'
 
 ---
 
-### 2. 启动调试探针（三选一）
+## 第三步：在 EmberProbe 上位机中使用（推荐，免 USB/IP）
+
+推荐优先搭配 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)** 上位机使用 Near-DAP。EmberProbe 是一款开源免费的 VS Code 嵌入式调试扩展（[VS Code Marketplace 安装](https://marketplace.visualstudio.com/items?itemName=BakeSheep.emberprobe) · [GitHub](https://github.com/BakeSheep/EmberProbe-MCU-Flash-Debug)），**原生支持 Near-DAP 星闪无线、USB 有线与 Wi-Fi 三种连接模式，无需安装 `usbip-win2` 驱动，也无需在终端手动运行桥接脚本**，开箱提供：
+
+- **48 路板载硬件自主推流实时采样**与多通道波形观测（超出 48 路自动由主机轮询补充）
+- **变量在线改写**、外设寄存器查看与 **RTT 日志**
+- **8 MHz 自动提速烧录**（失败自动回退安全时钟）与 **GDB 断点单步调试**
+- **内置星闪目标板扫描/双向绑定**以及 **Wi-Fi 向导式配网与局域网发现**
+
+### 连接步骤
+
+1. 在 VS Code 扩展商店搜索安装 **EmberProbe**（`BakeSheep.emberprobe`），打开你的 MCU 工程工作区。
+2. 在侧栏 **「MCU 配置 → 硬件后端」** 中选择 **Near-DAP**，展开 **「已连接调试器」** 并点击 Near-DAP 卡片上的 **「配置」**（也可从命令面板运行 **`EmberProbe: 配置 Near-DAP 连接（星闪 / USB 有线 / Wi-Fi）`**），按需选择连接方式：
+   - **星闪无线连接**：将主机端开发板插到电脑 USB-C 口，目标端接好目标芯片 SWD（支持 Windows / Linux）。同一房间有多套板卡时，可在配置菜单中选择 **「星闪目标板配对与绑定」** 扫描附近目标板并锁定绑定（两块板同时接电脑时支持一键双向永久绑定）。
+   - **USB 有线直连**：将单块开发板同时连接电脑 USB-C 与目标芯片 SWD，选择对应串口即可，无需配对（支持 Windows / Linux）。
+   - **Wi-Fi 无线连接**：首次使用时将目标板临时插到电脑 USB，选择 **「通过 USB 为板卡配网」** 按步骤选择本机局域网 IP 并输入 2.4 GHz Wi-Fi 名称与密码（支持仅内存临时生效或保存至板卡断电自动重连）；配网完成后拔掉 USB 线即可无线直连（支持 Windows / Linux / macOS）。板卡已连入 Wi-Fi 时也可直接扫描局域网发现或输入 IP 连接。
+3. 点击侧栏 **「MCU 配置 → 自动检测配置」** 匹配工程中的 `*.elf` 固件与目标芯片后，即可直接点击侧栏按钮开始 **烧录固件**、**启动调试** 或打开 **实时变量监控 / 波形图**。
+
+> 如你使用 **EmberProbe**，完成本步即可开始调试，**无需阅读下方“搭配其他调试工具”章节**。
+
+---
+
+## 第四步：搭配其他调试工具（Keil / OpenOCD / pyOCD / probe-rs，可选）
+
+如果你习惯使用 **Keil MDK、OpenOCD、pyOCD、probe-rs** 等需要标准 USB `CMSIS-DAP` 或 OpenOCD TCP 接口的工具，可通过本仓库脚本将 Near-DAP 启动为本机调试探针。
+
+### 1. 启动调试探针（三选一）
 
 以下命令均在仓库根目录的 PowerShell 终端中执行，请将 `COMx` 替换为你电脑上实际识别到的串口号（可在设备管理器中查看）。
 
-#### 方式一：双板星闪无线调试（推荐）
+#### 方式一：双板星闪无线调试
 
 1. **首次使用安装虚拟 USB 驱动（仅需一次）**：Windows 需安装微软签名的 [`usbip-win2`](https://github.com/vadimgrn/usbip-win2/releases) 驱动：
    ```powershell
@@ -164,11 +177,11 @@ $port = Read-Host '有线探针串口'
    $probe
    ```
    > 出于安全考虑，探针只允许该局域网 IP 的电脑连接。默认配置断电不保存 Wi-Fi 密码；如果希望以后上电自动连回同一个 Wi-Fi，可在命令末尾加上 `-Save`。
-2. **拔掉电脑 USB 线，映射为本机虚拟探针**：看到 `State: READY` 后即可拔掉电脑与开发板之间的 USB 线（只需保持开发板供电），在 Windows 上运行：
+2. **拔掉电脑 USB 线，映射为本机虚拟探针（或直接 TCP 连接）**：看到 `State: READY` 后即可拔掉电脑与开发板之间的 USB 线（只需保持开发板供电），在 Windows 上如需兼容 Keil / pyOCD / probe-rs 可运行：
    ```powershell
    .\tools\start_virtual_dap.ps1 -WifiHost $probe.IPv4
    ```
-   > 如在新终端中启动，可将 `$probe.IPv4` 替换为探针的实际 IP 地址（如 `192.168.1.50`）。Linux / macOS 用户可不运行此脚本，直接在下方的上位机中通过 Wi-Fi TCP 地址连接探针。
+   > 如在新终端中启动，可将 `$probe.IPv4` 替换为探针的实际 IP 地址（如 `192.168.1.50`）。Linux / macOS 用户或 OpenOCD 用户可不运行此脚本，直接通过下方 TCP 地址连接探针。
 3. **常用 Wi-Fi 管理命令**：
    ```powershell
    # 查看当前 Wi-Fi 连接状态与 IP 地址
@@ -181,24 +194,8 @@ $port = Read-Host '有线探针串口'
    .\tools\configure_wifi_dap.ps1 -Port COMx -Action Stop
    ```
 
----
+### 2. 在调试工具中选择探针
 
-### 3. 连接上位机（推荐 EmberProbe）
-
-推荐配合 **[EmberProbe](https://bakesheep.github.io/EmberProbe-MCU-Flash-Debug/)** 上位机使用 Near-DAP。EmberProbe 是一款开源免费的 VS Code 嵌入式调试扩展（[VS Code Marketplace 安装](https://marketplace.visualstudio.com/items?itemName=BakeSheep.emberprobe) · [GitHub](https://github.com/BakeSheep/EmberProbe-MCU-Flash-Debug)），内置 OpenOCD，提供**一键自动配置、ELF 烧录、断点单步调试、运行期实时变量与多通道波形观测、变量在线改写、外设寄存器查看**等完整功能。
-
-#### 在 EmberProbe 中使用（推荐）
-
-1. 在 VS Code 扩展商店搜索安装 **EmberProbe**（`BakeSheep.emberprobe`），打开你的 MCU 工程工作区。
-2. 启动好上一步的 Near-DAP 探针后，在 VS Code 侧栏展开 EmberProbe 的 **「MCU 配置」**，点击 **「自动检测配置」**：
-   - EmberProbe 会自动匹配工程中的 `*.elf` 固件、MCU 目标以及已枚举的 **`Near-DAP CMSIS-DAP`** 探针。
-   - 如果电脑同时插着多台调试器，在 **「已连接调试器」** 列表中点选 `Near-DAP CMSIS-DAP` 即可锁定。
-3. **Wi-Fi 直连用户（未运行 `start_virtual_dap.ps1` 时）**：在 EmberProbe **「手动配置 → 选择调试器」** 中选用 [tools/e528h-cmsis-dap-tcp.cfg](tools/e528h-cmsis-dap-tcp.cfg)（使用前将其中的 `cmsis-dap tcp host` 地址改为你探针的局域网 IP）。
-4. 配置完成后，直接点击侧栏按钮即可开始 **烧录固件**、**启动调试** 或打开 **实时变量监控 / 波形图**。
-
-#### 其他兼容上位机（可选）
-
-如果习惯使用其他开发工具，Near-DAP 也原生兼容：
 - **Keil MDK / pyOCD / probe-rs**：在调试器设置中直接选择 `CMSIS-DAP`（`Near-DAP CMSIS-DAP`）。
 - **OpenOCD 命令行**：
   - 虚拟 USB 模式（星闪 / 有线 / Wi-Fi 映射）：
@@ -233,6 +230,8 @@ $port = Read-Host '有线探针串口'
 
 ## 多板环境与常见操作
 
+> EmberProbe 用户可直接在侧栏 Near-DAP 配置菜单中完成目标板扫描与双向绑定；如使用命令行或其他上位机，可执行以下 PowerShell 命令。
+
 ### 桌上有好几块板子，分不清 `COMx` 对应哪一块？
 
 运行定位命令，对应串口的那块板子会快闪白灯 3 秒：
@@ -266,10 +265,10 @@ $port = Read-Host '有线探针串口'
 
 ## 常见问题
 
-- **启动虚拟 USB 调试器时提示 `usbip attach` 失败？**
-  请确认已安装 `usbip-win2`；部分 Windows 环境需要在**管理员权限**打开的 PowerShell 中运行 `start_virtual_dap.ps1`。
-- **部分老版本调试软件识别不到 `CMSIS-DAP`？**
-  部分仅支持旧版 CMSIS-DAP v1（HID）的工具，可以在启动命令末尾加上 `-Protocol hid`：
+- **使用其他上位机启动虚拟 USB 调试器时提示 `usbip attach` 失败？**
+  仅在搭配 Keil / pyOCD / probe-rs 等工具使用 `start_virtual_dap.ps1` 时需要 `usbip-win2`（EmberProbe 用户无需安装）；请确认已安装 `usbip-win2`，部分 Windows 环境需要以**管理员权限**打开 PowerShell 运行。
+- **部分老版本第三方调试软件识别不到 `CMSIS-DAP`？**
+  部分仅支持旧版 CMSIS-DAP v1（HID）的工具，可以在虚拟探针启动命令末尾加上 `-Protocol hid`：
   ```powershell
   .\tools\start_virtual_dap.ps1 -Port COMx -Protocol hid
   ```
@@ -295,10 +294,10 @@ $port = Read-Host '有线探针串口'
 
 ## 延伸阅读
 
-- [实测性能基准报告 (2026-12-10)](docs/sle-benchmark-2026-12-10.md) — 1–48 路星闪采样与 OpenOCD 烧录完整实测数据与分析
+- [三模式统一基准测试报告 (2026-12-14)](docs/benchmark-report.md) — USB 有线 / 星闪 SLE / Wi-Fi 链路、烧录、1–48 路采样与 EmberProbe 端到端实测
 - [安全说明与局域网边界](SECURITY.md) — 在公司或公共网络下使用 Wi-Fi / 调试接口前建议阅读
 - [通信协议与 AT 指令规范](docs/protocol.md) — 面向二次开发者的底层协议、指令表与工作机制
-- [固件架构与扩展开发指南](docs/firmware-architecture.md) — 模块边界、12 任务预算、板级外设/DMA 资源表与扩展接入清单
+- [固件架构与扩展开发指南](docs/firmware-architecture.md) — 模块边界、10 任务预算、板级外设/DMA 资源表与扩展接入清单
 - [参与贡献与离线测试指南](CONTRIBUTING.md)
 
 ---

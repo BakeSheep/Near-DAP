@@ -7,20 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-14
+
 ### Added
-- GNU GPLv3 (`LICENSE`), WS63 SDK Linking Exception (`LICENSE-EXCEPTION`), `NOTICE`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub Issue/PR templates, and GitHub Actions CI workflow.
-- Modular Python host package under `host/near_dap/` with `pyproject.toml` (`near-dap` and `near-dap-bench` CLI entry points), keeping backwards-compatible wrappers in `tools/`.
-- Bilingual documentation (`README.md` in English, `README_zh.md` in Chinese) and `docs/protocol.md`.
-- Security and concurrency hardening: bounded USB/IP `buf_len` validation, non-loopback bind warning, mutual exclusion between OpenOCD TCP bridge clients and USB/IP sessions, and graceful shutdown wait in `tools/start_virtual_dap.ps1`.
+- **Unified 48-slot autonomous SWD streaming** across USB wired UART, dual-board SLE wireless, and single-board Wi-Fi TCP (`TIMER_2` hardware timer, `delta16` timestamps, contiguous SRAM burst coalescing, inline `STREAM_SUBCMD_MEM_OP` live read/write, target-reset auto-recovery, and configurable keepalive auto-stop).
+- **Web Flasher (`web/`)** with Web Serial flashing, full/upgrade `.fwpkg` verification, WebGL2 3D board view, and automated GitHub Pages deployment.
+- **Modular firmware architecture (`docs/firmware-architecture.md`)** splitting `board/`, `core/` (unified SWD/session arbiter), `protocol/` (AT, binary framing, CMSIS-DAP request validation), `services/` (identify & service extension contract), `stream/` (read-plan, TX queue, sampler), and `transport/` (link policy, UART0, SLE state, Wi-Fi session).
+- **Automated firmware verification**: 14 host C unit test suites under `tests/firmware/` (built and run in CI on Linux with sanitizers and Windows), production linker-map ITCM budget & test-symbol guard (`tests/firmware/check_firmware_artifacts.py`), and opt-in HIL stress suites (`tests/firmware/hil/`).
+- **Unified 3-mode benchmark suite** (`tools/benchmark_suite.py` / `near-dap-suite`, `tools/benchmark_router_suite.lua`, `tools/emberprobe_bench_helper.cjs`) and latest 3-mode real-board benchmark report ([`docs/benchmark-report.md`](docs/benchmark-report.md)).
+- **Modular Python host package** under `host/near_dap/` with `pyproject.toml` (`near-dap` and `near-dap-suite` CLI entry points), plus open-source governance files (`LICENSE`, `LICENSE-EXCEPTION`, `NOTICE`, `SECURITY.md`, `CONTRIBUTING.md`, GitHub workflows, and issue/PR templates).
+- **UX & diagnostics**: WS2812 RGB status/activity LED, `AT+E5ID` / `BIN_CMD_IDENTIFY` board locator, `AT+E5SCAN` / `BIN_CMD_SCAN` active SLE target discovery, `AT+E5VER?` telemetry with embedded build SHA, allowlist-gated Wi-Fi LAN UDP discovery, optional NV-saved Wi-Fi auto-reconnect (`0x5281`), and automatic UART0 115200 AT self-recovery.
 
 ### Changed
-- Adopted Fast-R4 for SWD reads. The firmware disables Turbo, adds four NOPs before sampling SWDIO and uses DS0 on SWCLK. The Wi-Fi host recognizes both the original and Fast-R4 firmware identifiers for transfer aborts.
-- Expanded CMSIS-DAP transport packets to 1024 bytes on binary UART, SLE and TCP. USB/IP v2 retains its 512-byte bulk limit and HID retains 64-byte reports.
-- Added circular UART RX DMA with interrupt fallback and an opt-in TCP bridge pipeline depth.
-- Switched default USB VID/PID to the official `pid.codes` test range (`0x1209:0x0001`) pending dedicated PID registration upon public release.
-- Moved prebuilt `.fwpkg` firmware distribution out of Git history to GitHub/Gitee Releases.
-- Added Apache-2.0 Section 4(b) modification notices to modified Arm CMSIS-DAP files (`DAP.h`, `SW_DP.c`) and SPDX headers across project sources.
-- Desensitized documentation, scripts, and test fixtures (removed personal paths, private LAN topology, and obsolete logs).
+- **SWD & CMSIS-DAP reliability**: Adopted **Fast-R4** SWD timing (ITCM fast paths, Turbo disabled, 4-NOP read sample delay), enforced `>= 2` trailing idle cycles on SWD writes for ADIv5 SW-DP v2 targets (e.g., STM32H7), added SWD protocol-error line-reset recovery in the stream sampler, bounded `DAP_SWD_Sequence` aborts without partial captures, and validated all CMSIS-DAP request capacities (`dap_validate`).
+- **RTOS task & transport hardening**: Consolidated firmware from 12 to **10 resident RTOS tasks (64 KiB total stack)** to stay well inside LiteOS's 28-TCB budget during concurrent Wi-Fi + SLE operation; switched UART0 RX to IRQ ring and gated UART0 TX DMA off during wired debug/local streaming; hardened Win32 serial DCB configuration and partial-frame timeout recovery.
+- **SLE & Wi-Fi transport stability**: Expanded CMSIS-DAP packets to **1024 bytes** on binary UART, SLE, and TCP (USB/IP v2 stays 512 B, HID 64 B); added SLE TX credit yield guard, synchronized stream interval boost/restore (`1.50 ms <-> 4.00 ms`) with `conn_param_updated` reapply, MTU-clamped SLE stream batch limits, and Wi-Fi STA power-management disable (`wifi_sta_set_pm(0)`) alongside low-latency HMAC/DMAC controls.
+- **Security & concurrency**: Enforced Wi-Fi WPA2/WPA3 security whitelist (rejecting `OPEN`/`WEP`/`WPA1`), preserved SLE NV bonds across transient errors, bounded USB/IP `buf_len` and queue caps, enforced mutual exclusion between OpenOCD TCP bridge and USB/IP sessions, and serialized SLE reply generation checks against `NEW_SESSION`.
+- **Distribution & packaging**: Switched default USB VID/PID to the `pid.codes` test range (`0x1209:0x0001`), moved prebuilt `.fwpkg` release packages to GitHub Releases with `SHA256SUMS.txt`, and documented Apache-2.0 Section 4(b) notices across modified CMSIS-DAP files and `NOTICE`.
+
+### Removed
+- Removed superseded single-mode benchmark reports (`docs/sle-benchmark-2026-12-10.md`) and legacy standalone benchmark CLI shims (`tools/benchmark_dap.py`, `tools/benchmark_stream.py`, `tools/benchmark_dap_router.lua`) in favor of the unified 3-mode `benchmark_suite.py` (`near-dap-suite`).
 
 ## [0.1.0] - 2026-12-04
 
