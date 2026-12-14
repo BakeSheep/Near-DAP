@@ -40,7 +40,5 @@ venv/
 Thumbs.db
 Desktop.ini
 
-# Local audit and benchmark notes
+# Local audit notes
 docs/code-audit-2026-12-06.md
-docs/streaming-benchmark-report.md
-docs/wifi-latency-analysis.md

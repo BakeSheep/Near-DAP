@@ -33,8 +33,7 @@ dependencies = []
 
 [project.scripts]
 near-dap = "near_dap.cli:main"
-near-dap-bench = "near_dap.benchmark:main"
-near-dap-stream-bench = "near_dap.stream_benchmark:main"
+near-dap-suite = "near_dap.suite_benchmark:main"
 
 [tool.setuptools.packages.find]
 where = ["host"]
