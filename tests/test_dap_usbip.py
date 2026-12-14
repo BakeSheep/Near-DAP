@@ -482,6 +482,45 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertIn(b"WINUSB\x00\x00", desc.ms_os_10_compat)
         self.assertIn(near_dap.CMSIS_DAP_V2_GUID.encode("utf-16le"), desc.ms_os_10_props)
 
+    def test_short_frame_followed_by_complete_reply_at_idle(self) -> None:
+        cmd = near_dap.BIN_CMD_DAP_WIRED
+        payload = bytes.fromhex("06800001") + bytes.fromhex("7724a06b") * 128
+        frame = near_dap.encode_bin_frame(cmd, 6564, payload, max_payload=1024)
+        self.assertEqual(len(frame), 526)
+        buf = bytearray(frame[:320] + frame[358:])
+        self.assertEqual(len(buf), 488)
+        # The next complete response is shorter than the 38 missing bytes.
+        buf.extend(near_dap.encode_bin_frame(cmd, 6565, b"\x03\x00"))
+        failed = []
+        self.assertIsNone(near_dap.pop_bin_frame(buf, max_payload=1024))
+        self.assertEqual(near_dap.pop_bin_frame(buf, max_payload=1024, expired=True,
+                                               on_crc_fail=lambda t, s: failed.append((t, s))),
+                         (cmd, 0, 6565, b"\x03\x00"))
+        self.assertEqual(failed, [(cmd, 6564)])
+        self.assertFalse(buf)
+
+        # Four requests in flight on COM17: seq 7829 ended after 418 bytes,
+        # including the original CRC. The next frame arrived in the same read.
+        frame = near_dap.encode_bin_frame(cmd, 7829, payload, max_payload=1024)
+        following = near_dap.encode_bin_frame(cmd, 7830, payload, max_payload=1024)
+        buf.extend(frame[:192] + frame[300:] + following[:124])
+        failed.clear()
+        self.assertIsNone(near_dap.pop_bin_frame(buf, max_payload=1024,
+                                                on_crc_fail=lambda t, s: failed.append((t, s))))
+        self.assertEqual(failed, [(cmd, 7829)])
+        self.assertEqual(buf, following[:124])
+        buf.extend(following[124:])
+        self.assertEqual(near_dap.pop_bin_frame(buf, max_payload=1024), (cmd, 0, 7830, payload))
+        self.assertFalse(buf)
+
+        # A valid fragmented outer frame may contain a full frame in its payload.
+        inner = near_dap.encode_bin_frame(cmd, 30, b"\x01\x00")
+        outer = near_dap.encode_bin_frame(cmd, 31, inner + b"\x00")
+        buf.extend(outer[:-2])
+        self.assertIsNone(near_dap.pop_bin_frame(buf))
+        buf.extend(outer[-2:])
+        self.assertEqual(near_dap.pop_bin_frame(buf), (cmd, 0, 31, inner + b"\x00"))
+
     def test_binary_framing_crc_and_resync(self) -> None:
         # Standard CRC-16/CCITT-FALSE check vector ("123456789" -> 0x29B1)
         self.assertEqual(near_dap.crc16_ccitt(b"123456789"), 0x29B1)
@@ -601,6 +640,7 @@ class TestNearDapUsbip(unittest.TestCase):
                 self.nonce: bytes | None = None
                 self.reply_cache: dict[int, bytes] = {}
                 self.drop_reply_once = False
+                self.truncate_reply_once = False
                 self.abort_received = threading.Event()
 
             def set_baudrate(self, baud: int) -> None:
@@ -701,6 +741,10 @@ class TestNearDapUsbip(unittest.TestCase):
                         if self.drop_reply_once:
                             self.drop_reply_once = False
                             continue
+                        if self.truncate_reply_once:
+                            self.truncate_reply_once = False
+                            self._push_rx(near_dap.encode_bin_frame(mtype, seq, rsp)[:-3])
+                            continue
                         self._push_rx(near_dap.encode_bin_frame(mtype, seq, rsp))
                     elif mtype == near_dap.BIN_CMD_EXIT_BIN:
                         self._push_rx(near_dap.encode_bin_frame(mtype, seq, b""))
@@ -798,6 +842,26 @@ class TestNearDapUsbip(unittest.TestCase):
             self.assertEqual(op.result(), b"\x05\x01\x01" + struct.pack("<I", 0x10000004))
             self.assertEqual(resumed.seen_seqs.count(4), 2)
             self.assertEqual(resumed.executed_seqs.count(4), 1)
+
+            cmd = near_dap.BIN_CMD_DAP_WIRED
+            for direct in (True, False):
+                resumed.truncate_reply_once = True
+                seq = backend._next_seq
+                request = b"\x05\x00\x01\x02"
+                expected = b"\x05\x01\x01" + struct.pack("<I", 0x10000000 + seq)
+                if direct:
+                    self.assertEqual(backend._bin_command_active(cmd, request), (0, expected))
+                else:
+                    self.assertEqual(backend.exchange(request), expected)
+                self.assertEqual(resumed.seen_seqs.count(seq), 2)
+                self.assertEqual(resumed.executed_seqs.count(seq), 1)
+
+            # A device NACK must remain visible to a direct caller.
+            resumed.inject_crc_err_once = True
+            seq = backend._next_seq
+            self.assertEqual(backend._bin_command_active(cmd, request), (near_dap.BIN_STATUS_CRC_ERR, b""))
+            self.assertEqual(resumed.seen_seqs.count(seq), 1)
+            self.assertEqual(backend._bin_command_active(cmd, request, seq=seq)[0], 0)
 
             for _ in range(8):
                 backend.submit_async(b"\x05\x00\x01\x02")
@@ -3092,6 +3156,62 @@ class TestNearDapUsbip(unittest.TestCase):
             finally:
                 bridge.stop()
                 t_tcp.join(timeout=2.0)
+
+    def test_stream_ctrl_exchange_timeout_crc_err_seq_recovery(self) -> None:
+        # Bug SLE-3: after a timeout, if Host expired the old seq and NACKs with CRC_ERR,
+        # idempotent STOP/STATS must allocate a fresh seq to recover, while normal CRC_ERR
+        # and non-idempotent START keep reusing the original seq.
+        def make_stub() -> near_dap.SerialDapBackend:
+            b = object.__new__(near_dap.SerialDapBackend)
+            b._binary_mode = True
+            b.wireless = True
+            b._next_seq = 10
+            b._pending_lock = threading.Lock()
+            return b
+
+        b_stop = make_stub()
+        seen_stop_seqs: list[int] = []
+
+        def fake_stop_cmd(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_stop_seqs.append(seq)
+            if len(seen_stop_seqs) == 1:
+                return None  # Timed out waiting for SLE reply
+            if len(seen_stop_seqs) == 2:
+                return (near_dap.BIN_STATUS_CRC_ERR, b"")  # Host expired old seq
+            return (near_dap.BIN_STATUS_OK, bytes([payload[0], near_dap.STREAM_STATUS_OK]))
+
+        b_stop._bin_command_active = fake_stop_cmd
+        rsp = b_stop._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_STOP]), retries=3)
+        self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_STOP, near_dap.STREAM_STATUS_OK]))
+        self.assertEqual(seen_stop_seqs, [10, 10, 11])
+
+        # Normal CRC_ERR without prior timeout keeps the same seq
+        b_crc = make_stub()
+        seen_crc_seqs: list[int] = []
+
+        def fake_crc_cmd(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_crc_seqs.append(seq)
+            if len(seen_crc_seqs) == 1:
+                return (near_dap.BIN_STATUS_CRC_ERR, b"")
+            return (near_dap.BIN_STATUS_OK, bytes([payload[0], near_dap.STREAM_STATUS_OK]))
+
+        b_crc._bin_command_active = fake_crc_cmd
+        rsp = b_crc._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_STOP]), retries=3)
+        self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_STOP, near_dap.STREAM_STATUS_OK]))
+        self.assertEqual(seen_crc_seqs, [10, 10])
+
+        # Non-idempotent START must NOT allocate a new seq after timeout+CRC_ERR
+        b_start = make_stub()
+        seen_start_seqs: list[int] = []
+
+        def fake_start_cmd(_cmd: int, _payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_start_seqs.append(seq)
+            return None if len(seen_start_seqs) == 1 else (near_dap.BIN_STATUS_CRC_ERR, b"")
+
+        b_start._bin_command_active = fake_start_cmd
+        with self.assertRaises(TimeoutError):
+            b_start._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_START, 0]), retries=3)
+        self.assertEqual(seen_start_seqs, [10, 10, 10])
 
 
 if __name__ == "__main__":

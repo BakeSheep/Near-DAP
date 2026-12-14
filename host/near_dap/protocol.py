@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import binascii
 import dataclasses
 import socket
 import struct
@@ -48,26 +49,9 @@ from .constants import (
     WIFI_STATE_NAMES,
 )
 
-# Precomputed CRC-16/CCITT-FALSE lookup table (poly 0x1021, init 0xFFFF)
-_CRC16_TABLE: tuple[int, ...] = tuple(
-    (
-        lambda b: (
-            lambda c: [
-                c := ((c << 1) ^ 0x1021) & 0xFFFF if (c & 0x8000) else ((c << 1) & 0xFFFF)
-                for _ in range(8)
-            ][-1]
-        )(b << 8)
-    )(i)
-    for i in range(256)
-)
-
 
 def crc16_ccitt(data: bytes) -> int:
-    crc = 0xFFFF
-    table = _CRC16_TABLE
-    for b in data:
-        crc = ((crc << 8) & 0xFFFF) ^ table[((crc >> 8) ^ b) & 0xFF]
-    return crc
+    return binascii.crc_hqx(data, 0xFFFF)
 
 
 def encode_bin_frame(
@@ -88,19 +72,23 @@ def pop_bin_frame(
     buf: bytearray,
     max_payload: int = DAP_PACKET_SIZE,
     on_crc_fail=None,
+    *,
+    expired: bool = False,
 ) -> Optional[Tuple[int, int, int, bytes]]:
-    """Extract one verified binary frame from stream buffer, skipping any stray ASCII logs."""
+    """On an idle deadline, skip truncated candidates but retain any later verified frames."""
     while True:
         pos = buf.find(BIN_MAGIC)
         if pos < 0:
-            if buf and buf[-1] == BIN_MAGIC[0]:
+            if not expired and buf and buf[-1] == BIN_MAGIC[0]:
                 del buf[:-1]
             else:
                 buf.clear()
             return None
         if pos > 0:
             del buf[:pos]
-        if len(buf) < BIN_HEADER_SIZE + BIN_CRC_SIZE:
+        if len(buf) < BIN_HEADER_SIZE:
+            if expired:
+                buf.clear()
             return None
         msg_type, flags, seq, payload_len = struct.unpack_from("<BBHH", buf, 2)
         if payload_len > max_payload:
@@ -108,7 +96,12 @@ def pop_bin_frame(
             continue
         frame_len = BIN_HEADER_SIZE + payload_len + BIN_CRC_SIZE
         if len(buf) < frame_len:
-            return None
+            if not expired:
+                return None
+            if on_crc_fail is not None:
+                on_crc_fail(msg_type, seq)
+            del buf[:1]
+            continue
         rx_crc = struct.unpack_from("<H", buf, BIN_HEADER_SIZE + payload_len)[0]
         calc_crc = crc16_ccitt(bytes(buf[2 : BIN_HEADER_SIZE + payload_len]))
         if rx_crc != calc_crc:

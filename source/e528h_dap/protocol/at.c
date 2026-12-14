@@ -62,8 +62,6 @@ typedef struct {
     uint8_t packet[DAP_AT_MAX_PACKET_SIZE];
 } at_dap_request_t;
 
-static osal_semaphore g_at_transfer_sem;
-static bool g_at_transfer_ready;
 static volatile bool g_at_transfer_pending;
 static at_dap_request_t g_at_transfer;
 static uint8_t g_at_response[DAP_PACKET_SIZE];
@@ -414,17 +412,12 @@ static at_ret_t execute_at_dap(at_dap_request_t *request)
     return AT_RET_OK;
 }
 
-static int at_dap_transfer_task(void *arg)
+static void at_dap_transfer_job(void)
 {
-    (void)arg;
-    for (;;) {
-        (void)osal_sem_down(&g_at_transfer_sem);
-        if (execute_at_dap(&g_at_transfer) != AT_RET_OK) {
-            uapi_at_report_to_single_channel(g_at_transfer.channel, "ERROR\r\n");
-        }
-        g_at_transfer_pending = false;
+    if (execute_at_dap(&g_at_transfer) != AT_RET_OK) {
+        uapi_at_report_to_single_channel(g_at_transfer.channel, "ERROR\r\n");
     }
-    return 0;
+    g_at_transfer_pending = false;
 }
 
 static at_ret_t e528h_dap_command(const void *arg, bool wireless)
@@ -458,15 +451,16 @@ static at_ret_t e528h_dap_command(const void *arg, bool wireless)
     if (g_at_transfer_pending) {
         return AT_RET_CMD_PARA_ERROR;
     }
-    if (g_at_transfer_ready &&
-        (req.packet[0] == ID_DAP_Transfer || req.packet[0] == ID_DAP_TransferBlock ||
-         req.packet[0] == ID_DAP_Delay || req.packet[0] == ID_DAP_SWJ_Pins ||
-         req.packet[0] == ID_DAP_SWJ_Sequence || req.packet[0] == ID_DAP_SWD_Sequence ||
-         req.packet[0] == ID_DAP_ExecuteCommands)) {
+    if (req.packet[0] == ID_DAP_Transfer || req.packet[0] == ID_DAP_TransferBlock ||
+        req.packet[0] == ID_DAP_Delay || req.packet[0] == ID_DAP_SWJ_Pins ||
+        req.packet[0] == ID_DAP_SWJ_Sequence || req.packet[0] == ID_DAP_SWD_Sequence ||
+        req.packet[0] == ID_DAP_ExecuteCommands) {
         g_at_transfer = req;
         g_at_transfer_pending = true;
-        osal_sem_up(&g_at_transfer_sem);
-        return AT_RET_OK;
+        if (e528h_dap_bin_submit_at_job(at_dap_transfer_job)) {
+            return AT_RET_OK;
+        }
+        g_at_transfer_pending = false;
     }
     return execute_at_dap(&req);
 }
@@ -780,18 +774,6 @@ static const at_cmd_entry_t g_dap_commands[] = {
 
 void e528h_dap_at_start(void)
 {
-    if (osal_sem_init(&g_at_transfer_sem, 0) == OSAL_SUCCESS) {
-        osal_kthread_lock();
-        osal_task *task = osal_kthread_create(at_dap_transfer_task, NULL, "E528hDapAt", 0x1000);
-        if (task != NULL) {
-            osal_kthread_set_priority(task, 19);
-            osal_kfree(task);
-            g_at_transfer_ready = true;
-        } else {
-            osal_sem_destroy(&g_at_transfer_sem);
-        }
-        osal_kthread_unlock();
-    }
     if (uapi_at_cmd_table_register(g_dap_commands, sizeof(g_dap_commands) / sizeof(g_dap_commands[0]),
                                   sizeof(e528h_wifi_args_t)) == 0) {
         osal_printk("E528H Near-DAP unified ready: SWDIO RX1, SWCLK IO12, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);

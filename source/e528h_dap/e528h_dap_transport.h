@@ -150,7 +150,8 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session);
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted);
 void e528h_dap_abort_stream_start(e528h_dap_session_t session);
 
-void e528h_dap_led_start(void);
+bool e528h_dap_led_init(void);
+void e528h_dap_led_poll(void);
 void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool native);
 void e528h_dap_led_note_stream(e528h_stream_sink_t sink);
 void e528h_dap_led_clear_activity(e528h_stream_sink_t sink);
@@ -172,6 +173,8 @@ bool e528h_dap_wifi_send_stream_batch(uint32_t generation, uint8_t *const *paylo
                                       const uint16_t *sizes, size_t count, const volatile bool *abort_flag);
 
 void e528h_dap_sle_start(void);
+bool e528h_dap_sle_enable_step(void);
+void e528h_dap_sle_watchdog_poll(void);
 void e528h_dap_sle_set_wired_busy(bool busy);
 void e528h_dap_sle_set_wired_dap_busy(bool busy);
 void e528h_dap_sle_set_wired_session_busy(bool busy);
@@ -183,6 +186,7 @@ uint16_t e528h_dap_sle_exchange(const uint8_t *packet, size_t size, uint8_t resp
 void e528h_dap_sle_set_async_mode(bool enable);
 void e528h_dap_sle_restart_host_link(void);
 uint32_t e528h_dap_sle_link_generation(void);
+uint16_t e528h_dap_sle_stream_limit(uint32_t generation);
 bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size);
 bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], uint16_t *rsp_len, uint32_t timeout_ms);
 bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
@@ -196,7 +200,10 @@ void e528h_dap_sle_get_status(e528h_sle_status_t *status);
 size_t e528h_dap_sle_get_scan_cache(e528h_scan_entry_t *out, size_t max_entries);
 bool e528h_dap_sle_active_scan(uint32_t duration_ms);
 
+typedef void (*e528h_at_job_fn_t)(void);
+
 void e528h_dap_bin_start(void);
+bool e528h_dap_bin_submit_at_job(e528h_at_job_fn_t fn);
 bool e528h_dap_bin_schedule_enter(uint32_t baudrate);
 bool e528h_dap_bin_is_active(void);
 bool e528h_dap_bin_wired_active(void);

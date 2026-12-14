@@ -18,6 +18,11 @@ typedef enum {
     E528H_UART_RX_MODE_IRQ = 2,
 } e528h_uart_rx_mode_t;
 
+static inline bool e528h_uart_tx_dma_allowed(bool wired_session, bool local_stream)
+{
+    return !wired_session && !local_stream;
+}
+
 typedef struct {
     uint32_t next_cookie;
     uint32_t active_cookie;

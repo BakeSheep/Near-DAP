@@ -11,6 +11,7 @@
 #include "fake_clock.h"
 #include "fake_osal.h"
 #include "stream/tx.h"
+#include "stream/swd_wait.h"
 #include "test_assert.h"
 
 /* Minimal SWD stubs so DAP.c links cleanly on host for FW-H9 / FW-M16 verification. */
@@ -273,8 +274,28 @@ static void test_fw_h9_and_fw_m16_dap_clock_and_wait_yield(void)
     TEST_CHECK(elapsed >= 6000ULL);
 }
 
+static void test_sampler_wait_budget(void)
+{
+    fake_clock_reset(UINT32_MAX - 1000U);
+    DAP_Data.transfer.retry_count = 8000U;
+    g_fake_wait_polls = 0U;
+    g_fake_wait_until = 1000U;
+    volatile bool running = false;
+    TEST_CHECK(e528h_stream_retry_wait(0U, NULL, &running) == DAP_TRANSFER_WAIT);
+    TEST_CHECK(g_fake_wait_polls == 0U);
+    TEST_CHECK(e528h_stream_retry_wait(0U, NULL, NULL) == DAP_TRANSFER_WAIT);
+    TEST_CHECK(g_fake_wait_polls == 80U);
+    running = true;
+    DAP_Data.transfer.retry_count = 2U;
+    TEST_CHECK(e528h_stream_retry_wait(0U, NULL, &running) == DAP_TRANSFER_WAIT);
+    TEST_CHECK(g_fake_wait_polls == 82U);
+    g_fake_wait_until = 83U;
+    TEST_CHECK(e528h_stream_retry_wait(0U, NULL, &running) == DAP_TRANSFER_OK);
+}
+
 int main(void)
 {
+    test_sampler_wait_budget();
     test_fw_h1_stop_never_wakes_sem_inside_irq_lock();
     test_finish_conditions_and_keep_connected();
     test_fw_m22_keepalive_timeout();

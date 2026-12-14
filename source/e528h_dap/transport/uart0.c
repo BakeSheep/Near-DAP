@@ -115,6 +115,7 @@ static volatile bool g_stream_host_sink_only;
 static uart0_host_stream_stats_t g_host_stream_stats;
 
 static volatile bool g_tx_busy;
+static volatile bool g_tx_irq_fault;
 static volatile bool g_uart_tx_dma_active;
 static bool g_uart_dma_inited;
 static volatile bool g_tx_ready_signaled;
@@ -287,11 +288,15 @@ static bool uart0_send_frame_dma(const uint8_t *data, uint32_t len)
 
 static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
 {
-    if (data == NULL || len == 0U) {
+    if (data == NULL || len == 0U || g_tx_irq_fault) {
         return false;
     }
 #if defined(CONFIG_UART_SUPPORT_DMA)
-    if (g_uart_tx_dma_active) {
+    /* A WS63 TX DMA burst overlapping a Fast-R4 GPIO read can corrupt SWD
+     * parity. A pipelined wired command may start while its predecessor's
+     * reply is still on the wire. Keep all local replies on the IRQ FIFO. */
+    if (g_uart_tx_dma_active && e528h_uart_tx_dma_allowed(e528h_dap_bin_wired_active(),
+                                                        e528h_dap_stream_running_sink() != E528H_DAP_NONE)) {
         if (uart0_send_frame_dma(data, len)) {
             return true;
         }
@@ -323,6 +328,12 @@ static bool uart0_send_frame_async(const uint8_t *data, uint32_t len)
             bool ok = e528h_uart_tx_int_is_reached(&g_tx_int, cookie);
             e528h_uart_tx_int_arm_wait(&g_tx_int, 0U);
             uart_porting_unlock(UART_BUS_0, tx_lock);
+            if (!ok) {
+                /* The SDK may still own this pointer. Block ring reuse until
+                 * the BIN worker has torn down the UART and its fragment queue. */
+                g_tx_irq_fault = true;
+                e528h_uart0_rx_wake();
+            }
             return ok;
         }
         e528h_uart_tx_int_arm_wait(&g_tx_int, 0U);
@@ -854,7 +865,7 @@ bool e528h_uart0_rx_wait_irq(uint32_t timeout_ms, bool has_pending_work)
     bool need_fallback = e528h_bin_rx_err_should_fallback(&g_rx_err, g_uart0_bin_active, g_uart0_baudrate, now,
                                                           E528H_UART0_RX_ERROR_QUIET_US,
                                                           E528H_UART0_RX_ERROR_FALLBACK_COUNT);
-    if (g_rx_head != g_rx_tail || has_pending_work || need_fallback) {
+    if (g_rx_head != g_rx_tail || has_pending_work || need_fallback || g_tx_irq_fault) {
         osal_irq_restore(irq);
         return false;
     }
@@ -878,14 +889,14 @@ uint64_t e528h_uart0_last_rx_us(void)
     return ts;
 }
 
-bool e528h_uart0_should_fallback_on_rx_errors(uint64_t now_us)
+bool e528h_uart0_should_fallback(uint64_t now_us)
 {
     unsigned int irq = osal_irq_lock();
     bool fallback = e528h_bin_rx_err_should_fallback(&g_rx_err, g_uart0_bin_active, g_uart0_baudrate, now_us,
                                                      E528H_UART0_RX_ERROR_QUIET_US,
                                                      E528H_UART0_RX_ERROR_FALLBACK_COUNT);
     osal_irq_restore(irq);
-    return fallback;
+    return fallback || g_tx_irq_fault;
 }
 
 bool e528h_uart0_enter_binary(uint32_t baudrate)
@@ -913,7 +924,7 @@ bool e528h_uart0_enter_binary(uint32_t baudrate)
         }
     }
     use_tx_dma = g_uart_dma_inited;
-    use_rx_dma = g_uart_dma_inited && g_rx_poll_timer_ready;
+    use_rx_dma = E528H_BOARD_UART0_RX_DMA && g_uart_dma_inited && g_rx_poll_timer_ready;
 #endif
     uart_extra_attr_t extra_attr = {
         .tx_dma_enable = use_tx_dma,
@@ -984,6 +995,7 @@ bool e528h_uart0_enter_binary(uint32_t baudrate)
 #endif
     g_uart0_baudrate = baudrate;
     g_uart_tx_dma_active = use_tx_dma;
+    g_tx_irq_fault = false;
     g_uart0_bin_active = true;
     signal_tx_ready();
     return true;
@@ -1053,7 +1065,13 @@ bool e528h_uart0_rx_dma_active(void)
 #endif
 }
 
-void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const uint8_t *payload, uint16_t len)
+typedef struct {
+    uint32_t wired;
+    uint32_t link;
+} sle_reply_generation_t;
+
+static void send_frame_internal(const sle_reply_generation_t *generation, uint8_t type, uint8_t status,
+                                uint16_t seq, const uint8_t *payload, uint16_t len)
 {
     if (len > DAP_PACKET_SIZE || !g_tx_ready_sem_ready) {
         return;
@@ -1062,7 +1080,11 @@ void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const ui
         if (g_tx_mutex_ready) {
             (void)osal_mutex_lock(&g_tx_mutex);
         }
-        if (!g_uart0_bin_active) {
+        /* Serialize the final generation check with NEW_SESSION's acknowledgement.
+         * Recheck after every wait for ring space. */
+        if (!g_uart0_bin_active || g_tx_irq_fault || (generation != NULL &&
+            (!e528h_dap_bin_wired_session_is_current(generation->wired) ||
+             generation->link != e528h_dap_sle_link_generation()))) {
             if (g_tx_mutex_ready) {
                 osal_mutex_unlock(&g_tx_mutex);
             }
@@ -1098,6 +1120,18 @@ void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const ui
     }
 }
 
+void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const uint8_t *payload, uint16_t len)
+{
+    send_frame_internal(NULL, type, status, seq, payload, len);
+}
+
+void e528h_uart0_send_sle_reply(uint32_t wired_gen, uint32_t link_gen, uint8_t type, uint16_t seq,
+                                const uint8_t *payload, uint16_t len)
+{
+    const sle_reply_generation_t generation = { wired_gen, link_gen };
+    send_frame_internal(&generation, type, E528H_BIN_STATUS_OK, seq, payload, len);
+}
+
 bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t len, uint16_t expected_sid)
 {
     if (payload == NULL || len < 4U || len > E528H_STREAM_MAX_PAYLOAD) {
@@ -1109,7 +1143,7 @@ bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t 
     uint32_t epoch = 0U;
 
     unsigned int irq = osal_irq_lock();
-    if (!g_uart0_bin_active || sid == 0U || sid != expected_sid) {
+    if (!g_uart0_bin_active || g_tx_irq_fault || sid == 0U || sid != expected_sid) {
         osal_irq_restore(irq);
         return false;
     }
@@ -1171,7 +1205,8 @@ bool e528h_uart0_stream_send_wired(uint16_t seq, const uint8_t *payload, uint16_
         uint32_t slot_idx = 0U;
         uint32_t epoch = 0U;
         unsigned int irq = osal_irq_lock();
-        if (!g_uart0_bin_active || g_stream_ring_ctrl.paused || (abort_flag != NULL && *abort_flag)) {
+        if (!g_uart0_bin_active || g_tx_irq_fault || g_stream_ring_ctrl.paused ||
+            (abort_flag != NULL && *abort_flag)) {
             osal_irq_restore(irq);
             return false;
         }
@@ -1335,7 +1370,7 @@ bool e528h_uart0_init(void)
         g_uart_tx_dma_sem_ready = true;
     }
 #endif
-    if (uapi_timer_create(TIMER_INDEX_1, &g_rx_poll_timer) == ERRCODE_SUCC) {
+    if (E528H_BOARD_UART0_RX_DMA && uapi_timer_create(TIMER_INDEX_1, &g_rx_poll_timer) == ERRCODE_SUCC) {
         g_rx_poll_timer_ready = true;
     }
     if (!g_tx_mutex_ready || !g_tx_ready_sem_ready) {

@@ -48,7 +48,7 @@
 
 #define E528H_BIN_CACHE_SLOTS 8U
 #define E528H_BIN_INFLIGHT_SLOTS 8U
-#define E528H_BIN_INFLIGHT_EXPIRE_US 1200000ULL
+#define E528H_BIN_INFLIGHT_EXPIRE_US 3500000ULL
 
 typedef enum {
     E528H_BIN_PARSE_MAGIC_0 = 0,
@@ -109,6 +109,7 @@ typedef struct {
     bool active;
     uint8_t type;
     uint8_t subcmd;
+    bool completing;
     uint16_t seq;
     uint32_t tag;
     uint32_t link_generation;
@@ -123,6 +124,8 @@ typedef struct {
 typedef struct {
     e528h_bin_reply_cache_entry_t cache[E528H_BIN_CACHE_SLOTS];
     uint8_t cache_next;
+    /* A session change retires the entire pipeline, including all completing replies. */
+    uint32_t wired_generation;
     e528h_bin_sle_inflight_t sle_inflight[E528H_BIN_INFLIGHT_SLOTS];
     e528h_bin_wired_inflight_t wired_inflight[E528H_BIN_INFLIGHT_SLOTS];
     bool seq_armed;
@@ -181,7 +184,7 @@ e528h_bin_parse_event_t e528h_bin_parser_feed_body_chunk(e528h_bin_parser_t *par
                                                          e528h_bin_frame_view_t *frame_out);
 
 uint16_t e528h_bin_next_seq(uint16_t seq);
-void e528h_bin_pipeline_reset(e528h_bin_pipeline_t *pipe);
+void e528h_bin_pipeline_reset(e528h_bin_pipeline_t *pipe, uint32_t wired_generation);
 void e528h_bin_pipeline_advance_seq(e528h_bin_pipeline_t *pipe, uint16_t seq);
 bool e528h_bin_pipeline_lookup_cache(const e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq,
                                      uint8_t *status_out, uint16_t *len_out, uint8_t *buf_out);
@@ -194,6 +197,8 @@ bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type
 bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
                                           uint8_t subcmd, uint32_t link_generation, uint64_t now_us);
 e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag);
+bool e528h_bin_pipeline_sle_finish(e528h_bin_pipeline_t *pipe, uint32_t tag, uint32_t wired_generation,
+                                    uint32_t link_generation, const uint8_t *data, uint16_t len);
 void e528h_bin_pipeline_sle_clear_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag);
 
 bool e528h_bin_pipeline_wired_is_inflight(const e528h_bin_pipeline_t *pipe, uint16_t seq);

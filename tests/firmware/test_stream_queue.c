@@ -235,6 +235,13 @@ static void test_row300_samples_captured_32bit_wraparound(void)
 
 int main(void)
 {
+    TEST_CHECK(e528h_stream_batch_limit(0U, 1024U) == 1024U);
+    TEST_CHECK(e528h_stream_batch_limit(1452U, 1199U) == 1199U);
+    TEST_CHECK(e528h_stream_batch_limit(512U, 1024U) == 512U);
+    TEST_CHECK(e528h_stream_batch_limit(0U, 1452U) == 1200U);
+    TEST_CHECK(e528h_stream_batch_limit(1453U, 1452U) == 0U);
+    TEST_CHECK(e528h_stream_batch_limit(63U, 1452U) == 0U);
+    TEST_CHECK(e528h_stream_batch_limit(0U, 0U) == 0U);
     test_tx_queue_backlog_coalesce_and_preempt_stats();
     test_fw_m20_read_plan_equivalence();
     test_row300_samples_captured_32bit_wraparound();

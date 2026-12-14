@@ -20,7 +20,7 @@ static void test_encode_decode_and_inplace_stream(void)
 
     e528h_bin_parser_t parser;
     e528h_bin_parser_reset(&parser);
-    e528h_bin_frame_view_t view;
+    e528h_bin_frame_view_t view = {0};
     e528h_bin_parse_event_t ev = E528H_BIN_EVENT_NONE;
     for (uint16_t i = 0U; i < wire_len; i++) {
         ev = e528h_bin_parser_feed_byte(&parser, wire[i], &view);
@@ -64,7 +64,7 @@ static void test_fw_m6_nack_policy_resync_and_timeout(void)
 
     e528h_bin_parser_t parser;
     e528h_bin_parser_reset(&parser);
-    e528h_bin_frame_view_t view;
+    e528h_bin_frame_view_t view = {0};
 
     /* Feed truncated DAP_WIRED header declaring len=32, then embed the full valid_frame inside its body. */
     const uint8_t trunc_hdr[8] = {
@@ -122,7 +122,7 @@ static void test_at_escape_detection(void)
 {
     e528h_bin_parser_t parser;
     e528h_bin_parser_reset(&parser);
-    e528h_bin_frame_view_t view;
+    e528h_bin_frame_view_t view = {0};
 
     const char *esc1 = "xxat+e5";
     e528h_bin_parse_event_t ev = E528H_BIN_EVENT_NONE;
@@ -142,7 +142,7 @@ static void test_at_escape_detection(void)
 static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
 {
     e528h_bin_pipeline_t pipe;
-    e528h_bin_pipeline_reset(&pipe);
+    e528h_bin_pipeline_reset(&pipe, 2U);
 
     /* Wired in-flight duplicate suppression (FW-H5). */
     TEST_CHECK(!e528h_bin_pipeline_wired_is_inflight(&pipe, 10U));
@@ -161,6 +161,7 @@ static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
     TEST_CHECK(c_status == E528H_BIN_STATUS_OK && c_len == 3U && memcmp(c_buf, reply, 3U) == 0);
 
     /* Sequence wraparound 0xFFFF -> 1. */
+    TEST_CHECK(e528h_bin_pipeline_check_ctrl_seq(&pipe, 0U, true, false) == E528H_BIN_SEQ_MISMATCH);
     TEST_CHECK(e528h_bin_next_seq(0xFFFFU) == 1U);
     TEST_CHECK(e528h_bin_next_seq(1U) == 2U);
 
@@ -190,15 +191,44 @@ static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
                E528H_BIN_SEQ_MISMATCH);
     TEST_CHECK(!nack_expected);
 
-    /* SLE in-flight expiration clears old tags cleanly. */
+    /* SLE in-flight expiration exceeds PC 2.0s stream control timeout and clears old tags cleanly (Bug SLE-3). */
+    TEST_CHECK(E528H_BIN_INFLIGHT_EXPIRE_US >= 3000000ULL);
     TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight(&pipe, E528H_BIN_CMD_DAP_SLE, 10U, 0x1001U, 0x00U, 1U, 1000ULL));
     TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_DAP_SLE, 10U, 500000ULL));
     TEST_CHECK(e528h_bin_pipeline_sle_find_by_tag(&pipe, 0x1001U) != NULL);
     TEST_CHECK(!e528h_bin_pipeline_sle_has_active(&pipe, 1000ULL + E528H_BIN_INFLIGHT_EXPIRE_US + 1ULL));
 }
 
+static void test_sle_reply_lifetime(void)
+{
+    e528h_bin_pipeline_t pipe;
+    const uint8_t type = E528H_BIN_CMD_STREAM_CTRL_SLE;
+    const uint8_t rsp[] = {2U, 0U};
+    uint8_t status, copy[2];
+    uint16_t len;
+    e528h_bin_pipeline_reset(&pipe, 3U);
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight(&pipe, type, 7U, 42U, 2U, 1U, 0U));
+    e528h_bin_pipeline_sle_find_by_tag(&pipe, 42U)->completing = true;
+    TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, type, 7U, E528H_BIN_INFLIGHT_EXPIRE_US + 1U));
+    TEST_CHECK(!e528h_bin_pipeline_sle_finish(&pipe, 42U, 2U, 1U, rsp, sizeof(rsp)));
+    TEST_CHECK(!e528h_bin_pipeline_lookup_cache(&pipe, type, 7U, &status, &len, copy));
+    TEST_CHECK(e528h_bin_pipeline_sle_finish(&pipe, 42U, 3U, 1U, rsp, sizeof(rsp)));
+    TEST_CHECK(!e528h_bin_pipeline_sle_has_active(&pipe, 0U));
+    TEST_CHECK(e528h_bin_pipeline_lookup_cache(&pipe, type, 7U, &status, &len, copy));
+    TEST_CHECK(status == E528H_BIN_STATUS_OK && len == sizeof(rsp) && memcmp(rsp, copy, len) == 0);
+    e528h_bin_pipeline_reset(&pipe, 4U);
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight(&pipe, type, 7U, 42U, 2U, 1U, 0U));
+    e528h_bin_pipeline_sle_find_by_tag(&pipe, 42U)->completing = true;
+    TEST_CHECK(!e528h_bin_pipeline_sle_finish(&pipe, 42U, 3U, 1U, rsp, sizeof(rsp)));
+    TEST_CHECK(e528h_bin_pipeline_sle_has_active(&pipe, 0U));
+    TEST_CHECK(!e528h_bin_pipeline_sle_finish(&pipe, 42U, 4U, 2U, rsp, sizeof(rsp)));
+    TEST_CHECK(!e528h_bin_pipeline_sle_has_active(&pipe, 0U));
+    TEST_CHECK(!e528h_bin_pipeline_lookup_cache(&pipe, type, 7U, &status, &len, copy));
+}
+
 int main(void)
 {
+    test_sle_reply_lifetime();
     test_encode_decode_and_inplace_stream();
     test_fw_m6_nack_policy_resync_and_timeout();
     test_at_escape_detection();

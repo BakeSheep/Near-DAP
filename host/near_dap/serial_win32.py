@@ -183,6 +183,11 @@ class Win32SerialPort:
         dcb.fParity = 0
         dcb.fOutxCtsFlow = 0
         dcb.fOutxDsrFlow = 0
+        # A previously opened port can retain text-mode filtering in its DCB.
+        dcb.fDsrSensitivity = 0
+        dcb.fNull = 0
+        dcb.fErrorChar = 0
+        dcb.fAbortOnError = 0
         dcb.fOutX = 0
         dcb.fInX = 0
         # Keep RTS/DTR inactive so CH330N RTS# does not pulse WS63 EN reset
@@ -328,7 +333,7 @@ class Win32SerialPort:
                     raise OSError(f"ReadFile failed on {self.port} (Win32 error {err})")
             if bytes_read.value == 0:
                 return b""
-            return self._read_buf.raw[: bytes_read.value]
+            return self._read_buf[: bytes_read.value]
 
     def readline(self, timeout_s: float) -> Optional[str]:
         if self._handle is None:

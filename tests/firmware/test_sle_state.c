@@ -76,10 +76,22 @@ static void test_fw_h12_credit_timer_start_failure_no_leak(void)
     /* Normal timer wakeup clears timer_armed and wakes all waiters. */
     TEST_CHECK(e528h_sle_credit_begin_wait(&st));
     TEST_CHECK(!e528h_sle_credit_begin_wait(&st));
-    e528h_sle_credit_wait_timeout(&st);
-    TEST_CHECK(st.waiters == 1U);
+    TEST_CHECK(!e528h_sle_credit_wait_timeout(&st));
+    TEST_CHECK(st.waiters == 1U && st.timer_armed);
     TEST_CHECK(e528h_sle_credit_wake_all(&st, true) == 1U);
     TEST_CHECK(!st.timer_armed && st.waiters == 0U);
+
+    /* Last waiter timing out disarms timer_armed so subsequent waits can re-arm (Bug SLE-2). */
+    TEST_CHECK(e528h_sle_credit_begin_wait(&st));
+    TEST_CHECK(e528h_sle_credit_wait_timeout(&st));
+    TEST_CHECK(!st.timer_armed && st.waiters == 0U);
+
+    /* Premature wakeup while TX credits remain 0 must trigger OS yield; normal waits or freed credits must not. */
+    TEST_CHECK(e528h_sle_credit_should_yield(0U, 5U, 400U));
+    TEST_CHECK(e528h_sle_credit_should_yield(0U, 199U, 400U));
+    TEST_CHECK(!e528h_sle_credit_should_yield(0U, 200U, 400U));
+    TEST_CHECK(!e528h_sle_credit_should_yield(0U, 400U, 400U));
+    TEST_CHECK(!e528h_sle_credit_should_yield(1U, 5U, 400U));
 }
 
 static void test_fw_h13_and_fw_h14_handshake_timeout_and_escalation(void)
@@ -149,24 +161,49 @@ static void test_fw_m18_unknown_rssi_filtering(void)
 
 static void test_fw_m19_interval_boost_lifecycle(void)
 {
-    e528h_sle_intv_boost_t st = { .boosted = false, .pre_stream_interval = 0x0CU };
+    e528h_sle_intv_boost_t st;
+    (void)memset(&st, 0, sizeof(st));
+    st.pre_stream_interval = 0x0CU;
     uint16_t target = 0U;
 
     /* Boost from 0x0C -> 0x20 remembers pre_stream_interval. */
     TEST_CHECK(e528h_sle_intv_boost_begin(&st, true, true, false, 0x0CU, 0x20U, 0x0CU, &target));
-    TEST_CHECK(st.boosted && target == 0x20U && st.pre_stream_interval == 0x0CU);
+    TEST_CHECK(st.boosted && !st.restore_pending && target == 0x20U && st.pre_stream_interval == 0x0CU);
 
     /* Duplicate begin is a no-op. */
     TEST_CHECK(!e528h_sle_intv_boost_begin(&st, true, true, false, 0x20U, 0x20U, 0x0CU, &target));
 
-    /* Ending boost restores 0x0C. */
+    /* Ending boost restores 0x0C and marks restore_pending until callback confirms 0x0C. */
     TEST_CHECK(e528h_sle_intv_boost_end(&st, true, true, false, 0x20U, 0x0CU, &target));
-    TEST_CHECK(!st.boosted && target == 0x0CU);
+    TEST_CHECK(!st.boosted && st.restore_pending && target == 0x0CU);
 
-    /* Manual override clears boost state cleanly. */
-    TEST_CHECK(e528h_sle_intv_boost_begin(&st, true, true, false, 0x10U, 0x20U, 0x0CU, &target));
+    /* Back-to-back START while 0x0C restore is still in flight (g_conn_interval still 0x20) reclaims boost (Bug SLE-1). */
+    TEST_CHECK(e528h_sle_intv_boost_begin(&st, true, true, false, 0x20U, 0x20U, 0x0CU, &target));
+    TEST_CHECK(st.boosted && !st.restore_pending && target == 0x20U && st.pre_stream_interval == 0x0CU);
+
+    /* Stale 0x0C callback landing while boosted triggers bounded reapply to 0x20. */
+    TEST_CHECK(e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x0CU, 0x0CU, &target));
+    TEST_CHECK(target == 0x20U);
+    TEST_CHECK(!e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x20U, 0x0CU, &target));
+
+    /* Ending boost and receiving stale 0x20 re-applies 0x0C; receiving 0x0C clears restore_pending. */
+    TEST_CHECK(e528h_sle_intv_boost_end(&st, true, true, false, 0x20U, 0x0CU, &target));
+    TEST_CHECK(st.restore_pending && target == 0x0CU);
+    TEST_CHECK(e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x20U, 0x0CU, &target));
+    TEST_CHECK(target == 0x0CU);
+    TEST_CHECK(!e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x0CU, 0x0CU, &target));
+    TEST_CHECK(!st.restore_pending);
+
+    /* Reapply count is bounded so a rejecting peer cannot cause an infinite callback loop. */
+    TEST_CHECK(e528h_sle_intv_boost_begin(&st, true, true, false, 0x0CU, 0x20U, 0x0CU, &target));
+    for (uint8_t i = 0U; i < E528H_SLE_INTV_BOOST_MAX_REAPPLY; i++) {
+        TEST_CHECK(e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x0CU, 0x0CU, &target));
+    }
+    TEST_CHECK(!e528h_sle_intv_boost_on_updated(&st, true, true, false, 0x0CU, 0x0CU, &target));
+
+    /* Manual override clears boost and restore_pending state cleanly. */
     e528h_sle_intv_boost_clear(&st, 0x0CU);
-    TEST_CHECK(!st.boosted);
+    TEST_CHECK(!st.boosted && !st.restore_pending);
     TEST_CHECK(!e528h_sle_intv_boost_end(&st, true, true, false, 0x20U, 0x0CU, &target));
 }
 

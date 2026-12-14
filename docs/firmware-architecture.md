@@ -36,7 +36,7 @@ source/e528h_dap/
 ├── transport/
 │   ├── link_policy.h/.c        # Wi-Fi 加密白名单 (WPA2/WPA3) 与 SLE 删配对安全策略
 │   ├── uart0_state.h/.c        # UART0 RX 单写指针、TX 环形队列与 DMA 超时 cookie 状态机
-│   ├── uart0.h/.c              # UART0 硬件驱动、单次受控 DMA 发送与 115200 AT 恢复
+│   ├── uart0.h/.c              # UART0 硬件驱动、DMA 与 FIFO 中断发送、115200 AT 恢复
 │   ├── sle_state.h/.c          # SLE 暂停掩码、信用计数、握手看门狗、MTU 校验与 RSSI 缓存
 │   └── wifi_session.h/.c       # Wi-Fi 会话代数、select 轮询规划、发送截止预算与 NV 清除状态
 └── cmsis_dap/
@@ -50,25 +50,23 @@ source/e528h_dap/
 
 ---
 
-## 2. RTOS 任务清单（固定 12 个任务，共 70 KiB 栈）
+## 2. RTOS 任务清单（固定 10 个任务，共 64 KiB 栈）
 
-WS63 可用 SRAM 与任务调度预算紧张，**默认生产构建禁止为未启用的扩展功能新增常驻 RTOS 任务**。当前 12 个生产任务清单如下：
+WS63 预编译 LiteOS 的 `LOSCFG_BASE_CORE_TSK_LIMIT = 28`。启动期 `wifi_host_task` 调用 `tcpip_init()` 时（`IdleCore000` 尚未回收退出态的 `CpupGuardCreator`），SDK 自身峰值已占 17 个任务槽；运行期 Wi-Fi STA 与 SLE 并发（`wpa_supplicant` + 瞬态 `wpa_event_cb` + 瞬态 `bt_crypto`）峰值需 18 个任务槽。因此 **Near-DAP 常驻任务上限严格控制在 `<= 10` 个，默认生产构建禁止为未启用的扩展功能新增常驻 RTOS 任务**，确保 `tcpip_thread`（lwIP 定时器与 DHCP 绑定）及无线协议栈任务永不因 TCB 耗尽而静默创建失败。当前 10 个生产任务清单如下：
 
 | 任务名 | 所在模块 | 优先级（值越小越高） | 栈大小 | 职责 |
 | --- | --- | ---: | ---: | --- |
 | `E528hSamp` | `e528h_dap_stream.c` / `stream/sampler.c` | `10` | `0x1000` (4 KiB) | 硬件定时器自主 SWD 采样与批包组装 |
 | `E528hStrmTx` | `e528h_dap_stream.c` | `11` | `0x1400` (5 KiB) | 16 槽采样批包消费与多传输发送 |
-| `E528hUartTx` | `transport/uart0.c` | `11` | `0x1000` (4 KiB) | UART0 高速异步帧发送（受控单次 DMA + 轮询回退） |
+| `E528hUartTx` | `transport/uart0.c` | `11` | `0x1000` (4 KiB) | UART0 异步发送，有线调试会话及本机采样期间使用 FIFO 中断，其余时间优先使用 DMA |
 | `E528hDapWifi` | `e528h_dap_wifi.c` | `14` | `0x2000` (8 KiB) | Wi-Fi STA 状态机、`lwip_select` 接入与 UDP 发现 |
 | `E528hWifiCmd` | `e528h_dap_wifi.c` | `14` | `0x1400` (5 KiB) | Wi-Fi TCP 命令队列执行与响应聚包发送 |
-| `E528hDapTgt` | `e528h_dap_sle.c` | `14` | `0x2800` (10 KiB) | SLE TARGET 请求处理、连接/扫描/看门狗循环 |
-| `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX DMA/FIFO 收帧解析与控制/路由分发 |
+| `E528hDapTgt` | `e528h_dap_sle.c` | `14` | `0x2800` (10 KiB) | SLE TARGET 请求处理与回包 |
+| `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX 中断环形缓冲区收帧解析与控制/路由分发 |
 | `E528hDapBinTx` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | SLE HOST 异步回包与无线流批包转发至 UART0 |
-| `E528hWired` | `e528h_dap_bin.c` | `16` | `0x1000` (4 KiB) | 有线二进制 `DAP_WIRED` 串行执行工人 |
-| `E528hDapAt` | `protocol/at.c` | `19` | `0x1000` (4 KiB) | 传统 AT 异步 `DAP_Transfer` / `TransferBlock` 执行 |
-| `E528hDapLed` | `e528h_dap_led.c` | `24` | `0x0800` (2 KiB) | WS2812 RGB 呼吸灯与闪灯定位渲染 |
-| `E528hDapInit` | `e528h_dap_sle.c` | `26` | `0x2000` (8 KiB) | 启动阶段 SLE 协议栈初始化、NV 恢复与建链 |
-| **合计** | **12 个任务** | — | **`0x11800` (70 KiB)** | — |
+| `E528hWired` | `e528h_dap_bin.c` / `protocol/at.c` | `16` | `0x1000` (4 KiB) | 有线二进制 `DAP_WIRED` 串行执行与传统 AT 异步 `DAP_Transfer` 复用工人 |
+| `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 呼吸灯渲染（16 ms）与 SLE 延迟初始化/看门狗（50 ms） |
+| **合计** | **10 个任务** | — | **`0x10000` (64 KiB)** | — |
 
 ---
 
@@ -85,30 +83,27 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 | `TIMER_1` | 系统固定 | 软定时池 | UART0 RX 轮询与 SLE 流控信用等待软定时器 |
 | `TIMER_2` | 系统固定 | 硬件采样定时器 | 自主高频流专用硬件周期定时器（动态读取 TCXO 频率） |
 | `UART2` (`GPIO_07` / `GPIO_08`) | 候选扩展 | 默认未初始化 | 仅在未来真实串口透传扩展开启且通过 `e528h_res_acquire` 申请 `E528H_RES_UART2_CAND` 时才可占用 |
-| `B_DMA`（共 4 通道） | 共享预算 | 受限资源 | WS63 `B_DMA_CHANNEL_MAX_NUM = 4`；UART0 RX/TX 在高速模式动态使用，扩展服务必须显式声明通道需求并在失败时全量回滚 |
+| `B_DMA`（共 4 通道） | 共享预算 | 受限资源 | WS63 `B_DMA_CHANNEL_MAX_NUM = 4`，Fast-R4 板上 UART0 仅在允许 TX DMA 时动态占用一路。扩展服务必须显式声明通道需求并在失败时全量回滚 |
 
 ### 关键内存热区预算（ITCM / SRAM）
 
 - WS63 ITCM 总容量为 16 KiB（`0x4000`）。主程序仅将以下最热路径放入 `.patch.text.on.itcm`：
-  - `SW_DP.c.obj`（Fast-R4 SWD 紧循环，`1260 B`）
+  - `SW_DP.c.obj`（Fast-R4 SWD 紧循环，`1274 B`）
   - `e528h_dap_wifi.c.obj`（`wifi_dap_tx_low_latency_hook`，`124 B`）
   - `sampler.c.obj`（`TIMER_2` 采样中断 ISR，`72 B`）
   - `bin_frame.c.obj`（CRC-16/CCITT-FALSE 热函数，`36 B`）
-- 任何新增代码**不得**向 `.patch.text.on.itcm` 添加非热路径函数；修改热区结构体时应确保 `ws63-liteos-app.map` 的 `tcm_text_free_bytes >= 1880 B`。
+- 主程序 ITCM 上限为 1506 B。任何新增代码**不得**向 `.patch.text.on.itcm` 添加非热路径函数；修改热区结构体时应确保 `ws63-liteos-app.map` 的 `tcm_text_free_bytes >= 1880 B`。
 
 ---
 
 ## 4. 锁顺序、临界区与并发不变量
 
-为杜绝死锁与中断优先级反转，所有模块必须严格遵守以下锁层级（由外向内获取，严禁反向加锁）：
+各路径的锁顺序如下。箭头表示持有左侧锁时可以获取右侧锁。
 
-```text
-1. transport_session_lock  (如 g_bin_tx_mutex / SLE 连接管理锁 / Wi-Fi g_wifi_mutex)
-2. stream_ctrl_mutex       (g_stream_ctrl_mutex，序列化 STREAM_START / STOP / STATS / MEM_OP)
-3. arbiter_mutex           (g_dap_mutex，保护 SWD 端口归属与两段式接管)
-4. tx_mutex                (如 g_wifi_tx_mutex / SLE 发送锁，仅保护单连接发送序列化)
-5. irq_lock                (osal_irq_lock / osal_irq_restore，极短内存/标志原子段)
-```
+- 流控制通过 `g_stream_ctrl_mutex → g_dap_mutex` 申请或释放端口。仲裁器解锁后再同步暂停标志，此时允许 `g_stream_ctrl_mutex → g_role_mutex`。角色切换只能请求异步停流，不能反向等待流控制锁。
+- 主动扫描在等待发现结果期间释放 `g_role_mutex`。结束时在锁内核对角色切换序号，只有原扫描仍然有效时才停止扫描并恢复角色。
+- UART 的 `g_bin_state_mutex` 保护在途槽位、序号和缓存。SLE 回复在排水期间保留槽位，写入缓存和释放槽位在同一临界区完成。排水、等待发送空间和发送都在锁外完成。UART0 在 `g_tx_mutex` 下重新检查有线会话和 SLE 链路代次，再将异步回复入队。
+- Wi-Fi 的 `g_wifi_tx_mutex` 串行化发送。更换 SDK 或启用 `SO_LINGER` 时须重新核对关闭路径与发送等待行为。
 
 **强制不变量**：
 1. **禁止在 `osal_irq_lock()` 内调用任何阻塞/唤醒原语**（`osal_sem_up`、`osal_sem_down`、`osal_mutex_lock`、`osal_msleep`、网络/UART I/O 或传输状态回调）。例如停流必须先在 `irq_lock` 内关硬件定时器并清运行标志，退出 `irq_lock` 后再调用 `osal_sem_up` 与传输层通知（`e528h_stream_stop_and_notify`）。
@@ -116,6 +111,7 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 3. **禁止在 `g_wifi_tx_mutex` 内先锁再关连接**：Wi-Fi 断连清理必须先标记 `closing = true` 并调用 `lwip_shutdown(fd, SHUT_RDWR)` 唤醒正在阻塞的发送者，然后再获取 `g_wifi_tx_mutex` 分离 `fd` 并等待命令队列排水哨兵（`g_wifi_end_req`）。
 4. **64 位跨线程时间戳在 RV32 上必须受保护**：`last_rx_us`、统计累加器等 64 位字段在读写两端均通过 `osal_irq_lock()` 或互斥锁保护，防止 32 位 RISC-V 撕裂读。
 5. **UART0 RX/TX DMA 生命周期**：RX DMA 模式下 `rx_head` 仅由 `bin_worker_task` 单一写入，`rx_pending()` 严格只读；TX DMA 超时必须先 `uapi_dma_end_transfer()` 并校对传输 `cookie`，迟到中断回调直接丢弃。
+   在 WS63 上，本机 Fast-R4 读取与 UART0 DMA 重叠时可复现 SWD 校验错误。流水线模式下，上一条命令的回复与下一条命令的接收都可能与当前读取重叠。UART 在选择会话类型前初始化，因此 Fast-R4 板级配置关闭 RX DMA，接收使用 FIFO 中断和 8 KiB 环形缓冲区。发送任务在每帧开始前检查有线会话及本机采样状态，任一活跃时数据和控制回复均由 FIFO 中断发送。仅转发 SLE 的会话仍优先使用 TX DMA。中断发送超时后暂停入队并退出二进制会话，防止 SDK 持有的缓冲区被复用。
 6. **回调函数零阻塞**：SLE/Wi-Fi SDK 回调及定时器 ISR 仅更新状态机并投递队列/信号量，绝不执行睡眠或慢速同步操作。
 
 ### SWD 仲裁与两段式接管状态机（`core/arbiter.c`）
@@ -141,11 +137,13 @@ stateDiagram-v2
 
 - **Wi-Fi 加密白名单（`CRIT-02`）**：STA 关联强制开启 `strengthen_verify = 1`；关联成功后、启动 DHCP 之前校验 `wifi_sta_get_last_conn_security_type()`，仅放行 `WPA2PSK`、`SAE`、`WPA3_WPA2_PSK_MIX`，遇到同名 `OPEN`/`WEP`/`WPA1` 降级 AP 立即断开并上报 `AUTH_FAIL`。
 - **Wi-Fi 凭据清理（`FW-M12`–`FW-M14`）**：`AT+E5WIFI` 与非持久化配置一律向 NV Key `0x5281` 写入全零记录，且仅在写入成功时清除 `g_config_saved`；工作线程栈上的 `pre_shared_key` 在调用 `wifi_sta_connect()` 后立即通过 `memset_s` 清零（SDK 内部残留副本边界详见 [SECURITY.md](../SECURITY.md)）。
-- **SLE 配对保护（`CRIT-03`）**：MTU/属性发现超时或瞬态干扰仅触发断连与退避，不再自动清除 NV 配对记录；已被用户 `PEER` 固定对端时亦不因一般配对/鉴权异常误删绑定，仅在显式密钥不匹配（非固定对端）或用户主动执行 `AT+E5ROLE=UNPAIR` 时清除配对。
+- **SLE 配对保护（`CRIT-03`）**：MTU/属性发现超时或瞬态干扰仅触发断连与退避，不再自动清除 NV 配对记录；无论是否固定对端，配对或鉴权失败回调均保留绑定。用户通过 `AT+E5ROLE=UNPAIR` 或二进制 `SET_ROLE` 的 UNPAIR 操作显式清除绑定。
 
 ---
 
 ## 5. 新增可选扩展服务接入清单
+
+当前资源管理器仅供宿主机测试使用，生产固件按固定配置初始化外设。接入动态服务前，需将 UART0 的 TX DMA 占用计入系统租约，并在退出时释放。其他板型如启用 RX DMA，还需额外预留一路。
 
 当未来需要接入新的可选外设服务（如第二路串口透传、辅助定时器/PWM 等）时，按以下清单实施：
 
@@ -159,4 +157,4 @@ stateDiagram-v2
 4. **控制任务与内存预算**：优先复用现有工作线程或编译期开关裁剪；未启用的实验/测试服务必须置于 `E528H_ENABLE_TEST_SERVICES`（或专用 Kconfig 开关）之后，不得进入默认 `main/CMakeLists.txt`。
 5. **补齐自动化门禁**：
    - 在 `tests/firmware/` 新增覆盖资源冲突、DMA 耗尽回滚、拥塞背压与 SWD/流隔离、断连幂等与迟到回调拦截的离线单测（参考 `tests/firmware/test_service_resources.c` 与 `tests/firmware/fakes/serial_service.c`）。
-   - 执行 `python -B tests/firmware/check_firmware_artifacts.py --forbid-symbol <disabled_symbol>` 核验默认生产 `.map` 中零测试符号残留且 `tcm_text_free_bytes >= 1880 B`。
+   - 执行 `python -B tests/firmware/check_firmware_artifacts.py` 检查生产映射文件中的模拟服务、时钟和 OSAL 测试符号，验证 SWD 代码仍在 ITCM、主程序 ITCM 不超过 1506 B，且 TCM 剩余至少 1880 B。可用 `--forbid-symbol` 追加禁用符号。

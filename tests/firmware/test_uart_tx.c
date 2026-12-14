@@ -5,8 +5,18 @@
  */
 
 #include <stdio.h>
+#include "board/resources.h"
 #include "transport/uart0_state.h"
 #include "test_assert.h"
+
+static void test_fast_r4_uart_isolation(void)
+{
+    TEST_CHECK(E528H_BOARD_UART0_RX_DMA == 0U);
+    TEST_CHECK(!e528h_uart_tx_dma_allowed(true, false));
+    TEST_CHECK(!e528h_uart_tx_dma_allowed(false, true));
+    TEST_CHECK(!e528h_uart_tx_dma_allowed(true, true));
+    TEST_CHECK(e528h_uart_tx_dma_allowed(false, false));
+}
 
 static void test_fw_h7_irq_tx_cookies_and_deadline(void)
 {
@@ -158,6 +168,7 @@ static void test_fw_m3_enter_reentry_guard(void)
 
 int main(void)
 {
+    test_fast_r4_uart_isolation();
     test_fw_h7_irq_tx_cookies_and_deadline();
     test_fw_m9_tx_ring_atomic_waiter();
     test_fw_m8_stream_ring_two_phase_copy();

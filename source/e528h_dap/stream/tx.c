@@ -11,11 +11,28 @@
 #include "stream/tx.h"
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define STREAM_COMPILER_BARRIER() _ReadWriteBarrier()
+#else
+#define STREAM_COMPILER_BARRIER() __asm__ volatile("" ::: "memory")
+#endif
+
 #if defined(__GNUC__) && !defined(NEAR_DAP_HOST_TEST)
 #define STREAM_TX_HOT_FUNC __attribute__((section(".patch.text.on.sram")))
 #else
 #define STREAM_TX_HOT_FUNC
 #endif
+
+uint16_t e528h_stream_batch_limit(uint16_t requested, uint16_t transport_limit)
+{
+    uint16_t limit = requested == 0U ? E528H_STREAM_DEFAULT_BATCH_BYTES : requested;
+    if (limit > E528H_STREAM_MAX_PAYLOAD || transport_limit < E528H_STREAM_MIN_BATCH_BYTES ||
+        limit < E528H_STREAM_MIN_BATCH_BYTES) {
+        return 0U;
+    }
+    return limit < transport_limit ? limit : transport_limit;
+}
 
 void e528h_stream_tx_queue_reset(e528h_stream_tx_queue_t *q, uint32_t generation)
 {
@@ -91,7 +108,7 @@ STREAM_TX_HOT_FUNC bool e528h_stream_tx_queue_commit(e528h_stream_tx_queue_t *q,
     slot->generation = q->generation;
     slot->len = payload_len;
     slot->seq = (uint16_t)(frame_seq & 0xFFFFU);
-    __asm__ volatile("" ::: "memory");
+    STREAM_COMPILER_BARRIER();
     q->head = head + 1U;
     return true;
 }
@@ -140,7 +157,7 @@ void e528h_stream_tx_queue_finish_send(e528h_stream_tx_queue_t *q, uint32_t expe
         }
         osal_irq_restore(irq);
     }
-    __asm__ volatile("" ::: "memory");
+    STREAM_COMPILER_BARRIER();
     q->tail = tail_before + batch_cnt;
 }
 

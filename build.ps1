@@ -63,7 +63,7 @@ $genDir = Join-Path $buildRoot 'generated'
 $null = New-Item -ItemType Directory -Force -Path $genDir
 $fwGitSha = 'unknown'
 try {
-    $gitCmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue
+    $gitCmd = Get-Command git -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($gitCmd) {
         $resolvedSha = (& $gitCmd.Source -C $PSScriptRoot rev-parse --short=7 HEAD 2>$null)
         if ($LASTEXITCODE -eq 0 -and $resolvedSha -match '^[0-9a-fA-F]{7,8}$') {

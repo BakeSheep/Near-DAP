@@ -37,9 +37,11 @@ bool e528h_uart0_rx_wait_irq(uint32_t timeout_ms, bool has_pending_work);
 
 void e528h_uart0_note_rx_valid(uint64_t now_us);
 uint64_t e528h_uart0_last_rx_us(void);
-bool e528h_uart0_should_fallback_on_rx_errors(uint64_t now_us);
+bool e528h_uart0_should_fallback(uint64_t now_us);
 
 void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const uint8_t *payload, uint16_t len);
+void e528h_uart0_send_sle_reply(uint32_t wired_gen, uint32_t link_gen, uint8_t type, uint16_t seq,
+                                const uint8_t *payload, uint16_t len);
 
 bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t len, uint16_t expected_sid);
 bool e528h_uart0_stream_send_wired(uint16_t seq, const uint8_t *payload, uint16_t len,

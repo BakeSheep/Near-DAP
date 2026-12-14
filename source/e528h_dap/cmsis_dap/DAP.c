@@ -22,8 +22,9 @@
  *
  * Project:      CMSIS-DAP Source
  * Title:        DAP.c CMSIS-DAP Commands
- * Modified in 2026 by Near-DAP Contributors to support asynchronous SWD aborts,
- * time-budgeted SWD WAIT/MATCH retries, non-blocking delays, and SWJ pin wait masking.
+ * Modified in 2026 by Near-DAP Contributors to support asynchronous SWD aborts
+ * (including DAP_SWD_Sequence), time-budgeted SWD WAIT/MATCH retries,
+ * non-blocking delays, SWJ pin wait masking, and 2 default trailing idle cycles.
  *
  *---------------------------------------------------------------------------*/
 
@@ -150,8 +151,8 @@ static uint8_t DAP_Info(uint8_t id, uint8_t *info) {
       break;
     case DAP_ID_TIMESTAMP_CLOCK:
 #if (TIMESTAMP_CLOCK != 0U)
-      info[0] = (uint8_t)(TIMESTAMP_CLOCK >>  0);
-      info[1] = (uint8_t)(TIMESTAMP_CLOCK >>  8);
+      info[0] = (uint8_t)(TIMESTAMP_CLOCK & 0xFFU);
+      info[1] = (uint8_t)((TIMESTAMP_CLOCK >> 8) & 0xFFU);
       info[2] = (uint8_t)(TIMESTAMP_CLOCK >> 16);
       info[3] = (uint8_t)(TIMESTAMP_CLOCK >> 24);
       length = 4U;
@@ -185,7 +186,7 @@ static uint8_t DAP_Info(uint8_t id, uint8_t *info) {
 #endif
       break;
     case DAP_ID_PACKET_SIZE:
-      info[0] = (uint8_t)(DAP_PACKET_SIZE >> 0);
+      info[0] = (uint8_t)(DAP_PACKET_SIZE & 0xFFU);
       info[1] = (uint8_t)(DAP_PACKET_SIZE >> 8);
       length = 2U;
       break;
@@ -514,6 +515,7 @@ static uint32_t DAP_SWD_Configure(const uint8_t *request, uint8_t *response) {
 //   return:   number of bytes in response (lower 16 bits)
 //             number of bytes in request (upper 16 bits)
 static uint32_t DAP_SWD_Sequence(const uint8_t *request, uint8_t *response) {
+  uint8_t *const status = response;
   uint32_t sequence_info;
   uint32_t sequence_count;
   uint32_t request_count;
@@ -559,6 +561,11 @@ static uint32_t DAP_SWD_Sequence(const uint8_t *request, uint8_t *response) {
     }
   }
 
+  // Keep the full shape for ExecuteCommands, but never expose a partial capture.
+  if (DAP_TransferAbort) {
+    *status = DAP_ERROR;
+    (void)memset(status + 1U, 0, response_count - 1U);
+  }
   return ((request_count << 16) | response_count);
 }
 
@@ -1833,7 +1840,8 @@ void DAP_Setup(void) {
 
   // Default settings
   DAP_Data.debug_port  = 0U;
-  DAP_Data.transfer.idle_cycles = 0U;
+  // ADIv5 SW-DP v2 targets (e.g. STM32H7) need trailing idle clocks after AP writes.
+  DAP_Data.transfer.idle_cycles = 2U;
   DAP_Data.transfer.retry_count = 500U;
   DAP_Data.transfer.match_retry = 0U;
   DAP_Data.transfer.match_mask  = 0x00000000U;

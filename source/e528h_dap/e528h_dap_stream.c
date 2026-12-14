@@ -216,10 +216,14 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
         return E528H_STREAM_START_RSP_SIZE;
     }
 
-    if (max_batch_bytes == 0U) {
-        max_batch_bytes = E528H_STREAM_DEFAULT_BATCH_BYTES;
+    uint16_t transport_limit = session.sink == E528H_STREAM_SINK_SLE ?
+                               e528h_dap_sle_stream_limit(session.generation) : E528H_STREAM_MAX_PAYLOAD;
+    if (transport_limit == 0U) {
+        rsp[1] = STREAM_STATUS_BUSY;
+        return E528H_STREAM_START_RSP_SIZE;
     }
-    if (max_batch_bytes < E528H_STREAM_MIN_BATCH_BYTES || max_batch_bytes > E528H_STREAM_MAX_PAYLOAD) {
+    max_batch_bytes = e528h_stream_batch_limit(max_batch_bytes, transport_limit);
+    if (max_batch_bytes == 0U) {
         rsp[1] = STREAM_STATUS_PARAM_ERR;
         return E528H_STREAM_START_RSP_SIZE;
     }

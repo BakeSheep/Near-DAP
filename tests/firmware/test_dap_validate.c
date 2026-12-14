@@ -16,6 +16,7 @@
 static uint8_t g_fake_swd_ack = DAP_TRANSFER_OK;
 static uint32_t g_fake_swd_read_val = 0x12345678U;
 static uint32_t g_fake_swd_calls;
+static bool g_abort_capture;
 
 void SWJ_Sequence(uint32_t count, const uint8_t *data)
 {
@@ -31,6 +32,11 @@ void SWD_Sequence(uint32_t info, const uint8_t *swdo, uint8_t *swdi)
     }
     (void)swdo;
     if ((info & SWD_SEQUENCE_DIN) != 0U && swdi != NULL) {
+        if (g_abort_capture) {
+            swdi[0] = 0xA5U;
+            DAP_TransferAbort = 1U;
+            return;
+        }
         (void)memset(swdi, 0xA5, (n + 7U) / 8U);
     }
 }
@@ -229,13 +235,40 @@ static void test_row298_unsigned_shift_high_bit_bytes(void)
     TEST_CHECK((res & 0xFFFFU) == 2U && rsp[0] == ID_DAP_WriteABORT && rsp[1] == DAP_OK);
 }
 
+static void test_default_swd_idle_cycles(void)
+{
+    DAP_Setup();
+    TEST_CHECK(DAP_Data.transfer.idle_cycles >= 2U);
+}
+
+static void test_sequence_abort_clears_capture(void)
+{
+    uint8_t pkt[] = {ID_DAP_SWD_Sequence, 2U, SWD_SEQUENCE_DIN, SWD_SEQUENCE_DIN | 8U};
+    uint8_t rsp[12];
+    setup_connected_swd();
+    (void)memset(rsp, 0xCC, sizeof(rsp));
+    g_abort_capture = true;
+    uint32_t res = DAP_ExecuteCommand(pkt, rsp);
+    g_abort_capture = false;
+    TEST_CHECK((res & 0xFFFFU) == 11U && rsp[1] == DAP_ERROR);
+    for (size_t i = 2U; i < 11U; i++) {
+        TEST_CHECK(rsp[i] == 0U);
+    }
+    TEST_CHECK(rsp[11] == 0xCCU);
+    DAP_TransferAbort = 0U;
+    TEST_CHECK((DAP_ExecuteCommand(pkt, rsp) & 0xFFFFU) == 11U);
+    TEST_CHECK(rsp[1] == DAP_OK && rsp[10] == 0xA5U);
+}
+
 int main(void)
 {
+    test_sequence_abort_clears_capture();
     test_crit01_read_match_mask_timestamp_overflow_rejected();
     test_crit01_write_match_value_timestamp_accounted();
     test_transfer_block_and_atomic_limits();
     test_fw_m2_match_value_failure_no_mismatch_flag();
     test_row298_unsigned_shift_high_bit_bytes();
+    test_default_swd_idle_cycles();
     (void)printf("test_dap_validate: PASS\n");
     return 0;
 }

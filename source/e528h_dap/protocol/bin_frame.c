@@ -352,12 +352,13 @@ uint16_t e528h_bin_next_seq(uint16_t seq)
     return (seq == 0xFFFFU) ? 1U : (uint16_t)(seq + 1U);
 }
 
-void e528h_bin_pipeline_reset(e528h_bin_pipeline_t *pipe)
+void e528h_bin_pipeline_reset(e528h_bin_pipeline_t *pipe, uint32_t wired_generation)
 {
     if (pipe == NULL) {
         return;
     }
     (void)memset(pipe, 0, sizeof(*pipe));
+    pipe->wired_generation = wired_generation;
     pipe->expected_seq = 1U;
 }
 
@@ -422,7 +423,8 @@ void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us)
         return;
     }
     for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
-        if (pipe->sle_inflight[i].active && now_us >= pipe->sle_inflight[i].sent_us &&
+        if (pipe->sle_inflight[i].active && !pipe->sle_inflight[i].completing &&
+            now_us >= pipe->sle_inflight[i].sent_us &&
             (now_us - pipe->sle_inflight[i].sent_us) > E528H_BIN_INFLIGHT_EXPIRE_US) {
             pipe->sle_inflight[i].active = false;
         }
@@ -492,6 +494,22 @@ e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_
         }
     }
     return NULL;
+}
+
+/* Caller holds the pipeline mutex. Publish the response and retire its slot atomically. */
+bool e528h_bin_pipeline_sle_finish(e528h_bin_pipeline_t *pipe, uint32_t tag, uint32_t wired_generation,
+                                    uint32_t link_generation, const uint8_t *data, uint16_t len)
+{
+    e528h_bin_sle_inflight_t *op = e528h_bin_pipeline_sle_find_by_tag(pipe, tag);
+    if (op == NULL || !op->completing || pipe->wired_generation != wired_generation) {
+        return false;
+    }
+    bool valid = op->link_generation == link_generation && len <= DAP_PACKET_SIZE && (len == 0U || data != NULL);
+    if (valid) {
+        e528h_bin_pipeline_store_cache(pipe, op->type, op->seq, E528H_BIN_STATUS_OK, data, len);
+    }
+    op->active = false;
+    return valid;
 }
 
 void e528h_bin_pipeline_sle_clear_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag)
@@ -571,7 +589,7 @@ e528h_bin_seq_result_t e528h_bin_pipeline_check_data_seq(e528h_bin_pipeline_t *p
 e528h_bin_seq_result_t e528h_bin_pipeline_check_ctrl_seq(const e528h_bin_pipeline_t *pipe, uint16_t seq,
                                                          bool allow_idle_forward_resync, bool any_inflight)
 {
-    if (pipe == NULL) {
+    if (pipe == NULL || seq == 0U) {
         return E528H_BIN_SEQ_MISMATCH;
     }
     if (!pipe->seq_armed || seq == pipe->expected_seq) {

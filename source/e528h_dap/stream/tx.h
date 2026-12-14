@@ -51,6 +51,7 @@ typedef struct {
 typedef void (*e528h_stream_stop_hw_fn_t)(void *ctx);
 typedef void (*e528h_stream_abort_transport_fn_t)(e528h_stream_sink_t sink, bool abort, void *ctx);
 
+uint16_t e528h_stream_batch_limit(uint16_t requested, uint16_t transport_limit);
 void e528h_stream_tx_queue_reset(e528h_stream_tx_queue_t *q, uint32_t generation);
 uint8_t *e528h_stream_tx_queue_build_buf(e528h_stream_tx_queue_t *q);
 uint32_t e528h_stream_tx_queue_depth(const e528h_stream_tx_queue_t *q);

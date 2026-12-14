@@ -407,6 +407,7 @@ static ip4_addr_t acquire_address(const wifi_dap_config_t *config, struct netif 
                 record_wifi_alert(WIFI_REASON_AUTH_FAIL);
                 return no_address;
             }
+            (void)wifi_sta_set_pm(0);
             publish_state(config->generation, WIFI_DAP_DHCP, no_address);
             if (netifapi_dhcp_start(netif) != ERR_OK) {
                 record_wifi_alert(WIFI_REASON_DHCP_TIMEOUT);

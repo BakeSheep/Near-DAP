@@ -52,9 +52,14 @@ typedef struct {
     uint8_t retry_count;
 } e528h_sle_handshake_t;
 
+#define E528H_SLE_INTV_BOOST_MAX_REAPPLY 2U
+
 typedef struct {
     bool boosted;
+    bool restore_pending;
+    uint8_t reapply_count;
     uint16_t pre_stream_interval;
+    uint16_t target_interval;
 } e528h_sle_intv_boost_t;
 
 bool e528h_sle_pause_is_paused(const e528h_sle_pause_state_t *st, bool is_target);
@@ -65,7 +70,8 @@ e528h_sle_pause_action_t e528h_sle_pause_update(e528h_sle_pause_state_t *st, boo
 bool e528h_sle_credit_begin_wait(e528h_sle_credit_state_t *st);
 uint32_t e528h_sle_credit_timer_start_failed(e528h_sle_credit_state_t *st);
 uint32_t e528h_sle_credit_wake_all(e528h_sle_credit_state_t *st, bool from_timer);
-void e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st);
+bool e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st);
+bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, uint32_t step_us);
 
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs);
 void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_host, uint64_t now_us, uint64_t timeout_us);
@@ -88,6 +94,8 @@ bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool is_host, bool c
                                 uint16_t *target_intv_out);
 bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
                               uint16_t current_intv, uint16_t default_intv, uint16_t *target_intv_out);
+bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+                                     uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out);
 void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_intv);
 
 #endif

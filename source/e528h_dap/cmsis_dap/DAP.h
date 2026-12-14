@@ -26,7 +26,8 @@
  *---------------------------------------------------------------------------
  * Modified by Near-DAP Contributors (2026) in compliance with Apache-2.0
  * Section 4(b): extended DELAY_FAST_CYCLES and PIN_DELAY_FAST() from 0..3
- * up to 0..8 NOP cycles for 160 MHz WS63 SWD clock calibration.
+ * up to 0..8 NOP cycles for 160 MHz WS63 SWD clock calibration, and added a
+ * NEAR_DAP_HOST_TEST stub for PIN_DELAY_SLOW().
  *---------------------------------------------------------------------------*/
 
 #ifndef __DAP_H__
@@ -330,7 +331,11 @@ extern void     DAP_Setup (void);
 #ifndef DELAY_SLOW_CYCLES
 #define DELAY_SLOW_CYCLES       3U      // Number of cycles for one iteration
 #endif
-#if defined(__CC_ARM)
+#if defined(NEAR_DAP_HOST_TEST)
+__STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
+  (void)delay;
+}
+#elif defined(__CC_ARM)
 __STATIC_FORCEINLINE void PIN_DELAY_SLOW (uint32_t delay) {
   uint32_t count = delay;
   while (--count);

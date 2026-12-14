@@ -270,8 +270,24 @@ static void test_transfer_abort_scoping(void)
     TEST_CHECK(!e528h_arbiter_should_abort_transfer(&arb, uart1));
 }
 
+static void test_direct_uart_stream_retains_pause(void)
+{
+    e528h_arbiter_t arb;
+    e528h_arb_decision_t dec;
+    e528h_arb_effects_t fx;
+    const e528h_dap_session_t uart = { E528H_STREAM_SINK_UART, 9U };
+    e528h_arbiter_init(&arb, NULL, NULL);
+    TEST_CHECK(e528h_arbiter_request(&arb, uart, E528H_ARB_REQ_STREAM, false, &dec) == E528H_ARB_GRANTED);
+    TEST_CHECK(dec.effects.wired_owner_changed && dec.effects.wired_owner_active);
+    TEST_CHECK(e528h_arbiter_release_stream(&arb, uart, true, false, false, &fx));
+    TEST_CHECK(!fx.wired_owner_changed && arb.owner.sink == E528H_STREAM_SINK_UART);
+    TEST_CHECK(e528h_arbiter_release(&arb, uart, &fx));
+    TEST_CHECK(fx.wired_owner_changed && !fx.wired_owner_active);
+}
+
 int main(void)
 {
+    test_direct_uart_stream_retains_pause();
     test_priority_preemption_and_stale_release();
     test_fw_h8_takeover_supersede_while_stream_active();
     test_fw_h8_supersede_after_stream_released_before_commit();

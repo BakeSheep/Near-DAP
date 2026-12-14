@@ -28,7 +28,8 @@
  * Section 4(b): added GCC -O2 pragma, placed Fast/Turbo SWD transfer paths in
  * .patch.text.on.itcm (Slow in .patch.text.on.sram), added balanced Fast/Turbo
  * half-cycle delays, out-of-loop XOR-fold parity, and cached clock_delay.
- * Made Turbo optional and added a board delay before sampling SWDIO.
+ * Made Turbo optional, added a board delay before sampling SWDIO, and enforced
+ * at least 2 trailing idle cycles on SWD write transfers.
  *---------------------------------------------------------------------------*/
 
 #if defined(__GNUC__) && !defined(__clang__)
@@ -274,6 +275,9 @@ attr static uint8_t SWD_Transfer##speed (uint32_t request, uint32_t *data) {    
     }                                                                           \
     /* Idle cycles */                                                           \
     n = DAP_Data.transfer.idle_cycles;                                          \
+    if ((n < 2U) && ((request & DAP_TRANSFER_RnW) == 0U)) {                     \
+      n = 2U;                                                                   \
+    }                                                                           \
     if (n) {                                                                    \
       PIN_SWDIO_OUT(0U);                                                        \
       for (; n; n--) {                                                          \

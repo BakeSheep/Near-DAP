@@ -33,10 +33,8 @@ from .constants import (
     BIN_CMD_STREAM_DATA,
     BIN_CMD_STREAM_HOST_CTRL,
     BIN_CMD_TRANSFER_ABORT,
-    BIN_HEADER_SIZE,
     BIN_HOST_CTRL_GET_STATS,
     BIN_HOST_CTRL_SET_SINK_ONLY,
-    BIN_MAGIC,
     BIN_SESSION_FLAG_WIRED,
     BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
@@ -132,7 +130,8 @@ class _CompletedOp(PipelinedOp):
 class _BinaryPipelinedOp(PipelinedOp):
     """Zero-thread-pool full-duplex in-flight binary DAP operation with NACK/timeout retry."""
 
-    __slots__ = ("_cmd", "_seq", "_trimmed", "_lock", "_event", "_status", "_payload", "_complete", "_reply")
+    __slots__ = ("_cmd", "_seq", "_trimmed", "_lock", "_event", "_status", "_payload", "_complete", "_reply",
+                 "_rx_corrupt")
 
     def __init__(self, cmd: int, seq: int, trimmed: bytes) -> None:
         self._cmd = cmd
@@ -141,15 +140,17 @@ class _BinaryPipelinedOp(PipelinedOp):
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._status: Optional[int] = None
+        self._rx_corrupt = False
         self._payload: bytes = b""
         self._complete = threading.Event()
         self._reply = b""
 
-    def deliver(self, status: int, payload: bytes) -> None:
+    def deliver(self, status: int, payload: bytes, *, rx_corrupt: bool = False) -> None:
         with self._lock:
             if self._event.is_set() and self._status != BIN_STATUS_CRC_ERR:
                 return
             self._status = status
+            self._rx_corrupt = rx_corrupt
             self._payload = payload
             self._event.set()
 
@@ -778,7 +779,7 @@ class SerialDapBackend(DapBackend):
         with self._pending_lock:
             op = self._pending.get((r_type, r_seq))
         if op is not None:
-            op.deliver(BIN_STATUS_CRC_ERR, b"")
+            op.deliver(BIN_STATUS_CRC_ERR, b"", rx_corrupt=True)
 
     def _on_stream_data(self, seq: int, payload: bytes) -> None:
         rx_ns = time.perf_counter_ns()
@@ -797,7 +798,7 @@ class SerialDapBackend(DapBackend):
 
     def _bin_rx_loop(self) -> None:
         buf = self._bin_rx_buf
-        idle_ticks = 0
+        last_data = 0.0
         while not self._rx_stop.is_set():
             try:
                 chunk = self._serial.read_some(16384)
@@ -806,21 +807,14 @@ class SerialDapBackend(DapBackend):
                     break
                 time.sleep(0.005)
                 continue
-            if not chunk:
-                if buf:
-                    idle_ticks += 1
-                    if idle_ticks >= 2:
-                        if len(buf) >= BIN_HEADER_SIZE and buf[0] == BIN_MAGIC[0] and buf[1] == BIN_MAGIC[1]:
-                            r_type, _flags, r_seq, r_len = struct.unpack_from("<BBHH", buf, 2)
-                            if r_len <= BIN_STREAM_MAX_PAYLOAD:
-                                self._notify_rx_corrupt(r_type, r_seq)
-                        buf.clear()
-                        idle_ticks = 0
+            if chunk:
+                buf.extend(chunk)
+                last_data = time.monotonic()
+            elif not buf or time.monotonic() - last_data < 0.040:
                 continue
-            idle_ticks = 0
-            buf.extend(chunk)
             while True:
-                parsed = pop_bin_frame(buf, max_payload=BIN_STREAM_MAX_PAYLOAD, on_crc_fail=self._notify_rx_corrupt)
+                parsed = pop_bin_frame(buf, max_payload=BIN_STREAM_MAX_PAYLOAD,
+                                       on_crc_fail=self._notify_rx_corrupt, expired=not chunk)
                 if parsed is None:
                     break
                 r_type, r_status, r_seq, r_payload = parsed
@@ -877,9 +871,18 @@ class SerialDapBackend(DapBackend):
                     self._pending.pop(key, None)
                 raise
         try:
-            if op._event.wait(timeout=timeout_s) and op._status is not None:
-                return (op._status, op._payload)
-            return None
+            deadline = time.monotonic() + timeout_s
+            if not op._event.wait(timeout=timeout_s):
+                return None
+            # The pipelined resolver has its own retry budget. For a direct v2
+            # wired request, ask for the cached reply once, with the same seq.
+            # Do not turn a device NACK or a control command into a replay.
+            if (op._rx_corrupt and msg_type == BIN_CMD_DAP_WIRED and self._binary_version >= 2
+                    and not self._rx_stop.is_set() and time.monotonic() < deadline and op.prepare_retry()):
+                self._enqueue_bin_tx(frame)
+                if not op._event.wait(timeout=max(0.0, deadline - time.monotonic())):
+                    return None
+            return (op._status, op._payload) if op._status is not None else None
         finally:
             with self._pending_lock:
                 self._pending.pop(key, None)
@@ -1359,15 +1362,23 @@ class SerialDapBackend(DapBackend):
         cmd = BIN_CMD_STREAM_CTRL_SLE if self.wireless else BIN_CMD_STREAM_CTRL_WIRED
         seq = self._alloc_seq()
         last_status = None
+        saw_timeout = False
+        idempotent_ctrl = len(payload) > 0 and payload[0] in (STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS)
         for _ in range(retries):
             res = self._bin_command_active(cmd, payload, timeout_s=timeout_s, seq=seq)
             if res is None:
+                saw_timeout = True
                 continue
             status, rsp = res
             last_status = status
             if status == BIN_STATUS_OK and len(rsp) >= 2 and rsp[0] == payload[0]:
                 return rsp
             if status == BIN_STATUS_CRC_ERR:
+                if saw_timeout and idempotent_ctrl:
+                    # Host may have expired the timed-out in-flight seq while advancing expected_seq;
+                    # allocate a fresh seq so idempotent STOP/STATS can recover instead of NACKing forever.
+                    seq = self._alloc_seq()
+                    saw_timeout = False
                 time.sleep(0.005)
                 continue
             if status == BIN_STATUS_SLE_LINK:

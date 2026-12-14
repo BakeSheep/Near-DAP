@@ -5,7 +5,6 @@
  */
 
 #include "services/identify.h"
-#include "services/service.h"
 #include <stddef.h>
 
 #if !defined(NEAR_DAP_HOST_TEST)

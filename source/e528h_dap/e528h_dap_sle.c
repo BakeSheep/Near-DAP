@@ -11,6 +11,7 @@
 #include "transport/sle_state.h"
 #include "DAP.h"
 #include "efuse.h"
+#include "los_task.h"
 #include "los_tick.h"
 #include "nv.h"
 #include "sle_connection_manager.h"
@@ -44,7 +45,6 @@
 #define SLE_DAP_PEER_BACKOFF_MS 3000U
 #define SLE_DAP_SELECT_WINDOW_MS 250U
 #define SLE_DAP_SCAN_CACHE_TTL_MS 30000U
-#define SLE_DAP_WATCHDOG_POLL_MS 50U
 #define SLE_DAP_IDLE_RECOVERY_POLLS 10U
 #define SLE_DAP_INIT_SCAN_INTERVAL 100U
 #define SLE_DAP_INIT_SCAN_WINDOW 80U
@@ -185,7 +185,14 @@ static volatile uint32_t g_intv_update_seq;
 static volatile errcode_t g_intv_update_status = ERRCODE_SUCC;
 static osal_semaphore g_intv_update_sem;
 static bool g_intv_update_sem_ready;
-static e528h_sle_intv_boost_t g_intv_boost = { .boosted = false, .pre_stream_interval = SLE_DAP_INTERVAL };
+static e528h_sle_intv_boost_t g_intv_boost = {
+    .boosted = false,
+    .restore_pending = false,
+    .reapply_count = 0U,
+    .pre_stream_interval = SLE_DAP_INTERVAL,
+    .target_interval = 0U,
+};
+static volatile bool g_intv_boost_syncing;
 static uint64_t g_last_stream_led_us;
 
 static osal_semaphore g_sle_credit_sem;
@@ -220,7 +227,7 @@ static void sle_credit_timer_cb(uintptr_t data)
 
 static void sle_send_data_cbk(uint16_t conn_id, sle_link_qos_state_t link_state)
 {
-    if (conn_id == g_connection && link_state != SLE_QOS_BUSY) {
+    if (conn_id == g_connection && link_state == SLE_QOS_IDLE && gle_tx_acb_data_num_get() != 0U) {
         sle_credit_wake_waiters();
     }
 }
@@ -231,6 +238,7 @@ static void sle_wait_credit_step(uint32_t step_us)
         osal_msleep(1U);
         return;
     }
+    uint64_t start_us = uapi_tcxo_get_us();
     unsigned int irq = osal_irq_lock();
     bool need_arm = e528h_sle_credit_begin_wait(&g_credit_state);
     osal_irq_restore(irq);
@@ -250,8 +258,15 @@ static void sle_wait_credit_step(uint32_t step_us)
     }
     if (osal_sem_down_timeout(&g_sle_credit_sem, 10U) != OSAL_SUCCESS) {
         irq = osal_irq_lock();
-        e528h_sle_credit_wait_timeout(&g_credit_state);
+        bool stop_timer = e528h_sle_credit_wait_timeout(&g_credit_state);
         osal_irq_restore(irq);
+        if (stop_timer) {
+            (void)uapi_timer_stop(g_sle_credit_timer);
+        }
+    }
+    /* Guard against premature timer/sem wakeups spinning E528hStrmTx (prio 11) and starving bt_sdk/E528hDapTgt. */
+    if (e528h_sle_credit_should_yield(gle_tx_acb_data_num_get(), uapi_tcxo_get_us() - start_us, step_us)) {
+        (void)LOS_TaskDelay(1U);
     }
 }
 
@@ -894,16 +909,39 @@ static void phy_updated(uint16_t conn_id, errcode_t status, const sle_set_phy_t 
 
 static void conn_param_updated(uint16_t conn_id, errcode_t status, const sle_connection_param_update_evt_t *param)
 {
-    if (conn_id == g_connection) {
+    uint16_t reapply_slots = 0U;
+    bool need_reapply = false;
+    unsigned int irq = osal_irq_lock();
+    bool matched = (conn_id == g_connection);
+    if (matched) {
         g_intv_update_status = status;
         if (status == ERRCODE_SUCC && param != NULL) {
             g_conn_interval = param->interval;
+            need_reapply = e528h_sle_intv_boost_on_updated(
+                &g_intv_boost, g_active_role == E528H_ROLE_HOST, true, g_switching || g_intv_boost_syncing,
+                param->interval, SLE_DAP_INTERVAL, &reapply_slots);
+        }
+        g_intv_update_seq++;
+    }
+    osal_irq_restore(irq);
+
+    if (matched) {
+        if (status == ERRCODE_SUCC && param != NULL) {
             SLE_LOG("E528H SLE DAP: conn interval=0x%x latency=%u\r\n",
                     (unsigned)param->interval, (unsigned)param->latency);
         }
-        g_intv_update_seq++;
         if (g_intv_update_sem_ready) {
             osal_sem_up(&g_intv_update_sem);
+        }
+        if (need_reapply && reapply_slots >= 2U) {
+            sle_connection_param_update_t req = {
+                .conn_id = conn_id,
+                .interval_min = reapply_slots,
+                .interval_max = reapply_slots,
+                .max_latency = 0U,
+                .supervision_timeout = SLE_DAP_SUPERVISION_TIMEOUT,
+            };
+            (void)sle_update_connect_param(&req);
         }
     }
 }
@@ -1528,20 +1566,31 @@ void e528h_dap_sle_set_wifi_busy(bool busy)
     update_sle_pause_flag(SLE_PAUSE_WIFI_TARGET, busy, true);
 }
 
+/* An old scanner must never stop or clear the next role's scan. */
+static void invalidate_discovery_locked(void)
+{
+    g_role_change_seq++;
+    if (g_discovery_scan_only) {
+        g_switching = true;
+        g_discovery_scan_only = false;
+    }
+}
+
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist)
 {
     if (g_role_mutex_ready) {
         (void)osal_mutex_lock(&g_role_mutex);
     }
     g_runtime_mode = mode;
-    g_role_change_seq++;
+    bool was_discovering = g_discovery_scan_only;
+    invalidate_discovery_locked();
     bool ok = true;
     if (persist) {
         g_saved_mode = mode;
         ok = save_nv_config();
     }
     e528h_active_role_t desired = (mode == E528H_BOOT_HOST) ? E528H_ROLE_HOST : E528H_ROLE_TARGET;
-    apply_active_role_locked(desired, false);
+    apply_active_role_locked(desired, was_discovering);
     if (g_role_mutex_ready) {
         osal_mutex_unlock(&g_role_mutex);
     }
@@ -1591,7 +1640,7 @@ bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist)
         ok = save_nv_config();
     }
     if (need_restart) {
-        g_role_change_seq++;
+        invalidate_discovery_locked();
         apply_active_role_locked(g_active_role, true);
     }
     if (g_role_mutex_ready) {
@@ -1611,7 +1660,7 @@ bool e528h_dap_sle_unpair_all(void)
     e528h_active_role_t role = g_active_role;
     bool ok = false;
     if (g_sle_enabled) {
-        g_role_change_seq++;
+        invalidate_discovery_locked();
         backoff_clear_all();
         teardown_active_radio_locked();
         ok = check_status("remove all pairs", sle_remove_all_pairs());
@@ -1640,7 +1689,7 @@ void e528h_dap_sle_restart_host_link(void)
         (void)osal_mutex_lock(&g_role_mutex);
     }
     if (g_active_role == E528H_ROLE_HOST && (g_connection != SLE_DAP_NO_CONNECTION || g_connecting)) {
-        g_role_change_seq++;
+        invalidate_discovery_locked();
         apply_active_role_locked(E528H_ROLE_HOST, true);
     }
     if (g_role_mutex_ready) {
@@ -1651,6 +1700,14 @@ void e528h_dap_sle_restart_host_link(void)
 uint32_t e528h_dap_sle_link_generation(void)
 {
     return g_connection_epoch;
+}
+
+uint16_t e528h_dap_sle_stream_limit(uint32_t generation)
+{
+    unsigned int irq = osal_irq_lock();
+    uint16_t mtu = e528h_dap_sle_target_session_is_current(generation) ? g_mtu_size : 0U;
+    osal_irq_restore(irq);
+    return e528h_sle_max_stream_payload(mtu, E528H_STREAM_MAX_PAYLOAD);
 }
 
 bool e528h_dap_sle_link_ready(void)
@@ -1799,19 +1856,13 @@ bool e528h_dap_sle_active_scan(uint32_t duration_ms)
         osal_msleep(40U);
     }
 
-    if (g_scanning && g_role_change_seq == scan_seq) {
-        (void)sle_stop_seek();
-        uint64_t stop_deadline = uapi_tcxo_get_us() + 150000ULL;
-        while (g_scanning && uapi_tcxo_get_us() < stop_deadline && g_role_change_seq == scan_seq) {
-            osal_msleep(10U);
-        }
-    }
-
     if (g_role_mutex_ready) {
         (void)osal_mutex_lock(&g_role_mutex);
     }
-    g_discovery_scan_only = false;
     if (g_role_change_seq == scan_seq) {
+        /* Forced restore already stops and drains the old seek under the role lock. */
+        g_switching = true;
+        g_discovery_scan_only = false;
         apply_active_role_locked(saved_role, true);
     }
 
@@ -2037,13 +2088,35 @@ bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *paylo
     return false;
 }
 
+static void wait_intv_update_seq(uint32_t epoch, uint16_t conn_id, uint32_t prev_seq, uint32_t timeout_ms)
+{
+    uint64_t deadline = uapi_tcxo_get_us() + (uint64_t)timeout_ms * 1000ULL;
+    while (g_intv_update_seq == prev_seq && g_connection_epoch == epoch && g_connection == conn_id &&
+           uapi_tcxo_get_us() < deadline) {
+        if (g_intv_update_sem_ready) {
+            (void)osal_sem_down_timeout(&g_intv_update_sem, 25U);
+        } else {
+            osal_msleep(10U);
+        }
+    }
+}
+
 void e528h_dap_sle_set_stream_interval_boost(bool active)
 {
+    if (g_exchange_mutex_ready) {
+        (void)osal_mutex_lock(&g_exchange_mutex);
+    }
+
     uint16_t conn_id = SLE_DAP_NO_CONNECTION;
     uint16_t target_slots = 0U;
+    uint32_t epoch = 0U;
+    uint32_t prev_seq = 0U;
+    bool was_restore_pending = false;
+
     unsigned int irq = osal_irq_lock();
     bool is_host = (g_active_role == E528H_ROLE_HOST);
     bool connected = (g_connection != SLE_DAP_NO_CONNECTION);
+    was_restore_pending = g_intv_boost.restore_pending;
     bool should_update = active
                              ? e528h_sle_intv_boost_begin(&g_intv_boost, is_host, connected, g_switching,
                                                           g_conn_interval, SLE_DAP_STREAM_INTERVAL, SLE_DAP_INTERVAL,
@@ -2052,10 +2125,45 @@ void e528h_dap_sle_set_stream_interval_boost(bool active)
                                                         g_conn_interval, SLE_DAP_INTERVAL, &target_slots);
     if (should_update) {
         conn_id = g_connection;
+        epoch = g_connection_epoch;
+        prev_seq = g_intv_update_seq;
+        g_intv_boost_syncing = true;
     }
     osal_irq_restore(irq);
 
-    if (should_update && conn_id != SLE_DAP_NO_CONNECTION && target_slots >= 2U) {
+    if (!should_update || conn_id == SLE_DAP_NO_CONNECTION || target_slots < 2U) {
+        if (g_exchange_mutex_ready) {
+            osal_mutex_unlock(&g_exchange_mutex);
+        }
+        return;
+    }
+
+    /* Synchronously converge both boost(true) and boost(false) under g_exchange_mutex so no
+     * sle_update_connect_param is ever in flight when STREAM_START/STOP or ssapc_write_cmd executes. */
+    if (g_intv_update_sem_ready) {
+        while (osal_sem_down_timeout(&g_intv_update_sem, 0U) == OSAL_SUCCESS) {
+        }
+    }
+    if (active && was_restore_pending) {
+        wait_intv_update_seq(epoch, conn_id, prev_seq, 500U);
+        if (g_intv_update_sem_ready) {
+            while (osal_sem_down_timeout(&g_intv_update_sem, 0U) == OSAL_SUCCESS) {
+            }
+        }
+    }
+
+    bool updated_on_air = false;
+    for (uint8_t attempt = 0U; attempt < 2U; attempt++) {
+        irq = osal_irq_lock();
+        bool still_valid = (g_connection_epoch == epoch && g_connection == conn_id && !g_switching &&
+                            g_active_role == E528H_ROLE_HOST);
+        uint16_t cur_intv = g_conn_interval;
+        uint32_t seq_before = g_intv_update_seq;
+        osal_irq_restore(irq);
+        bool done = active ? (cur_intv >= target_slots) : (cur_intv == target_slots);
+        if (!still_valid || done) {
+            break;
+        }
         sle_connection_param_update_t param = {
             .conn_id = conn_id,
             .interval_min = target_slots,
@@ -2063,7 +2171,33 @@ void e528h_dap_sle_set_stream_interval_boost(bool active)
             .max_latency = 0U,
             .supervision_timeout = SLE_DAP_SUPERVISION_TIMEOUT,
         };
-        (void)sle_update_connect_param(&param);
+        errcode_t ret = sle_update_connect_param(&param);
+        if (ret == ERRCODE_SUCC) {
+            wait_intv_update_seq(epoch, conn_id, seq_before, 500U);
+            updated_on_air = true;
+        } else {
+            /* Controller busy with a prior param update; wait briefly then retry once. */
+            wait_intv_update_seq(epoch, conn_id, seq_before, 80U);
+        }
+    }
+
+    irq = osal_irq_lock();
+    if (!active && g_connection_epoch == epoch && g_connection == conn_id && g_conn_interval == target_slots) {
+        g_intv_boost.restore_pending = false;
+        g_intv_boost.reapply_count = 0U;
+        g_intv_boost.pre_stream_interval = SLE_DAP_INTERVAL;
+        g_intv_boost.target_interval = 0U;
+    }
+    g_intv_boost_syncing = false;
+    osal_irq_restore(irq);
+
+    if (updated_on_air) {
+        /* Let the WS63 SLE LL instant settle before the next ssapc_write_cmd or param update. */
+        (void)LOS_TaskDelay(1U);
+    }
+
+    if (g_exchange_mutex_ready) {
+        osal_mutex_unlock(&g_exchange_mutex);
     }
 }
 
@@ -2425,12 +2559,15 @@ static void sle_watchdog_tick(uint8_t *idle_polls, uint64_t *last_rssi_poll_us)
     }
 }
 
-static int sle_init_task(void *arg)
-{
-    (void)arg;
-    /* The SDK initializes BTC after the application entry callbacks. */
-    osal_msleep(1000);
+static bool g_sle_task_ready;
+static uint8_t g_watchdog_idle_polls;
+static uint64_t g_watchdog_last_rssi_poll_us;
 
+bool e528h_dap_sle_enable_step(void)
+{
+    if (!g_sle_task_ready) {
+        return false;
+    }
     sle_announce_seek_callbacks_t discovery = {
         .sle_enable_cb = sle_enabled,
         .announce_enable_cb = advertising_started,
@@ -2448,19 +2585,17 @@ static int sle_init_task(void *arg)
         .read_rssi_cb = rssi_read,
         .set_phy_cb = phy_updated,
     };
-    if (!check_status("register discovery callbacks", sle_announce_seek_register_callbacks(&discovery)) ||
-        !check_status("register connection callbacks", sle_connection_register_callbacks(&connection)) ||
-        !register_ssap_callbacks() || !check_status("start SLE", enable_sle())) {
-        return 0;
-    }
+    return check_status("register discovery callbacks", sle_announce_seek_register_callbacks(&discovery)) &&
+           check_status("register connection callbacks", sle_connection_register_callbacks(&connection)) &&
+           register_ssap_callbacks() && check_status("start SLE", enable_sle());
+}
 
-    uint8_t idle_polls = 0U;
-    uint64_t last_rssi_poll_us = 0ULL;
-    for (;;) {
-        osal_msleep(SLE_DAP_WATCHDOG_POLL_MS);
-        sle_watchdog_tick(&idle_polls, &last_rssi_poll_us);
+void e528h_dap_sle_watchdog_poll(void)
+{
+    if (!g_sle_task_ready) {
+        return;
     }
-    return 0;
+    sle_watchdog_tick(&g_watchdog_idle_polls, &g_watchdog_last_rssi_poll_us);
 }
 
 static void cleanup_sle_sync_objects(void)
@@ -2534,25 +2669,17 @@ void e528h_dap_sle_start(void)
     }
 
     osal_kthread_lock();
-    osal_task *init_task = osal_kthread_create(sle_init_task, NULL, "E528hDapInit", 0x2000);
     osal_task *target_task = osal_kthread_create(serve_requests_task, NULL, "E528hDapTgt", 0x2800);
-    if (init_task != NULL && target_task != NULL) {
-        osal_kthread_set_priority(init_task, 26);
+    if (target_task != NULL) {
         osal_kthread_set_priority(target_task, 14);
-        osal_kfree(init_task);
         osal_kfree(target_task);
+        g_sle_task_ready = true;
         osal_kthread_unlock();
         return;
-    }
-    if (init_task != NULL) {
-        osal_kthread_destroy(init_task, 0U);
-    }
-    if (target_task != NULL) {
-        osal_kthread_destroy(target_task, 0U);
     }
     osal_kthread_unlock();
     osal_msg_queue_delete(g_target_requests);
     osal_msg_queue_delete(g_host_replies);
     cleanup_sle_sync_objects();
-    osal_printk("E528H SLE DAP: could not start init and target workers\r\n");
+    osal_printk("E528H SLE DAP: could not start target worker\r\n");
 }

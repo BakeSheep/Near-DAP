@@ -17,6 +17,7 @@
 #include "e528h_dap_transport.h"
 #include "platform_core.h"
 #include "tcxo.h"
+#include "stream/swd_wait.h"
 
 _Static_assert(E528H_BOARD_TIMER_SAMPLER_INDEX == 2U, "Stream sampler must own TIMER_2");
 
@@ -213,16 +214,11 @@ void e528h_stream_sampler_request_stop_for_session(e528h_dap_session_t session, 
 
 STREAM_HOT_FUNC static uint8_t swd_xfer_retry(uint32_t request, uint32_t *data, bool check_running)
 {
-    uint32_t retry = DAP_Data.transfer.retry_count;
-    if (retry == 0U) {
-        retry = 64U;
+    uint8_t ack = SWD_Transfer(request, data);
+    if (ack != DAP_TRANSFER_WAIT) {
+        return ack;
     }
-    uint8_t ack;
-    do {
-        ack = SWD_Transfer(request, data);
-        /* Exit WAIT loop promptly if sampling was stopped or preempted (FW-H10). */
-    } while (ack == DAP_TRANSFER_WAIT && retry-- > 0U && (!check_running || g_stream_rt.running));
-    return ack;
+    return e528h_stream_retry_wait(request, data, check_running ? &g_stream_rt.running : NULL);
 }
 
 static bool swd_apply_clock(uint32_t swd_clock_hz)
@@ -253,9 +249,15 @@ bool e528h_stream_swd_prepare_target(const e528h_stream_cfg_t *cfg, uint32_t *dp
         DAP_Data.debug_port = DAP_PORT_SWD;
         DAP_Data.swd_conf.turnaround = 1U;
         DAP_Data.swd_conf.data_phase = 0U;
-        DAP_Data.transfer.idle_cycles = 0U;
-        DAP_Data.transfer.retry_count = 100U;
+        if (DAP_Data.transfer.idle_cycles < 2U) {
+            DAP_Data.transfer.idle_cycles = 2U;
+        }
+        if (DAP_Data.transfer.retry_count < 100U) {
+            DAP_Data.transfer.retry_count = 100U;
+        }
         PORT_SWD_SETUP();
+    } else if (DAP_Data.transfer.idle_cycles < 2U) {
+        DAP_Data.transfer.idle_cycles = 2U;
     }
 
     if (!swd_apply_clock(cfg->swd_clock_hz)) {
@@ -340,10 +342,28 @@ bool e528h_stream_swd_prepare_target(const e528h_stream_cfg_t *cfg, uint32_t *dp
     return true;
 }
 
+static void swd_recover_protocol_error(bool check_running)
+{
+    static const uint8_t k_line_reset[7] = { 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU, 0xFFU };
+    static const uint8_t k_idle_zero[1] = { 0x00U };
+
+    SWJ_Sequence(56U, k_line_reset);
+    SWJ_Sequence(8U, k_idle_zero);
+
+    uint32_t dpidr = 0U;
+    (void)swd_xfer_retry(SWD_REQ_DP_IDCODE_RD, &dpidr, check_running);
+    uint32_t abort_val = 0x1EU;
+    (void)swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, check_running);
+    uint32_t sel = ((uint32_t)g_stream_rt.cfg.ap_index << 24U);
+    (void)swd_xfer_retry(SWD_REQ_DP_SELECT_WR, &sel, check_running);
+}
+
 STREAM_HOT_FUNC static void swd_handle_error_cleanup(void)
 {
     uint32_t abort_val = 0x1EU;
-    (void)swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, true);
+    if (swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, true) != DAP_TRANSFER_OK) {
+        swd_recover_protocol_error(true);
+    }
     g_swd_last_csw = UINT32_MAX;
     g_swd_tar_dirty = true;
 }
@@ -586,7 +606,11 @@ static void service_inline_mem_op(void)
 done:
     if (!ok) {
         uint32_t abort_val = 0x1EU;
-        (void)swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, false);
+        bool protocol_err = (ack != DAP_TRANSFER_OK && ack != DAP_TRANSFER_FAULT && ack != DAP_TRANSFER_WAIT);
+        if (protocol_err || swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, false) != DAP_TRANSFER_OK) {
+            swd_recover_protocol_error(false);
+            switched_ap = false;
+        }
         g_swd_last_csw = UINT32_MAX;
     }
     if (switched_ap) {

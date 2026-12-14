@@ -12,7 +12,12 @@
 #include "protocol/dap_validate.h"
 #include "DAP.h"
 #include "soc_osal.h"
+#include "tcxo.h"
 #include "watchdog.h"
+
+#define DAP_BG_POLL_MS 16U
+#define DAP_BG_SLE_INIT_DELAY_US 1000000ULL
+#define DAP_BG_SLE_WATCHDOG_US 50000ULL
 
 extern void hal_reboot_chip(void);
 
@@ -128,6 +133,9 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
     }
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
+    if (st == E528H_ARB_GRANTED && dec.effects.wired_owner_changed) {
+        e528h_dap_sle_set_wired_dap_busy(dec.effects.wired_owner_active);
+    }
     return st == E528H_ARB_GRANTED;
 }
 
@@ -304,6 +312,47 @@ void e528h_dap_reboot_now(void)
     hal_reboot_chip();
 }
 
+static int dap_bg_task(void *arg)
+{
+    (void)arg;
+    bool led_ready = e528h_dap_led_init();
+    uint64_t start_us = uapi_tcxo_get_us();
+    bool sle_init_done = false;
+    bool sle_enabled = false;
+    uint64_t last_sle_poll_us = 0ULL;
+    for (;;) {
+        /* Each sleep also leaves WS2812 DIN low for its reset interval. */
+        osal_msleep(DAP_BG_POLL_MS);
+        if (led_ready) {
+            e528h_dap_led_poll();
+        }
+        uint64_t now = uapi_tcxo_get_us();
+        if (!sle_init_done) {
+            /* The SDK initializes BTC and Wi-Fi/lwIP after application entry callbacks. */
+            if (now >= start_us && (now - start_us) >= DAP_BG_SLE_INIT_DELAY_US) {
+                sle_init_done = true;
+                sle_enabled = e528h_dap_sle_enable_step();
+                last_sle_poll_us = uapi_tcxo_get_us();
+            }
+        } else if (sle_enabled && now >= last_sle_poll_us && (now - last_sle_poll_us) >= DAP_BG_SLE_WATCHDOG_US) {
+            last_sle_poll_us = now;
+            e528h_dap_sle_watchdog_poll();
+        }
+    }
+    return 0;
+}
+
+static void start_bg_task(void)
+{
+    osal_kthread_lock();
+    osal_task *task = osal_kthread_create(dap_bg_task, NULL, "E528hDapBg", 0x2000U);
+    if (task != NULL) {
+        osal_kthread_set_priority(task, 24U);
+        osal_kfree(task);
+    }
+    osal_kthread_unlock();
+}
+
 static void e528h_dap_entry(void)
 {
     e528h_arbiter_init(&g_arbiter, arbiter_session_current_cb, NULL);
@@ -315,11 +364,11 @@ static void e528h_dap_entry(void)
     if (g_dap_mutex_ready) {
         e528h_dap_wifi_start();
     }
-    e528h_dap_at_start();
     e528h_dap_stream_start_tasks();
     e528h_dap_bin_start();
+    e528h_dap_at_start();
     e528h_dap_sle_start();
-    e528h_dap_led_start();
+    start_bg_task();
 }
 
 app_run(e528h_dap_entry);

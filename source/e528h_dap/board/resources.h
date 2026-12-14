@@ -12,6 +12,9 @@
 
 /* Fixed E528H-WS63 board pin and peripheral assignments. */
 #define E528H_BOARD_UART0_BUS 0U /* Host AT/BIN link (exclusive COM port on PC). */
+/* RX is configured before the peer selects wired or SLE. A pipelined
+ * request can arrive during a Fast-R4 transfer, so use the IRQ ring. */
+#define E528H_BOARD_UART0_RX_DMA 0U
 #define E528H_BOARD_UART1_BUS 1U /* Reserved for SWD: RX1=SWDIO, TX1 forced high-Z. */
 #define E528H_BOARD_UART2_BUS 2U /* Candidate only (default GPIO7/GPIO8); not initialized by default. */
 

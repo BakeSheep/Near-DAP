@@ -20,7 +20,10 @@ _DEFAULT_MAP = _REPO_ROOT / "build/unified/output/ws63/acore/ws63-liteos-app/ws6
 _DEFAULT_UPGRADE = _REPO_ROOT / "build/unified/e528h-near-dap.fwpkg"
 _DEFAULT_FULL = _REPO_ROOT / "build/unified/e528h-near-dap-all.fwpkg"
 
-_ITCM_CAPACITY = 0x4000  # 16 KiB on WS63
+_ITCM_END = 0x150000
+_MIN_TCM_FREE = 1880
+_MAX_MAIN_ITCM = 1506
+_TEST_SYMBOLS = re.compile(r"\b(?:e528h_mock_serial_|fake_osal_|fake_clock_)\w+")
 
 
 def parse_map(map_path: pathlib.Path, forbid_symbols: list[str]) -> dict[str, Any]:
@@ -70,9 +73,12 @@ def parse_map(map_path: pathlib.Path, forbid_symbols: list[str]) -> dict[str, An
 
     tcm_used = _find_symbol_val("__tcm_text_size__")
     tcm_end = _find_symbol_val("__tcm_text_end__")
-    tcm_free = (0x150000 - tcm_end) if tcm_end else max(0, _ITCM_CAPACITY - tcm_used)
+    tcm_begin = _find_symbol_val("__tcm_text_begin__")
+    if not (0 < tcm_begin < tcm_end and tcm_end - tcm_begin == tcm_used):
+        raise ValueError("Missing or inconsistent TCM linker symbols")
+    tcm_free = _ITCM_END - tcm_end
 
-    forbidden_hits: list[str] = []
+    forbidden_hits = sorted(set(_TEST_SYMBOLS.findall(text)))
     for sym in forbid_symbols:
         if re.search(rf"\b{re.escape(sym)}\b", text):
             forbidden_hits.append(sym)
@@ -125,6 +131,19 @@ console.log(JSON.stringify(out));
     return parsed
 
 
+def check_budget(metrics: dict[str, Any]) -> list[str]:
+    errors = []
+    if metrics["tcm_text_free_bytes"] < _MIN_TCM_FREE:
+        errors.append(f"TCM free space below {_MIN_TCM_FREE} B")
+    if metrics["main_itcm_bytes"] > _MAX_MAIN_ITCM:
+        errors.append(f"Main ITCM exceeds {_MAX_MAIN_ITCM} B")
+    if not metrics["main_itcm_objects"].get("SW_DP.c.obj"):
+        errors.append("Missing SW_DP.c.obj in ITCM")
+    if metrics["forbidden_symbol_hits"]:
+        errors.append(f"Forbidden symbols present: {metrics['forbidden_symbol_hits']}")
+    return errors
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--map", type=pathlib.Path, default=_DEFAULT_MAP)
@@ -138,10 +157,10 @@ def main(argv: list[str] | None = None) -> int:
         "packages": verify_packages(args.upgrade, args.full),
     }
     print(json.dumps(result, indent=2, sort_keys=True))
-    if result["map"]["forbidden_symbol_hits"]:
-        print(f"Forbidden symbols present: {result['map']['forbidden_symbol_hits']}", file=sys.stderr)
-        return 1
-    return 0
+    errors = check_budget(result["map"])
+    for error in errors:
+        print(error, file=sys.stderr)
+    return int(bool(errors))
 
 
 if __name__ == "__main__":

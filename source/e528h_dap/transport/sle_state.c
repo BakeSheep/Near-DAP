@@ -101,11 +101,28 @@ uint32_t e528h_sle_credit_wake_all(e528h_sle_credit_state_t *st, bool from_timer
     return w;
 }
 
-void e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st)
+bool e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st)
 {
-    if (st != NULL && st->waiters > 0U) {
+    if (st == NULL) {
+        return false;
+    }
+    if (st->waiters > 0U) {
         st->waiters--;
     }
+    if (st->waiters == 0U && st->timer_armed) {
+        st->timer_armed = false;
+        return true;
+    }
+    return false;
+}
+
+bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, uint32_t step_us)
+{
+    if (credits_avail != 0U) {
+        return false;
+    }
+    uint64_t min_wait_us = (step_us >= 2U) ? (uint64_t)(step_us / 2U) : 1ULL;
+    return waited_us < min_wait_us;
 }
 
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs)
@@ -235,11 +252,31 @@ bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool is_host, bool c
     if (target_intv_out != NULL) {
         *target_intv_out = 0U;
     }
-    if (st == NULL || !is_host || !connected || switching || st->boosted || current_intv >= boost_intv) {
+    if (st == NULL || !is_host || !connected || switching || st->boosted) {
+        return false;
+    }
+    if (st->restore_pending) {
+        /* A prior stream-stop restore is still in flight; reclaim boosted state and keep pre_stream_interval. */
+        if (st->pre_stream_interval < 2U) {
+            st->pre_stream_interval = default_intv;
+        }
+        st->boosted = true;
+        st->restore_pending = false;
+        st->reapply_count = 0U;
+        st->target_interval = boost_intv;
+        if (target_intv_out != NULL) {
+            *target_intv_out = boost_intv;
+        }
+        return true;
+    }
+    if (current_intv >= boost_intv) {
         return false;
     }
     st->pre_stream_interval = (current_intv >= 2U) ? current_intv : default_intv;
     st->boosted = true;
+    st->restore_pending = false;
+    st->reapply_count = 0U;
+    st->target_interval = boost_intv;
     if (target_intv_out != NULL) {
         *target_intv_out = boost_intv;
     }
@@ -257,12 +294,63 @@ bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool con
     }
     uint16_t restore = (st->pre_stream_interval >= 2U) ? st->pre_stream_interval : default_intv;
     st->boosted = false;
-    st->pre_stream_interval = default_intv;
-    if (is_host && connected && !switching && current_intv != restore) {
+    st->reapply_count = 0U;
+    if (is_host && connected && !switching && (current_intv != restore || st->target_interval != restore)) {
+        st->restore_pending = true;
+        st->target_interval = restore;
         if (target_intv_out != NULL) {
             *target_intv_out = restore;
         }
         return true;
+    }
+    st->restore_pending = false;
+    st->pre_stream_interval = default_intv;
+    st->target_interval = 0U;
+    return false;
+}
+
+bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+                                     uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out)
+{
+    if (reapply_intv_out != NULL) {
+        *reapply_intv_out = 0U;
+    }
+    if (st == NULL || !is_host || !connected || switching) {
+        return false;
+    }
+    if (st->boosted) {
+        if (st->target_interval >= 2U && actual_intv < st->target_interval) {
+            if (st->reapply_count < E528H_SLE_INTV_BOOST_MAX_REAPPLY) {
+                st->reapply_count++;
+                if (reapply_intv_out != NULL) {
+                    *reapply_intv_out = st->target_interval;
+                }
+                return true;
+            }
+        } else {
+            st->reapply_count = 0U;
+        }
+        return false;
+    }
+    if (st->restore_pending) {
+        if (st->target_interval < 2U || actual_intv == st->target_interval) {
+            st->restore_pending = false;
+            st->reapply_count = 0U;
+            st->pre_stream_interval = default_intv;
+            st->target_interval = 0U;
+            return false;
+        }
+        if (st->reapply_count < E528H_SLE_INTV_BOOST_MAX_REAPPLY) {
+            st->reapply_count++;
+            if (reapply_intv_out != NULL) {
+                *reapply_intv_out = st->target_interval;
+            }
+            return true;
+        }
+        st->restore_pending = false;
+        st->reapply_count = 0U;
+        st->pre_stream_interval = default_intv;
+        st->target_interval = 0U;
     }
     return false;
 }
@@ -271,6 +359,9 @@ void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_int
 {
     if (st != NULL) {
         st->boosted = false;
+        st->restore_pending = false;
+        st->reapply_count = 0U;
         st->pre_stream_interval = default_intv;
+        st->target_interval = 0U;
     }
 }
