@@ -62,7 +62,7 @@
                     </div>
                 </div>
 
-                <div class="stage-canvas" id="stage-canvas" data-view="hero" data-led="sle" data-rhythm="steady" data-reset="false">
+                <div class="stage-canvas" id="stage-canvas" data-view="hero" data-led="ready" data-rhythm="solid" data-reset="false">
                     <!-- Drafting calibration marks -->
                     <span class="cal-corner tl" aria-hidden="true"></span>
                     <span class="cal-corner tr" aria-hidden="true"></span>
@@ -197,27 +197,34 @@
                 <div class="led-dock">
                     <div class="led-dock-head">
                         <span class="dock-label">板载 WS2812B 状态灯</span>
-                        <span class="dock-sub" id="led-status-caption">星闪 SLE · 4M PHY · 柔光缓呼吸</span>
+                        <span class="dock-sub" id="led-status-caption">空闲就绪 · 柔和绿常亮（零关中断）</span>
                     </div>
                     <div class="led-controls">
-                        <div class="led-mode-group" role="group" aria-label="指示灯模式预览">
-                            <button type="button" class="led-pill" data-led-mode="sle" aria-pressed="true">
-                                <span class="led-swatch swatch-sle" aria-hidden="true"></span>
-                                <span>星闪</span>
+                        <div class="led-mode-group" role="group" aria-label="指示灯状态预览">
+                            <button type="button" class="led-pill" data-led-mode="ready" aria-pressed="true">
+                                <span class="led-swatch swatch-ready" aria-hidden="true"></span>
+                                <span>就绪</span>
                             </button>
                             <button type="button" class="led-pill" data-led-mode="uart" aria-pressed="false">
-                                <span class="led-swatch swatch-uart" aria-hidden="true"></span>
+                                <span class="led-swatch swatch-uart-swd" aria-hidden="true"></span>
                                 <span>有线</span>
+                            </button>
+                            <button type="button" class="led-pill" data-led-mode="sle" aria-pressed="false">
+                                <span class="led-swatch swatch-sle" aria-hidden="true"></span>
+                                <span>星闪</span>
                             </button>
                             <button type="button" class="led-pill" data-led-mode="wifi" aria-pressed="false">
                                 <span class="led-swatch swatch-wifi" aria-hidden="true"></span>
                                 <span>Wi-Fi</span>
                             </button>
+                            <button type="button" class="led-pill" data-led-mode="error" aria-pressed="false">
+                                <span class="led-swatch swatch-error" aria-hidden="true"></span>
+                                <span>故障</span>
+                            </button>
                         </div>
-                        <div class="led-rhythm-group" role="group" aria-label="指示灯呼吸节奏">
-                            <button type="button" class="rhythm-btn" data-led-rhythm="steady" aria-pressed="true">柔呼吸</button>
-                            <button type="button" class="rhythm-btn" data-led-rhythm="slow" aria-pressed="false">1 Hz</button>
-                            <button type="button" class="rhythm-btn" data-led-rhythm="fast" aria-pressed="false">4 Hz</button>
+                        <div class="led-rhythm-group" role="group" aria-label="指示灯状态节奏">
+                            <button type="button" class="rhythm-btn" data-led-rhythm="solid" aria-pressed="true">常亮</button>
+                            <button type="button" class="rhythm-btn" data-led-rhythm="wait" aria-pressed="false">连接呼吸</button>
                         </div>
                     </div>
                 </div>

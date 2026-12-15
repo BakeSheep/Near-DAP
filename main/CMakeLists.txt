@@ -45,6 +45,7 @@ set(SOURCES
     "${dap_dir}/protocol/bin_frame.c"
     "${dap_dir}/protocol/dap_validate.c"
     "${dap_dir}/services/identify.c"
+    "${dap_dir}/services/led_state.c"
     "${dap_dir}/stream/read_plan.c"
     "${dap_dir}/stream/sampler.c"
     "${dap_dir}/stream/tx.c"

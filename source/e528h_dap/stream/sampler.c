@@ -1002,6 +1002,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
         uint32_t consec_overrun = 0U;
         uint32_t consec_swd_err = 0U;
         uint64_t last_reconnect_us = 0ULL;
+        uint64_t last_led_err_us = 0ULL;
         uint64_t last_ka_check_us = 0ULL;
         uint32_t synth_seq = 0U;
 
@@ -1216,6 +1217,11 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                 if (consec_swd_err < UINT32_MAX) {
                     consec_swd_err++;
                 }
+                if (consec_swd_err >= E528H_STREAM_RECONNECT_ERR_THRESH &&
+                    (last_led_err_us == 0ULL || (t0 - last_led_err_us) >= 500000ULL)) {
+                    last_led_err_us = t0;
+                    e528h_dap_led_note_error();
+                }
                 if ((cfg->flags & E528H_STREAM_FLAG_AUTO_ATTACH) != 0U &&
                     consec_swd_err >= E528H_STREAM_RECONNECT_ERR_THRESH &&
                     (t0 - last_reconnect_us) >= E528H_STREAM_RECONNECT_MIN_INTERVAL_US) {
@@ -1247,6 +1253,10 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                     g_sample_vals[i] = 0U;
                 }
             } else {
+                if (last_led_err_us != 0ULL) {
+                    e528h_dap_led_clear_error();
+                    last_led_err_us = 0ULL;
+                }
                 consec_swd_err = 0U;
             }
 

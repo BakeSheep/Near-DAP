@@ -1274,8 +1274,10 @@ static void received_reply(uint8_t client_id, uint16_t conn_id, ssapc_handle_val
     }
     if (data->data_len <= sizeof(sle_dap_frame_t)) {
         if ((tag & SLE_TAG_MASK) != SLE_TAG_STREAM_CTRL) {
-            bool native = (tag & SLE_TAG_NATIVE_DAP) == SLE_TAG_NATIVE_DAP;
-            e528h_dap_led_note_command(E528H_STREAM_SINK_SLE, data->data[sizeof(uint32_t)], native);
+            const uint8_t *rsp = data->data + sizeof(uint32_t);
+            uint16_t rsp_len = (uint16_t)(data->data_len - sizeof(uint32_t));
+            e528h_dap_led_note_command(E528H_STREAM_SINK_SLE, rsp[0]);
+            e528h_dap_led_note_dap_result(rsp[0], rsp, rsp_len);
         }
         if (osal_msg_queue_write_copy(g_host_replies, data->data, data->data_len, 0) != OSAL_SUCCESS) {
             g_host_reply_drops++;

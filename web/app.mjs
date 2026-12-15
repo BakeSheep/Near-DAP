@@ -100,14 +100,15 @@ const manualResetHintDelay = 3000;
 const defaultReadout = "25.4 × 45.1 mm · WS63";
 
 const ledDescriptions = {
-    sle: {name: "星闪 SLE", detail: "4M PHY 无线链路"},
-    uart: {name: "有线 SWD", detail: "USB 2M 本地直连"},
-    wifi: {name: "Wi-Fi DAP", detail: "2.4 GHz TCP :4441"},
+    ready: {name: "空闲就绪", detail: "柔和绿 · 无异常待机"},
+    uart: {name: "有线 SWD", detail: "青色 · USB 2M 本地访问"},
+    sle: {name: "星闪 SLE", detail: "蓝色 · 4M PHY 无线访问"},
+    wifi: {name: "Wi-Fi DAP", detail: "琥珀色 · TCP :4441 访问"},
+    error: {name: "故障告警", detail: "红色 · SWD / Wi-Fi / 串口异常"},
 };
 const rhythmDescriptions = {
-    steady: "柔光缓呼吸",
-    slow: "1 Hz · CMSIS-DAP 呼吸",
-    fast: "4 Hz · 高速流呼吸",
+    solid: "常亮（零关中断）",
+    wait: "无线连接 / 配对呼吸",
 };
 
 let release;
@@ -119,8 +120,8 @@ let localSerial;
 let fwMode = "release";
 let userPickedFwMode = false;
 let currentView = "hero";
-let userLedMode = "sle";
-let userLedRhythm = "steady";
+let userLedMode = "ready";
+let userLedRhythm = "solid";
 let hardwareLedOverride = null;
 let previewRst = false;
 let focusPin = "";
@@ -851,7 +852,7 @@ flashButton.addEventListener("click", async () => {
 
     const showResetPrompt = () => {
         setPipelineState("reset", "reset");
-        setLedOverride({mode: "wifi", rhythm: "slow", caption: "等待复位进入下载模式 · 请按板载 RST"});
+        setLedOverride({mode: "wifi", rhythm: "wait", caption: "等待复位进入下载模式 · 请按板载 RST"});
         showStatus("reset", "请按一下板载 RST", "RST 位于 USB-C 接口左侧（已在左侧板图高光标出）。请保持此页在前台。");
     };
 
@@ -861,7 +862,7 @@ flashButton.addEventListener("click", async () => {
             : await navigator.serial.requestPort();
         showStatus("active", "正在打开串口", "初始化 115.2 kbps 串口并探测板端状态。");
         setBaudBadge(115200);
-        setLedOverride({mode: "sle", rhythm: "slow", caption: "串口已打开 · 正在与 WS63 握手"});
+        setLedOverride({mode: "sle", rhythm: "wait", caption: "串口已打开 · 正在与 WS63 握手"});
 
         const {needsReset, baudRate, reopenReset} = await flashFirmware(port, selection.firmware, {
             signal: controller.signal,
@@ -908,11 +909,11 @@ flashButton.addEventListener("click", async () => {
                         setPipelineState(detailStage, "active");
                         showStatus("active", ...copy);
                         if (detailStage === "auto-reset") {
-                            setLedOverride({mode: "sle", rhythm: "slow", caption: "正在发送 AT+RST 自动进入下载模式"});
+                            setLedOverride({mode: "sle", rhythm: "wait", caption: "正在发送 AT+RST 自动进入下载模式"});
                             resetTimer = setTimeout(showResetPrompt, manualResetHintDelay);
                         } else {
                             const rateText = rate ? ` · ${formatBaud(rate)}` : "";
-                            setLedOverride({mode: "sle", rhythm: "fast", caption: `固件写入中${rateText}`});
+                            setLedOverride({mode: "uart", rhythm: "solid", caption: `固件写入中${rateText}`});
                         }
                     }
                     progressGroup.hidden = stage === "reset" || stage === "auto-reset";
@@ -934,11 +935,11 @@ flashButton.addEventListener("click", async () => {
         if (baudRate) setBaudBadge(baudRate, reopenReset);
         if (needsReset) {
             setPipelineState("verify", "reset");
-            setLedOverride({mode: "uart", rhythm: "slow", caption: "烧录完成 · 请按一下 RST 启动新固件"});
+            setLedOverride({mode: "wifi", rhythm: "wait", caption: "烧录完成 · 请按一下 RST 启动新固件"});
             showStatus("reset", "烧录完成，请按一下 RST", "按下 USB-C 接口左侧的 RST 按键即可启动 Near-DAP。");
         } else {
             setPipelineState("done");
-            setLedOverride({mode: "uart", rhythm: "steady", caption: "烧录完成 · Near-DAP 已就绪"});
+            setLedOverride({mode: "ready", rhythm: "solid", caption: "烧录完成 · Near-DAP 已就绪"});
             showStatus("done", "烧录完成", "开发板已自动重启，可以直接开始使用 Near-DAP。");
         }
     } catch (error) {

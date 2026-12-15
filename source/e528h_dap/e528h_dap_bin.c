@@ -625,9 +625,13 @@ static int bin_sle_reply_task(void *arg)
             continue;
         }
         if (stream_started) {
+            e528h_dap_led_clear_error();
             e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
             e528h_dap_sle_set_stream_interval_boost(true);
         } else if (stream_start_failed) {
+            if (g_async_rsp[1] == STREAM_STATUS_SWD_FAIL || g_async_rsp[1] == STREAM_STATUS_TIMER_FAIL) {
+                e528h_dap_led_note_error();
+            }
             e528h_dap_sle_set_stream_interval_boost(false);
         } else if (stream_stopped) {
             e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
@@ -754,6 +758,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                     g_session_nonce_valid = true;
                     g_wired_retiring = false;
                     osal_mutex_unlock(&g_bin_state_mutex);
+                    e528h_dap_led_clear_error();
                 }
                 if (wired_session_mode && !g_bin_wired_session_paused) {
                     g_bin_wired_used = true;
@@ -857,11 +862,14 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 clear_sle_inflight(tag);
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_SLE_LINK, seq, NULL, 0U);
             } else if (payload[0] != ID_DAP_Info && payload[0] != ID_DAP_Disconnect) {
+                e528h_dap_led_note_command(E528H_STREAM_SINK_SLE, payload[0]);
                 g_sle_session_used = true;
                 if (g_bin_wired_session_paused) {
                     g_bin_wired_session_paused = false;
                     e528h_dap_sle_set_wired_session_busy(false);
                 }
+            } else if (payload[0] == ID_DAP_Disconnect) {
+                e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
             }
             return BIN_ACTION_CONTINUE;
         }
@@ -1268,6 +1276,7 @@ static int bin_worker_task(void *arg)
 
         check_sle_stream_keepalive();
         if (e528h_uart0_should_fallback(uapi_tcxo_get_us())) {
+            e528h_dap_led_note_error();
             (void)retire_bin_session();
             e528h_dap_sle_set_async_mode(false);
             switch_uart0_to_at();

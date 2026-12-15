@@ -32,7 +32,8 @@ source/e528h_dap/
 │   └── sampler.h/.c            # TIMER_2 硬件定时 ISR (ITCM) 与 SWD 自主采样热路径 (SRAM)
 ├── services/
 │   ├── service.h               # 可选扩展服务统一操作契约 (e528h_service_ops_t)
-│   └── identify.h/.c           # 闪灯定位无 SWD 业务（AT+E5ID 与 BIN_CMD_IDENTIFY 共用）
+│   ├── identify.h/.c           # 闪灯定位无 SWD 业务（AT+E5ID 与 BIN_CMD_IDENTIFY 共用）
+│   └── led_state.h/.c          # 纯 C WS2812 状态评估、零抖动常亮直达渲染与 DAP 错误分类
 ├── transport/
 │   ├── link_policy.h/.c        # Wi-Fi 加密白名单 (WPA2/WPA3) 与 SLE 删配对安全策略
 │   ├── uart0_state.h/.c        # UART0 RX 单写指针、TX 环形队列与 DMA 超时 cookie 状态机
@@ -45,7 +46,7 @@ source/e528h_dap/
 ```
 
 **分层依赖原则**：
-- `core/`、`board/`、`protocol/`、`transport/*_state.c`、`stream/read_plan.c`、`stream/tx.c`、`services/identify.c` 均为可独立在宿主机 C11 编译测试的纯 C 状态机模块，不直接依赖 WS63 SDK 硬件寄存器。
+- `core/`、`board/`、`protocol/`、`transport/*_state.c`、`stream/read_plan.c`、`stream/tx.c`、`services/identify.c`、`services/led_state.c` 均为可独立在宿主机 C11 编译测试的纯 C 状态机模块，不直接依赖 WS63 SDK 硬件寄存器。
 - 宿主机离线单元测试位于 `tests/firmware/`，通过 CMake + Ninja + CTest 运行，不依赖实板或 SDK。
 
 ---
@@ -65,7 +66,7 @@ WS63 预编译 LiteOS 的 `LOSCFG_BASE_CORE_TSK_LIMIT = 28`。启动期 `wifi_ho
 | `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX 中断或 DMA 环形缓冲区收帧解析与控制/路由分发 |
 | `E528hDapBinTx` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | SLE HOST 异步回包与无线流批包转发至 UART0 |
 | `E528hWired` | `e528h_dap_bin.c` / `protocol/at.c` | `16` | `0x1000` (4 KiB) | 有线二进制 `DAP_WIRED` 串行执行与传统 AT 异步 `DAP_Transfer` 复用工人 |
-| `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 呼吸灯渲染（16 ms）与 SLE 延迟初始化/看门狗（50 ms） |
+| `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 状态灯轮询（16 ms，就绪/SWD/故障稳态零刷屏）与 SLE 延迟初始化/看门狗（50 ms） |
 | **合计** | **10 个任务** | — | **`0x10000` (64 KiB)** | — |
 
 ---
@@ -79,7 +80,7 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 | `UART0` | 系统固定 | 占用 | 上位机 AT / 二进制帧主链路；禁止直接混入未封装的扩展原始字节 |
 | `UART1` (`GPIO_16` RX1 / `GPIO_15` TX1) | 系统固定 | 保留用于 SWD | `GPIO_16` = `SWDIO`，`GPIO_15` 强制高阻输入；根 `CMakeLists.txt` 使用 `--wrap=uapi_uart_init` 等拦截 SDK 误初始化 |
 | `GPIO_12` / `GPIO_13` | 系统固定 | SWD 端口 | `GPIO_12` = `SWCLK`，`GPIO_13` = 可选开漏 `nRESET`（断连高阻无上下拉） |
-| `GPIO_05` | 系统固定 | 状态灯 | WS2812 RGB 单线 LED；采样期间稳态零关中断刷屏 |
+| `GPIO_05` | 系统固定 | 状态灯 | WS2812 RGB 单线 LED；空闲就绪/SWD 访问/自主采样/故障常亮均直达目标色，稳态零关中断刷屏 |
 | `TIMER_1` | 系统固定 | 软定时池 | UART0 RX 轮询与 SLE 流控信用等待软定时器 |
 | `TIMER_2` | 系统固定 | 硬件采样定时器 | 自主高频流专用硬件周期定时器（动态读取 TCXO 频率） |
 | `UART2` (`GPIO_07` / `GPIO_08`) | 候选扩展 | 默认未初始化 | 仅在未来真实串口透传扩展开启且通过 `e528h_res_acquire` 申请 `E528H_RES_UART2_CAND` 时才可占用 |

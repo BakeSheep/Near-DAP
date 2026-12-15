@@ -178,23 +178,21 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
   - Disables small-packet TX A-MSDU while Wi-Fi DAP is active (`hwifi_set_amsdu_tx_active(0)`).
   - Registers a lightweight ITCM HMAC TX netbuf hook (`WIFI_HMAC_HOOK_TX_BRIDGE_IN`) tagging interactive TCP `sport == 4441` frames to bypass 8-MPDU aggregation holds, while automatically allowing bulk Wi-Fi autonomous stream batches (`>600 B`) to use 802.11ax DMAC A-MPDU high-throughput aggregation and coalesced zero-copy `lwip_writev` transmission.
   - Coalesces pipelined TCP requests/responses up to `DAP_PACKET_COUNT` (`6`).
-  - Tight TCP keepalive (`3 s` idle, `1 s` interval, `3` probes) and `2.5 s` stale-client handover: if the allowlisted IPv4 opens a replacement connection after the previous idle non-streaming client stops sending for `>= 2.5 s`, the probe retires the stale socket and hands off cleanly. Unauthorized peers are closed immediately, counted in `DENIED_COUNT`, and trigger a 4-second red double-pulse LED alert.
+  - Tight TCP keepalive (`3 s` idle, `1 s` interval, `3` probes) and `2.5 s` stale-client handover: if the allowlisted IPv4 opens a replacement connection after the previous idle non-streaming client stops sending for `>= 2.5 s`, the probe retires the stale socket and hands off cleanly. Unauthorized peers are closed immediately, counted in `DENIED_COUNT`, and trigger a 4-second solid red LED error alert.
   - **Allowlist-Gated UDP LAN Discovery (Port `4441`)**: When `READY`, the probe listens on UDP `4441` for datagrams starting with `NEARDAP?` from the configured allowlisted IPv4 only, replying `NEARDAP!1,<MAC>,<IPV4>,<PORT>,<RSSI>,<CHANNEL>,<BUSY>\n`. Unauthorized senders receive no response.
 
 ## 5. WS2812 RGB Status LED (GPIO 05)
 
-All patterns use a smooth gamma-shaped breathing curve and one-time startup timing calibration:
+Steady states (`READY`, active SWD/streaming, `ERROR`) snap immediately with a single 24-bit pixel write and perform **zero** 30 µs IRQ-off writes while steady. Smooth gamma-shaped breathing is used only for power-up, idle wireless pairing/connecting, and non-streaming board identify:
 
-| State | Color & Pattern |
-| --- | --- |
-| Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) | Bright fast-pulsing white (overrides all states) |
-| Boot alive (`300 ms` on power-up) | Soft white pulse |
-| Wired SWD active / streaming | Green (slow breath = CMSIS-DAP, fast breath = native DAP, steady bright during autonomous streaming to eliminate 30 µs IRQ-off jitter; dim green idle while wired binary active) |
-| SLE `READY` / active / streaming | Blue (gentle idle breath, slow breath = CMSIS-DAP, fast breath = native DAP, steady bright during autonomous streaming on both Host and Target) |
-| SLE `ADV` / `SCAN` / `CONNECTING` | Dim blue very slow breath (`ADV`), medium blue breath (`SCAN`), blue double-pulse (`CONNECTING`) |
-| Wi-Fi `READY` / active / streaming | Warm amber (gentle idle breath, slow/fast breath on DAP activity, steady bright during autonomous streaming) |
-| Wi-Fi `JOINING` / `DHCP` | Amber medium breath |
-| Wi-Fi error / `RETRY` / unauthorized peer denied | Red double-pulse |
+| Priority | State | Color & Pattern |
+| ---: | --- | --- |
+| 1 | Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) | Bright fast-pulsing white when idle; automatically downgraded to steady bright white during autonomous streaming to eliminate 30 µs IRQ-off jitter |
+| 2 | Boot alive (`300 ms` on power-up) | Soft white fade-in pulse |
+| 3 | Error / alert (Wi-Fi `RETRY`, unauthorized peer denied, SWD `NO_ACK`/`WAIT`/parity error, 3+ consecutive stream SWD errors, `STREAM_START` SWD/timer failure, or UART binary fallback) | Steady red (`0x001600` GRB; clears automatically on SWD recovery or timeout) |
+| 4 | Active SWD access or autonomous streaming (no protocol-speed distinction; `UART > SLE > Wi-Fi` priority; includes SLE Host forwarding) | Steady bright mode color (`1 s` hold after last DAP command, `2 s` refresh during SLE Host streaming, cleared immediately on `DAP_Disconnect` / stream stop): **Cyan** = Wired USB-UART, **Blue** = SLE, **Warm amber** = Wi-Fi |
+| 5 | Idle & ready (Wired binary session, SLE `READY`, Wi-Fi `READY`, or held SWD owner with no errors) | Steady soft **Green** (`0x060000` GRB) |
+| 6 | Wireless connecting / waiting for peer (when no transport is ready yet; binary UART falls back to steady **Green** when radios are idle) | **Amber** medium breath (`Wi-Fi JOINING/DHCP`), **Blue** double-pulse (`SLE CONNECTING`), medium **Blue** breath (`SLE SCAN`), dim **Blue** slow breath (`SLE ADV`) |
 
 ## 6. USB/IP and TCP Access to a Shared Backend
 

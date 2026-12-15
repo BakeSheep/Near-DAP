@@ -158,8 +158,11 @@ void e528h_dap_abort_stream_start(e528h_dap_session_t session);
 
 bool e528h_dap_led_init(void);
 void e528h_dap_led_poll(void);
-void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command, bool native);
+void e528h_dap_led_note_command(e528h_stream_sink_t sink, uint8_t command);
+void e528h_dap_led_note_dap_result(uint8_t command, const uint8_t *response, uint16_t response_size);
 void e528h_dap_led_note_stream(e528h_stream_sink_t sink);
+void e528h_dap_led_note_error(void);
+void e528h_dap_led_clear_error(void);
 void e528h_dap_led_clear_activity(e528h_stream_sink_t sink);
 void e528h_dap_led_identify(uint32_t duration_ms);
 

@@ -169,6 +169,7 @@ void e528h_dap_abort_stream_start(e528h_dap_session_t session)
 static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE],
                                            size_t max_rsp_capacity, e528h_dap_session_t session, bool native)
 {
+    (void)native;
     response[0] = ID_DAP_Invalid;
     if (size == 1U && packet[0] == ID_DAP_TransferAbort) {
         e528h_dap_abort_transfer(session);
@@ -239,9 +240,13 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
         publish_arbiter_snapshot_locked();
 
         if (command != ID_DAP_Disconnect) {
-            e528h_dap_led_note_command(session.sink, command, native);
+            e528h_dap_led_note_command(session.sink, command);
         }
         response_size = (uint16_t)DAP_ExecuteCommand(packet, response);
+        bool aborted = (DAP_TransferAbort != 0U);
+        if (!aborted) {
+            e528h_dap_led_note_dap_result(command, response, response_size);
+        }
 
         irq = osal_irq_lock();
         e528h_arbiter_end_transfer(&g_arbiter);

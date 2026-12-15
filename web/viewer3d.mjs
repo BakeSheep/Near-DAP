@@ -185,10 +185,12 @@ void main() {
 `;
 
 const LED_RGB = {
-    sle:  [0.06, 0.36, 1.00],
-    uart: [0.04, 0.88, 0.40],
-    wifi: [1.00, 0.44, 0.04],
-    off:  [0.0,  0.0,  0.0],
+    ready: [0.06, 0.78, 0.24],
+    uart:  [0.04, 0.84, 0.96],
+    sle:   [0.06, 0.36, 1.00],
+    wifi:  [1.00, 0.44, 0.04],
+    error: [1.00, 0.10, 0.08],
+    off:   [0.0,  0.0,  0.0],
 };
 
 function mat4Perspective(fovRad, aspect, near, far) {
@@ -325,8 +327,8 @@ export class Board3DViewer {
         this.velYaw = 0;
         this.velPitch = 0;
 
-        this.ledMode = "sle";
-        this.ledRhythm = "steady";
+        this.ledMode = "ready";
+        this.ledRhythm = "solid";
         this.active = false;
         this.dragging = false;
         this.loaded = false;
@@ -462,7 +464,7 @@ export class Board3DViewer {
 
     setLed(mode, rhythm) {
         this.ledMode = mode || "off";
-        this.ledRhythm = rhythm || "steady";
+        this.ledRhythm = rhythm || "solid";
     }
 
     setDragging(isDragging) {
@@ -520,13 +522,13 @@ export class Board3DViewer {
 
     computeLedLevel(nowMs) {
         if (this.ledMode === "off") return 0;
-        const period = this.ledRhythm === "fast" ? 260 : this.ledRhythm === "slow" ? 1000 : 2400;
+        if (this.ledRhythm === "solid") {
+            return this.ledMode === "ready" ? 0.56 : 0.92;
+        }
+        const period = 1500;
         const phase = (nowMs % period) / period;
         const wave = Math.pow(0.5 - 0.5 * Math.cos(phase * Math.PI * 2), 1.6);
-        if (this.ledRhythm === "steady") {
-            return 0.18 + 0.72 * wave;
-        }
-        return 0.03 + 0.89 * wave;
+        return 0.04 + 0.86 * wave;
     }
 
     renderFrame = (nowMs) => {

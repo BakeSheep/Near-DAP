@@ -312,6 +312,7 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
 
     uint32_t dpidr = 0U;
     if (!e528h_stream_swd_prepare_target(cfg, &dpidr)) {
+        e528h_dap_led_note_error();
         return fail_stream_start(cfg, rsp, STREAM_STATUS_SWD_FAIL);
     }
     cfg->dpidr = dpidr;
@@ -332,8 +333,10 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
         cfg->wired_sle_paused = true;
     }
     if (!e528h_stream_hw_timer2_start(load_ticks)) {
+        e528h_dap_led_note_error();
         return fail_stream_start(cfg, rsp, STREAM_STATUS_TIMER_FAIL);
     }
+    e528h_dap_led_clear_error();
 
     g_next_session_id++;
     if (g_next_session_id == 0U) {

@@ -23,9 +23,15 @@
     --uart: #0d8a58;
     --uart-soft: #eaf8f1;
     --uart-border: #b0e3cb;
+    --cyan: #0891b2;
+    --cyan-soft: #ecfeff;
+    --cyan-border: #a5f3fc;
     --wifi: #c96f0a;
     --wifi-soft: #fef5e7;
     --wifi-border: #f3d1a2;
+    --led-err: #d92d20;
+    --led-err-soft: #fef3f2;
+    --led-err-border: #fecdca;
     --rst: #de471e;
     --rst-soft: #fff1ec;
     --rst-border: #f6c2b2;
@@ -461,10 +467,25 @@ a:hover {
 }
 
 /* Activate the chosen Cycles-raytraced LED bounce overlay */
+.stage-canvas[data-led="ready"] .led-img[data-led-layer="uart"] {
+    opacity: 0.62;
+    filter: none;
+}
+
+.stage-canvas[data-led="uart"] .led-img[data-led-layer="uart"] {
+    opacity: 0.90;
+    filter: hue-rotate(48deg) saturate(1.15);
+}
+
 .stage-canvas[data-led="sle"] .led-img[data-led-layer="sle"],
-.stage-canvas[data-led="uart"] .led-img[data-led-layer="uart"],
 .stage-canvas[data-led="wifi"] .led-img[data-led-layer="wifi"] {
-    opacity: 0.88;
+    opacity: 0.90;
+    filter: none;
+}
+
+.stage-canvas[data-led="error"] .led-img[data-led-layer="wifi"] {
+    opacity: 0.92;
+    filter: hue-rotate(-32deg) saturate(1.4);
 }
 
 /* Soft localized optical glow complementing the raytraced Cycles pass */
@@ -483,58 +504,47 @@ a:hover {
     transition: opacity 160ms ease, background 180ms ease;
 }
 
-.stage-canvas[data-led="sle"] .hero-led-aura {
-    opacity: 0.3;
-    background: radial-gradient(circle, rgba(28, 108, 255, 0.85), transparent 72%);
-}
-
-.stage-canvas[data-led="uart"] .hero-led-aura {
-    opacity: 0.28;
+.stage-canvas[data-led="ready"] .hero-led-aura {
+    opacity: 0.22;
     background: radial-gradient(circle, rgba(16, 217, 118, 0.85), transparent 72%);
 }
 
+.stage-canvas[data-led="uart"] .hero-led-aura {
+    opacity: 0.30;
+    background: radial-gradient(circle, rgba(14, 212, 240, 0.88), transparent 72%);
+}
+
+.stage-canvas[data-led="sle"] .hero-led-aura {
+    opacity: 0.30;
+    background: radial-gradient(circle, rgba(28, 108, 255, 0.85), transparent 72%);
+}
+
 .stage-canvas[data-led="wifi"] .hero-led-aura {
-    opacity: 0.3;
+    opacity: 0.30;
     background: radial-gradient(circle, rgba(255, 146, 24, 0.88), transparent 72%);
 }
 
-/* Authentic firmware smooth breathing rhythms (e528h_dap_led.c: 2.4s idle / 1 Hz slow / ~4 Hz fast) */
-.stage-canvas[data-rhythm="steady"] .led-img[data-led-layer] {
-    animation: ledBreathIdle 2400ms ease-in-out infinite;
+.stage-canvas[data-led="error"] .hero-led-aura {
+    opacity: 0.32;
+    background: radial-gradient(circle, rgba(239, 44, 34, 0.90), transparent 72%);
 }
 
-.stage-canvas[data-rhythm="steady"] .hero-led-aura {
-    animation: auraBreathIdle 2400ms ease-in-out infinite;
+/* Authentic firmware rhythms (e528h_dap_led.c: solid steady states / 1.5s transitional wait breath) */
+.stage-canvas[data-rhythm="solid"] .led-img[data-led-layer],
+.stage-canvas[data-rhythm="solid"] .hero-led-aura {
+    animation: none;
 }
 
-.stage-canvas[data-rhythm="slow"] .led-img[data-led-layer] {
-    animation: ledBreathFull 1000ms ease-in-out infinite;
+.stage-canvas[data-rhythm="wait"] .led-img[data-led-layer] {
+    animation: ledBreathFull 1500ms ease-in-out infinite;
 }
 
-.stage-canvas[data-rhythm="slow"] .hero-led-aura {
-    animation: auraBreathFull 1000ms ease-in-out infinite;
-}
-
-.stage-canvas[data-rhythm="fast"] .led-img[data-led-layer] {
-    animation: ledBreathFull 260ms ease-in-out infinite;
-}
-
-.stage-canvas[data-rhythm="fast"] .hero-led-aura {
-    animation: auraBreathFull 260ms ease-in-out infinite;
-}
-
-@keyframes ledBreathIdle {
-    0%, 100% { opacity: 0.24; }
-    50% { opacity: 0.86; }
-}
-
-@keyframes auraBreathIdle {
-    0%, 100% { opacity: 0.08; }
-    50% { opacity: 0.30; }
+.stage-canvas[data-rhythm="wait"] .hero-led-aura {
+    animation: auraBreathFull 1500ms ease-in-out infinite;
 }
 
 @keyframes ledBreathFull {
-    0%, 100% { opacity: 0.03; }
+    0%, 100% { opacity: 0.04; }
     50% { opacity: 0.88; }
 }
 
@@ -543,9 +553,11 @@ a:hover {
     50% { opacity: 0.32; }
 }
 
-.stage-canvas[data-led="sle"] .led-img:not([data-led-layer="sle"]),
+.stage-canvas[data-led="ready"] .led-img:not([data-led-layer="uart"]),
 .stage-canvas[data-led="uart"] .led-img:not([data-led-layer="uart"]),
+.stage-canvas[data-led="sle"] .led-img:not([data-led-layer="sle"]),
 .stage-canvas[data-led="wifi"] .led-img:not([data-led-layer="wifi"]),
+.stage-canvas[data-led="error"] .led-img:not([data-led-layer="wifi"]),
 .stage-canvas[data-led="off"] .led-img,
 .stage-canvas[data-led="off"] .hero-led-aura {
     animation: none;
@@ -956,9 +968,23 @@ a:hover {
     border-radius: 50%;
 }
 
+.swatch-ready { background: var(--uart); }
+.swatch-uart-swd { background: var(--cyan); }
 .swatch-sle { background: var(--sle); }
-.swatch-uart { background: var(--uart); }
 .swatch-wifi { background: var(--wifi); }
+.swatch-error { background: var(--led-err); }
+
+.led-pill[data-led-mode="ready"][aria-pressed="true"] {
+    border-color: var(--uart-border);
+    background: var(--uart-soft);
+    color: var(--uart);
+}
+
+.led-pill[data-led-mode="uart"][aria-pressed="true"] {
+    border-color: var(--cyan-border);
+    background: var(--cyan-soft);
+    color: var(--cyan);
+}
 
 .led-pill[data-led-mode="sle"][aria-pressed="true"] {
     border-color: var(--sle-border);
@@ -966,16 +992,16 @@ a:hover {
     color: var(--sle);
 }
 
-.led-pill[data-led-mode="uart"][aria-pressed="true"] {
-    border-color: var(--uart-border);
-    background: var(--uart-soft);
-    color: var(--uart);
-}
-
 .led-pill[data-led-mode="wifi"][aria-pressed="true"] {
     border-color: var(--wifi-border);
     background: var(--wifi-soft);
     color: var(--wifi);
+}
+
+.led-pill[data-led-mode="error"][aria-pressed="true"] {
+    border-color: var(--led-err-border);
+    background: var(--led-err-soft);
+    color: var(--led-err);
 }
 
 .rhythm-btn {
