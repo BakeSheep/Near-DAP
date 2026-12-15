@@ -18,6 +18,7 @@
 bool e528h_uart0_init(void);
 bool e528h_uart0_is_supported_baud(uint32_t baud);
 bool e528h_uart0_enter_binary(uint32_t baudrate);
+bool e528h_uart0_select_sle_rx(bool use_dma);
 void e528h_uart0_exit_to_at(void);
 
 bool e528h_uart0_is_active(void);

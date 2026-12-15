@@ -55,7 +55,9 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
   - `0x09` `STREAM_CTRL_WIRED` — executes an autonomous sampling control sub-command locally on the USB-attached WS63.
   - `0x0A` `STREAM_DATA` — asynchronous unidirectional stream batch pushed from WS63 to PC (payload `24..1452 B`, default `~1200 B`).
   - `0x0B` `STREAM_HOST_CTRL` — queries/resets Host WS63 SLE RX + UART TX stream counters (`op=0/2`) or toggles Host-only SLE sink benchmark mode (`op=1, sink_only=0/1`).
-  - `0x0C` `NEW_SESSION` — sends an 8-byte nonce plus an optional 9th `flags` byte (`bit0 = BIN_SESSION_FLAG_WIRED`: declares a USB-wired session and pauses `TARGET` SLE radio until session exit/role switch), and echoes the 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
+  - `0x0C` `NEW_SESSION` sends an 8-byte nonce plus an optional 9th `flags` byte and echoes the 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
+    - Bit 0 (`BIN_SESSION_FLAG_WIRED`) declares a USB-wired session and pauses the `TARGET` SLE radio until session exit or role switch.
+    - Bit 1 (`BIN_SESSION_FLAG_SLE_RX_DMA`) requests UART RX DMA on a 2 Mbps SLE Host advertising feature bit 9. Wired mode takes precedence. Legacy sessions, local SWD activity and active Wi-Fi keep IRQ reception. Wait for the nonce echo before sending more data, then check feature bit 10 in a fresh PING to distinguish DMA from IRQ fallback. While DMA is active, wired DAP commands other than DAP_Info and wired stream control return BUSY. Start a new wired session before using local SWD.
   - `0x0D` `TRANSFER_ABORT` — sends a one-byte route (`0x02` wired or `0x03` SLE) with sequence `0`. The original transfer carries the result.
   - `0x0E` `SCAN` — `[]` or `[0]` reads the sorted SLE target scan cache; `[1]` or `[1, duration_ms(u16le)]` runs an active discovery scan (`200..3000 ms`, default `1200 ms`, returns `BUSY` if an SLE stream/session is active). Response: `[count(u8), active(u8), count * 18B entries]` where each entry is `[mac(6B), rssi(i8), peer_pinned(u8), pinned_mac(6B), age_ms(u32le)]`.
   - `0x0F` `IDENTIFY` — `[]` (default `3000 ms`) or `[duration_ms(u16le)]` (`0..10000 ms`; `0` cancels) flashes the WS2812 LED fast white to locate the board.
@@ -87,7 +89,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
 | 38 | `u8` | Optional (43B payload): max onboard streaming variables (`48`) |
 | 39 | `u8` | Optional (43B payload): current SWD port owner (`0=NONE`, `1=UART`, `2=SLE`, `3=WIFI`) |
 | 40 | `i8` | Optional (43B payload): live SLE link RSSI in dBm (`0` when disconnected/unknown) |
-| 41 | `u16le` | Optional (43B+ payload): feature bitmask (`bit0=nRESET`, `bit1=TIMESTAMP_CLOCK`, `bit2=ExecuteCommands`, `bit3=STREAM_MEM_OP`, `bit4=WIFI_SAVE_DISC`, `bit5=BIN_SELF_RECOVERY`, `bit6=WIRED_SESSION_PAUSE`, `bit7=HIGH_RATE_STOP_SAFE`) |
+| 41 | `u16le` | Optional (43B+ payload): feature bitmask (`bit0=nRESET`, `bit1=TIMESTAMP_CLOCK`, `bit2=ExecuteCommands`, `bit3=STREAM_MEM_OP`, `bit4=WIFI_SAVE_DISC`, `bit5=BIN_SELF_RECOVERY`, `bit6=WIRED_SESSION_PAUSE`, `bit7=HIGH_RATE_STOP_SAFE`, `bit8=STREAM_MEM_BATCH`, `bit9=SLE_RX_DMA`, `bit10=SLE_RX_DMA_ACTIVE`) |
 | 43 | `u8` | Optional (45B+ payload): Wi-Fi state (`0=OFF`, `1=JOINING`, `2=DHCP`, `3=READY`, `4=RETRY`, `5=UNAVAILABLE`) |
 | 44 | `i8` | Optional (45B+ payload): live/cached Wi-Fi AP RSSI in dBm (`0` when disconnected/unavailable) |
 | 45 | `8B` | Optional (53B payload): NUL-padded ASCII build Git short SHA (e.g. `1b1e152`, or `unknown`) |

@@ -35,6 +35,7 @@ from .constants import (
     BIN_CMD_TRANSFER_ABORT,
     BIN_HOST_CTRL_GET_STATS,
     BIN_HOST_CTRL_SET_SINK_ONLY,
+    BIN_SESSION_FLAG_SLE_RX_DMA,
     BIN_SESSION_FLAG_WIRED,
     BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
@@ -52,6 +53,7 @@ from .constants import (
     DEFAULT_HIGH_BAUD,
     DEFAULT_SLE_INTERVAL,
     DEFAULT_WIRED_HIGH_BAUD,
+    FW_FEAT_SLE_RX_DMA,
     FW_FEAT_WIRED_SESSION_PAUSE,
     STREAM_BATCH_FLAG_DELTA_TS,
     STREAM_BATCH_FLAG_FINAL,
@@ -620,6 +622,8 @@ class SerialDapBackend(DapBackend):
 
         self._at_lock = threading.Lock()
         self._submit_lock = threading.Lock()
+        self._retry_window = threading.Condition(self._submit_lock)
+        self._retry_tail: Optional[_BinaryPipelinedOp] = None
         self._tx_lock = threading.Lock()
         self._tx_cond = threading.Condition()
         self._tx_queue: Deque[bytes] = collections.deque()
@@ -1050,8 +1054,12 @@ class SerialDapBackend(DapBackend):
             self._binary_version = status_dict["proto_ver"]
             if self._binary_version >= 2:
                 nonce = os.urandom(8)
-                supports_wired_pause = bool((status_dict.get("features") or 0) & FW_FEAT_WIRED_SESSION_PAUSE)
-                session_payload = nonce + bytes([BIN_SESSION_FLAG_WIRED]) if (not self.wireless and supports_wired_pause) else nonce
+                features = status_dict.get("features") or 0
+                session_payload = nonce
+                if not self.wireless and features & FW_FEAT_WIRED_SESSION_PAUSE:
+                    session_payload += bytes([BIN_SESSION_FLAG_WIRED])
+                elif self.wireless and features & FW_FEAT_SLE_RX_DMA and status_dict["baudrate"] == 2000000:
+                    session_payload += bytes([BIN_SESSION_FLAG_SLE_RX_DMA])
                 for _ in range(3):
                     res = self._bin_command_sync_init(BIN_CMD_NEW_SESSION, session_payload, timeout_s=1.5)
                     if res == (BIN_STATUS_OK, nonce):
@@ -1523,6 +1531,8 @@ class SerialDapBackend(DapBackend):
         self._inflight_sem.acquire()
         cmd = BIN_CMD_DAP_SLE if self.wireless else BIN_CMD_DAP_WIRED
         with self._submit_lock:
+            while self._retry_tail is not None and not self._resolve_stop.is_set():
+                self._retry_window.wait()
             if self._resolve_stop.is_set():
                 self._inflight_sem.release()
                 return _CompletedOp(_dap_error_reply(trimmed))
@@ -1561,8 +1571,22 @@ class SerialDapBackend(DapBackend):
             finally:
                 with self._pending_lock:
                     self._pending.pop((op._cmd, op._seq), None)
+                if self._retry_tail is op:
+                    with self._retry_window:
+                        self._retry_tail = None
+                        self._retry_window.notify_all()
                 self._inflight_sem.release()
                 op.finish(reply)
+
+    def _drain_retry_window(self, op: _BinaryPipelinedOp) -> None:
+        # The board rejects every later sequence until the gap is closed.
+        # Only the FIFO resolver updates the tail. Leave out-of-band aborts free.
+        if op._cmd != BIN_CMD_DAP_SLE or self._retry_tail is not None:
+            return
+        with self._submit_lock, self._pending_lock:
+            self._retry_tail = next(
+                (item for item in reversed(self._pending.values()) if item._cmd == op._cmd), None
+            )
 
     def _fallback_error_reply(self, trimmed: bytes) -> bytes:
         return _dap_error_reply(trimmed)
@@ -1585,6 +1609,7 @@ class SerialDapBackend(DapBackend):
                     reply = None
                     break
                 if status == BIN_STATUS_CRC_ERR and crc_retries < max_crc_retries:
+                    self._drain_retry_window(op)
                     crc_retries += 1
                     if self.verbose:
                         print(f"[Near-DAP] UART CRC/order NACK (seq={op._seq}, crc_retry={crc_retries}), retrying...")
@@ -1603,6 +1628,7 @@ class SerialDapBackend(DapBackend):
                 reply = None
                 break
 
+            self._drain_retry_window(op)
             timeout_idx += 1
             if timeout_idx >= len(timeouts):
                 break
@@ -1687,6 +1713,7 @@ class SerialDapBackend(DapBackend):
             self.stop_stream_if_active()
         with self._submit_lock:
             self._resolve_stop.set()
+            self._retry_window.notify_all()
             with self._pending_lock:
                 for op in self._pending.values():
                     op.deliver(BIN_STATUS_SLE_LINK, b"")

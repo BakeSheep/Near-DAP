@@ -62,7 +62,7 @@ WS63 预编译 LiteOS 的 `LOSCFG_BASE_CORE_TSK_LIMIT = 28`。启动期 `wifi_ho
 | `E528hDapWifi` | `e528h_dap_wifi.c` | `14` | `0x2000` (8 KiB) | Wi-Fi STA 状态机、`lwip_select` 接入与 UDP 发现 |
 | `E528hWifiCmd` | `e528h_dap_wifi.c` | `14` | `0x1400` (5 KiB) | Wi-Fi TCP 命令队列执行与响应聚包发送 |
 | `E528hDapTgt` | `e528h_dap_sle.c` | `14` | `0x2800` (10 KiB) | SLE TARGET 请求处理与回包 |
-| `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX 中断环形缓冲区收帧解析与控制/路由分发 |
+| `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX 中断或 DMA 环形缓冲区收帧解析与控制/路由分发 |
 | `E528hDapBinTx` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | SLE HOST 异步回包与无线流批包转发至 UART0 |
 | `E528hWired` | `e528h_dap_bin.c` / `protocol/at.c` | `16` | `0x1000` (4 KiB) | 有线二进制 `DAP_WIRED` 串行执行与传统 AT 异步 `DAP_Transfer` 复用工人 |
 | `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 呼吸灯渲染（16 ms）与 SLE 延迟初始化/看门狗（50 ms） |
@@ -83,7 +83,7 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 | `TIMER_1` | 系统固定 | 软定时池 | UART0 RX 轮询与 SLE 流控信用等待软定时器 |
 | `TIMER_2` | 系统固定 | 硬件采样定时器 | 自主高频流专用硬件周期定时器（动态读取 TCXO 频率） |
 | `UART2` (`GPIO_07` / `GPIO_08`) | 候选扩展 | 默认未初始化 | 仅在未来真实串口透传扩展开启且通过 `e528h_res_acquire` 申请 `E528H_RES_UART2_CAND` 时才可占用 |
-| `B_DMA`（共 4 通道） | 共享预算 | 受限资源 | WS63 `B_DMA_CHANNEL_MAX_NUM = 4`，Fast-R4 板上 UART0 仅在允许 TX DMA 时动态占用一路。扩展服务必须显式声明通道需求并在失败时全量回滚 |
+| `B_DMA`（共 4 通道） | 共享预算 | 受限资源 | WS63 `B_DMA_CHANNEL_MAX_NUM = 4`，UART0 TX DMA 动态占用一路，协商成功的星闪 Host 另占一路 RX DMA。扩展服务必须显式声明通道需求并在失败时全量回滚 |
 
 ### 关键内存热区预算（ITCM / SRAM）
 
@@ -111,7 +111,8 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 3. **禁止在 `g_wifi_tx_mutex` 内先锁再关连接**：Wi-Fi 断连清理必须先标记 `closing = true` 并调用 `lwip_shutdown(fd, SHUT_RDWR)` 唤醒正在阻塞的发送者，然后再获取 `g_wifi_tx_mutex` 分离 `fd` 并等待命令队列排水哨兵（`g_wifi_end_req`）。
 4. **64 位跨线程时间戳在 RV32 上必须受保护**：`last_rx_us`、统计累加器等 64 位字段在读写两端均通过 `osal_irq_lock()` 或互斥锁保护，防止 32 位 RISC-V 撕裂读。
 5. **UART0 RX/TX DMA 生命周期**：RX DMA 模式下 `rx_head` 仅由 `bin_worker_task` 单一写入，`rx_pending()` 严格只读；TX DMA 超时必须先 `uapi_dma_end_transfer()` 并校对传输 `cookie`，迟到中断回调直接丢弃。
-   在 WS63 上，本机 Fast-R4 读取与 UART0 DMA 重叠时可复现 SWD 校验错误。流水线模式下，上一条命令的回复与下一条命令的接收都可能与当前读取重叠。UART 在选择会话类型前初始化，因此 Fast-R4 板级配置关闭 RX DMA，接收使用 FIFO 中断和 8 KiB 环形缓冲区。发送任务在每帧开始前检查有线会话及本机采样状态，任一活跃时数据和控制回复均由 FIFO 中断发送。仅转发 SLE 的会话仍优先使用 TX DMA。中断发送超时后暂停入队并退出二进制会话，防止 SDK 持有的缓冲区被复用。
+   在 WS63 上，本机 Fast-R4 读取与 UART0 DMA 重叠时可复现 SWD 校验错误。进入二进制模式时先用 FIFO 中断和 8 KiB 环形缓冲区接收。仅当 2 Mbps 星闪 Host 在 NEW_SESSION 请求 RX DMA、未声明有线模式、Wi-Fi 已关闭且本机 SWD 和采样空闲时，才在旧会话退出后尝试切换。申请不到 DMA 通道时回退到中断接收。DMA 会话禁止本地 SWD 和有线采样。退出环形接收时在临界区内停用通道并清零 V151 硬件 LLI 指针，防止后续单块 TX 复用旧链表。
+   发送任务在每帧开始前检查有线会话及本机采样状态，任一活跃时数据和控制回复均由 FIFO 中断发送。仅转发 SLE 的会话仍优先使用 TX DMA。中断发送超时后暂停入队并退出二进制会话，防止 SDK 持有的缓冲区被复用。
 6. **回调函数零阻塞**：SLE/Wi-Fi SDK 回调及定时器 ISR 仅更新状态机并投递队列/信号量，绝不执行睡眠或慢速同步操作。
 
 ### SWD 仲裁与两段式接管状态机（`core/arbiter.c`）
@@ -143,7 +144,7 @@ stateDiagram-v2
 
 ## 5. 新增可选扩展服务接入清单
 
-当前资源管理器仅供宿主机测试使用，生产固件按固定配置初始化外设。接入动态服务前，需将 UART0 的 TX DMA 占用计入系统租约，并在退出时释放。其他板型如启用 RX DMA，还需额外预留一路。
+当前资源管理器仅供宿主机测试使用，生产固件按固定配置初始化外设。接入动态服务前，需将 UART0 的 TX DMA 和按会话启用的 RX DMA 分别计入系统租约，并在退出时释放。
 
 当未来需要接入新的可选外设服务（如第二路串口透传、辅助定时器/PWM 等）时，按以下清单实施：
 

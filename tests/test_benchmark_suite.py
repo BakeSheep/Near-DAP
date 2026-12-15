@@ -70,6 +70,7 @@ from near_dap.swd_bench import (  # noqa: E402
     AIRCR_ADDR,
     CPUID_ADDR,
     DHCSR_ADDR,
+    SwdHelper,
     run_burnin_bench,
     run_inline_mem_op_bench,
     run_link_and_clock_bench,
@@ -534,6 +535,43 @@ class BenchmarkSuiteOfflineTests(unittest.TestCase):
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
+
+    def test_sle_combined_memory_pages_and_errors(self) -> None:
+        class CombinedBackend(BenchMockBackend):
+            truncate = False
+
+            def exchange(self, request: bytes) -> bytes:
+                if request[:2] != b"\x7f\x02":
+                    return super().exchange(request)
+                self_test.assertEqual(request[2:6], b"\x05\x00\x01\x05")
+                addr = struct.unpack_from("<I", request, 6)[0]
+                size = struct.unpack_from("<H", request, 12)[0] * 4
+                self_test.assertLessEqual((addr & 1023) + size, 1024)
+                self_test.assertLessEqual(size, 512)
+                addresses.append(addr)
+                rsp = request[:2] + super().exchange(request[2:10]) + super().exchange(request[10:])
+                return rsp[:-1] if self.truncate else rsp
+
+        self_test = self
+        addresses: list[int] = []
+        backend = CombinedBackend(flash_base=FLASH_START, flash_bytes=self.flash_bytes, tick_addr=AXI_SRAM_START)
+        helper = SwdHelper(backend)
+        helper._atomic_memory = True
+        base = AXI_SRAM_START + 1024
+        words = list(range(16384))
+        helper.write_memory_words(base, words)
+        self.assertEqual(addresses, list(range(base, base + 65536, 512)))
+        self.assertEqual(helper.read_memory_words(base, len(words)), words)
+        addresses.clear()
+        self.assertEqual(helper.read_memory_words(base + 1020, 130), words[255:385])
+        self.assertEqual(addresses, [base + 1020, base + 1024, base + 1536])
+        with self.assertRaises(ValueError):
+            helper.read_memory_words(base + 1, 1)
+        backend.truncate = True
+        with self.assertRaises(RuntimeError):
+            helper.read_memory_words(base, 1)
+        with self.assertRaises(RuntimeError):
+            helper.write_memory_words(base, [1])
 
     def test_elf_profile_resolution_and_fallback(self) -> None:
         p = self.profile

@@ -16,6 +16,7 @@ from .benchmark import benchmark as run_basic_dap_bench
 from .constants import (
     BIN_STREAM_DEFAULT_BATCH_BYTES,
     BIN_STREAM_MAX_PAYLOAD,
+    FW_FEAT_ATOMIC_CMD,
     STREAM_FLAG_AUTO_ATTACH,
     STREAM_FLAG_DELTA_TS,
     STREAM_STATUS_OK,
@@ -81,6 +82,7 @@ class SwdHelper:
         self.connected = False
         self._csw_single = CSW_DEFAULT_32_SINGLE
         self._csw_off = CSW_DEFAULT_32_OFF
+        self._atomic_memory = False
 
     def _expect_ok(self, req: bytes, expected_prefix: bytes, label: str) -> bytes:
         rsp = self.backend.exchange(req)
@@ -89,6 +91,14 @@ class SwdHelper:
         return rsp
 
     def connect(self, swd_khz: int = 8000) -> int:
+        self._atomic_memory = False
+        if (isinstance(self.backend, SerialDapBackend) and self.backend.wireless
+                and self.backend.binary_mode and self.backend.packet_size >= 1024
+                and ((self.backend.last_status or {}).get("features") or 0) & FW_FEAT_ATOMIC_CMD):
+            # The radio peer may be older than the USB host. Check its DAP
+            # capabilities before sending any writes; never replay failed writes.
+            caps = self.backend.exchange(b"\x00\xf0")
+            self._atomic_memory = len(caps) >= 3 and caps[0] == 0 and caps[1] >= 1 and bool(caps[2] & 0x10)
         self._expect_ok(bytes((0x02, 0x01)), b"\x02\x01", "DAP_Connect(SWD)")
         self._expect_ok(struct.pack("<BI", 0x11, int(swd_khz) * 1000), b"\x11\x00", "DAP_SWJ_Clock")
         self._expect_ok(bytes((0x13, 0x00)), b"\x13\x00", "DAP_SWD_Configure")
@@ -137,6 +147,7 @@ class SwdHelper:
         return self.dpidr
 
     def disconnect(self) -> None:
+        self._atomic_memory = False
         if self.connected:
             try:
                 self.backend.exchange(bytes((0x03,)))
@@ -191,6 +202,8 @@ class SwdHelper:
         self.backend.exchange(struct.pack("<BBBI", 0x10, 0x80, 0x80, 0))
 
     def _plan_page_chunks(self, base_addr: int, total_words: int, max_words: int) -> list[tuple[int, int]]:
+        if base_addr & 3:
+            raise ValueError("SWD word transfers require a 4-byte aligned address")
         chunks: list[tuple[int, int]] = []
         addr = base_addr & 0xFFFFFFFF
         rem = total_words
@@ -202,7 +215,42 @@ class SwdHelper:
             rem -= n
         return chunks
 
+    def _atomic_memory_words(self, base_addr: int, total_words: int, words: Optional[Sequence[int]],
+                             pipeline: Optional[int]) -> list[int]:
+        # Two independent 512-byte transfers per 1 KiB TAR page. Each
+        # ExecuteCommands packet sets its own address before TransferBlock.
+        read = words is None
+        depth = max(1, min(pipeline if pipeline is not None else 6, self.backend.packet_count, 6))
+        pending: list[tuple[int, Any]] = []
+        result: list[int] = []
+
+        def drain() -> None:
+            count, op = pending.pop(0)
+            rsp = op.result()
+            expected = b"\x7f\x02\x05\x01\x01\x06" + struct.pack("<HB", count, 1)
+            if not rsp.startswith(expected) or len(rsp) != 9 + (4 * count if read else 0):
+                raise RuntimeError(f"SWD ExecuteCommands TAR/TransferBlock failed: {rsp[:12].hex(' ')}")
+            if read:
+                result.extend(struct.unpack_from(f"<{count}I", rsp, 9))
+
+        offset = 0
+        for addr, count in self._plan_page_chunks(base_addr, total_words, 128):
+            if len(pending) >= depth:
+                drain()
+            req = struct.pack("<6BIBBHB", 0x7F, 2, 0x05, 0, 1, AP_TAR_WR, addr, 0x06, 0, count,
+                              AP_DRW_RD if read else AP_DRW_WR)
+            if words is not None:
+                req += struct.pack(f"<{count}I", *words[offset:offset + count])
+            pending.append((count, self.backend.submit_async(req)))
+            offset += count
+        while pending:
+            drain()
+        return result
+
     def write_memory_words(self, base_addr: int, words: Sequence[int], *, pipeline: Optional[int] = None) -> None:
+        if self._atomic_memory:
+            self._atomic_memory_words(base_addr, len(words), words, pipeline)
+            return
         pkt_size = max(64, self.backend.packet_size)
         max_words = max(1, (pkt_size - 5) // 4)
         chunks = self._plan_page_chunks(base_addr, len(words), max_words)
@@ -237,6 +285,8 @@ class SwdHelper:
             _drain_one()
 
     def read_memory_words(self, base_addr: int, total_words: int, *, pipeline: Optional[int] = None) -> list[int]:
+        if self._atomic_memory:
+            return self._atomic_memory_words(base_addr, total_words, None, pipeline)
         pkt_size = max(64, self.backend.packet_size)
         max_words = max(1, (pkt_size - 4) // 4)
         chunks = self._plan_page_chunks(base_addr, total_words, max_words)

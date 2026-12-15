@@ -11,7 +11,13 @@
 
 static void test_fast_r4_uart_isolation(void)
 {
-    TEST_CHECK(E528H_BOARD_UART0_RX_DMA == 0U);
+    TEST_CHECK(E528H_BOARD_SLE_RX_DMA == 1U);
+    TEST_CHECK(e528h_uart_sle_rx_dma_allowed(2000000U, true, false, true, false));
+    TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(2000000U, false, false, true, false));
+    TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(2000000U, true, true, true, false));
+    TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(2000000U, true, false, false, false));
+    TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(2000000U, true, false, true, true));
+    TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(921600U, true, false, true, false));
     TEST_CHECK(!e528h_uart_tx_dma_allowed(true, false));
     TEST_CHECK(!e528h_uart_tx_dma_allowed(false, true));
     TEST_CHECK(!e528h_uart_tx_dma_allowed(true, true));

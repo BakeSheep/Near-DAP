@@ -18,6 +18,12 @@ typedef enum {
     E528H_UART_RX_MODE_IRQ = 2,
 } e528h_uart_rx_mode_t;
 
+static inline bool e528h_uart_sle_rx_dma_allowed(uint32_t baud, bool requested, bool wired,
+                                                bool host, bool local_busy)
+{
+    return requested && !wired && host && !local_busy && baud == 2000000U;
+}
+
 static inline bool e528h_uart_tx_dma_allowed(bool wired_session, bool local_stream)
 {
     return !wired_session && !local_stream;

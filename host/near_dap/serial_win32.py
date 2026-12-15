@@ -24,6 +24,9 @@ if os.name == "nt":
     PURGE_TXCLEAR = 0x0004
     PURGE_RXCLEAR = 0x0008
     MAXDWORD = 0xFFFFFFFF
+    EV_RXCHAR = 1
+    WAIT_TIMEOUT = 258
+    RX_IDLE_MS = 20
     ERROR_IO_PENDING = 997
     ERROR_OPERATION_ABORTED = 995
     SETRTS = 3
@@ -115,6 +118,12 @@ if os.name == "nt":
     _k32.EscapeCommFunction.restype = wintypes.BOOL
     _k32.SetCommTimeouts.argtypes = [wintypes.HANDLE, ctypes.POINTER(COMMTIMEOUTS)]
     _k32.SetCommTimeouts.restype = wintypes.BOOL
+    _k32.SetCommMask.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.SetCommMask.restype = wintypes.BOOL
+    _k32.WaitCommEvent.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(OVERLAPPED)]
+    _k32.WaitCommEvent.restype = wintypes.BOOL
+    _k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    _k32.WaitForSingleObject.restype = wintypes.DWORD
     _k32.SetupComm.argtypes = [wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD]
     _k32.SetupComm.restype = wintypes.BOOL
     _k32.PurgeComm.argtypes = [wintypes.HANDLE, wintypes.DWORD]
@@ -162,6 +171,10 @@ class Win32SerialPort:
         self._rx_event: Optional[int] = None
         self._tx_event: Optional[int] = None
         self._rx_ov = OVERLAPPED() if os.name == "nt" else None
+        self._rx_mask = wintypes.DWORD() if os.name == "nt" else None
+        self._rx_count = wintypes.DWORD() if os.name == "nt" else None
+        self._waiting_rx = False
+        self._closing = False
         self._tx_ov = OVERLAPPED() if os.name == "nt" else None
         self._rx_buf = bytearray()
         self._read_buf = ctypes.create_string_buffer(16384)
@@ -223,16 +236,19 @@ class Win32SerialPort:
             _k32.SetupComm(handle, 65536, 32768)
             self._configure_dcb(handle, self.baudrate)
 
-            # Return immediately once any byte arrives; wake after 20 ms if idle.
+            # Avoid the CH341S64 first-byte timeout path. Wait on EV_RXCHAR only
+            # when an immediate bulk read finds the input queue empty.
             timeouts = COMMTIMEOUTS(
                 ReadIntervalTimeout=MAXDWORD,
-                ReadTotalTimeoutMultiplier=MAXDWORD,
-                ReadTotalTimeoutConstant=20,
+                ReadTotalTimeoutMultiplier=0,
+                ReadTotalTimeoutConstant=0,
                 WriteTotalTimeoutMultiplier=0,
                 WriteTotalTimeoutConstant=1000,
             )
             if not _k32.SetCommTimeouts(handle, ctypes.byref(timeouts)):
                 raise OSError(f"SetCommTimeouts failed (Win32 error {ctypes.get_last_error()})")
+            if not _k32.SetCommMask(handle, EV_RXCHAR):
+                raise OSError(f"SetCommMask failed (Win32 error {ctypes.get_last_error()})")
 
             if _winmm is not None and _winmm.timeBeginPeriod(1) == 0:
                 self._timer_1ms = True
@@ -244,8 +260,9 @@ class Win32SerialPort:
 
     def set_baudrate(self, baudrate: int) -> None:
         with self._write_lock, self._read_lock:
-            if self._handle is None:
+            if self._closing or self._handle is None:
                 raise OSError("Serial port is closed")
+            self._cancel_rx_wait()
             if baudrate != self.baudrate:
                 self._configure_dcb(self._handle, baudrate)
                 self.baudrate = baudrate
@@ -301,39 +318,88 @@ class Win32SerialPort:
                     raise OSError(f"WriteFile wrote 0 bytes on {self.port}")
                 offset += written.value
 
-    def read_some(self, max_bytes: int = 4096) -> bytes:
-        from ctypes import wintypes
+    def _reset_rx(self) -> None:
+        if not _k32.ResetEvent(self._rx_event):
+            raise ctypes.WinError(ctypes.get_last_error())
+        ov = self._rx_ov
+        ov.Internal = ov.InternalHigh = ov.Offset = ov.OffsetHigh = 0
+        ov.hEvent = self._rx_event
 
+    def _cancel_rx_wait(self) -> None:
+        # Called with the read lock. CancelIoEx alone doesn't release OVERLAPPED.
+        if self._waiting_rx:
+            ov = ctypes.byref(self._rx_ov)
+            _k32.CancelIoEx(self._handle, ov)
+            _k32.GetOverlappedResult(self._handle, ov, ctypes.byref(self._rx_count), True)
+            self._waiting_rx = False
+
+    def read_some(self, max_bytes: int = 4096) -> bytes:
         with self._read_lock:
             handle = self._handle
-            if handle is None or self._rx_event is None:
+            if handle is None or self._rx_event is None or max_bytes <= 0:
                 return b""
             n = min(max_bytes, len(self._read_buf))
-            bytes_read = wintypes.DWORD(0)
-            _k32.ResetEvent(self._rx_event)
-            ov = self._rx_ov
-            ov.Internal = 0
-            ov.InternalHigh = 0
-            ov.Offset = 0
-            ov.OffsetHigh = 0
-            ov.hEvent = self._rx_event
-            ok = _k32.ReadFile(handle, self._read_buf, n, ctypes.byref(bytes_read), ctypes.byref(ov))
-            if not ok:
-                err = ctypes.get_last_error()
-                if err == ERROR_IO_PENDING:
-                    ok2 = _k32.GetOverlappedResult(handle, ctypes.byref(ov), ctypes.byref(bytes_read), True)
-                    if not ok2:
-                        err2 = ctypes.get_last_error()
-                        if err2 == ERROR_OPERATION_ABORTED:
+            ov = ctypes.byref(self._rx_ov)
+            count = ctypes.byref(self._rx_count)
+            deadline = None
+            while not self._closing:
+                if self._waiting_rx:
+                    # An idle tick is for the parser. Keep the same native wait
+                    # alive across ticks and never reset its event while pending.
+                    if deadline is None:
+                        deadline = time.monotonic() + RX_IDLE_MS / 1000
+                    remaining = max(1, round((deadline - time.monotonic()) * 1000))
+                    status = _k32.WaitForSingleObject(self._rx_event, remaining)
+                    if status == WAIT_TIMEOUT:
+                        return b""
+                    if status != 0:
+                        raise ctypes.WinError(ctypes.get_last_error())
+                    ok = _k32.GetOverlappedResult(handle, ov, count, True)
+                    self._waiting_rx = False
+                    if not ok:
+                        err = ctypes.get_last_error()
+                        if err == ERROR_OPERATION_ABORTED:
                             return b""
-                        raise OSError(f"ReadFile(overlapped) failed on {self.port} (Win32 error {err2})")
-                elif err == ERROR_OPERATION_ABORTED:
+                        raise OSError(f"WaitCommEvent failed on {self.port} (Win32 error {err})")
+                    if self._closing or not self._rx_mask.value & EV_RXCHAR:
+                        return b""
+
+                self._reset_rx()
+                self._rx_count.value = 0
+                if not _k32.ReadFile(handle, self._read_buf, n, count, ov):
+                    err = ctypes.get_last_error()
+                    if err == ERROR_IO_PENDING:
+                        if _k32.GetOverlappedResult(handle, ov, count, True):
+                            err = 0
+                        else:
+                            err = ctypes.get_last_error()
+                    if err == ERROR_OPERATION_ABORTED:
+                        return b""
+                    if err:
+                        raise OSError(f"ReadFile failed on {self.port} (Win32 error {err})")
+                if self._rx_count.value:
+                    return self._read_buf[: self._rx_count.value]
+
+                # The mask stays armed between calls. An event for data already
+                # drained can complete immediately; retry within the same tick.
+                now = time.monotonic()
+                if deadline is None:
+                    deadline = now + RX_IDLE_MS / 1000
+                if self._closing or now >= deadline:
                     return b""
+                self._reset_rx()
+                self._rx_mask.value = 0
+                if _k32.WaitCommEvent(handle, ctypes.byref(self._rx_mask), ov):
+                    if not self._rx_mask.value & EV_RXCHAR:
+                        return b""
                 else:
-                    raise OSError(f"ReadFile failed on {self.port} (Win32 error {err})")
-            if bytes_read.value == 0:
-                return b""
-            return self._read_buf[: bytes_read.value]
+                    err = ctypes.get_last_error()
+                    if err == ERROR_OPERATION_ABORTED:
+                        return b""
+                    if err != ERROR_IO_PENDING:
+                        raise OSError(f"WaitCommEvent failed on {self.port} (Win32 error {err})")
+                    self._waiting_rx = True
+            return b""
 
     def readline(self, timeout_s: float) -> Optional[str]:
         if self._handle is None:
@@ -352,9 +418,11 @@ class Win32SerialPort:
                 self._rx_buf.extend(chunk)
 
     def close(self) -> None:
+        self._closing = True
         if self._handle is not None:
             _k32.CancelIoEx(self._handle, None)
         with self._write_lock, self._read_lock:
+            self._cancel_rx_wait()
             if self._timer_1ms and _winmm is not None:
                 try:
                     _winmm.timeEndPeriod(1)

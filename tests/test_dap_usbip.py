@@ -637,6 +637,7 @@ class TestNearDapUsbip(unittest.TestCase):
                 self.seen_seqs: list[int] = []
                 self.executed_seqs: list[int] = []
                 self.version = 1
+                self.features = 0
                 self.nonce: bytes | None = None
                 self.reply_cache: dict[int, bytes] = {}
                 self.drop_reply_once = False
@@ -667,6 +668,7 @@ class TestNearDapUsbip(unittest.TestCase):
                                 self.conn_interval, 1500)
                     + bytes.fromhex("E20000000001")
                     + bytes.fromhex("E20000000002")
+                    + (struct.pack("<12xH", self.features) if self.features else b"")
                 )
 
             def write(self, data: bytes) -> None:
@@ -704,7 +706,7 @@ class TestNearDapUsbip(unittest.TestCase):
                             self.reply_cache.clear()
                             self.nonce = payload
                         self.expected_seq = seq + 1
-                        self._push_rx(near_dap.encode_bin_frame(mtype, seq, payload))
+                        self._push_rx(near_dap.encode_bin_frame(mtype, seq, payload[:8]))
                     elif mtype == BIN_CMD_TRANSFER_ABORT:
                         self.abort_received.set()
                     elif mtype == near_dap.BIN_CMD_SET_INTV:
@@ -807,6 +809,22 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertEqual(len(set(gbn_vals)), 6)
         self.assertEqual(fast.executed_seqs, sorted(fast.executed_seqs))
         self.assertEqual(len(fast.executed_seqs), 6)
+        # Refill continuously past a gap. Recovery must stop at the window
+        # already in flight, without replaying an accepted transfer.
+        fast.executed_seqs.clear()
+        fast.seen_seqs.clear()
+        first_seq = fast_backend._next_seq
+        fast.inject_gbn_drop_seq = first_seq + 1
+        ops = []
+        values = []
+        for _ in range(96):
+            if len(ops) == 6:
+                values.append(struct.unpack_from("<I", ops.pop(0).result(), 3)[0])
+            ops.append(fast_backend.submit_async(b"\x05\x00\x01\x02"))
+        values.extend(struct.unpack_from("<I", op.result(), 3)[0] for op in ops)
+        self.assertEqual(fast.executed_seqs, list(range(first_seq, first_seq + 96)))
+        self.assertEqual(values, [0x10000000 + seq for seq in fast.executed_seqs])
+        self.assertLessEqual(len(fast.seen_seqs), 96 + fast_backend.packet_count)
         # Verify dynamic SLE connection interval command
         ok, st = fast_backend.set_conn_interval(0x08)
         self.assertTrue(ok)
@@ -826,6 +844,24 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertEqual(wired_fake.baud, 2000000)
         wired_backend.close()
         self.assertTrue(wired_fake.exited_bin)
+
+        for wireless, baud, features, expected_flags in (
+            (True, 2000000, 0x200, b"\x02"),
+            (True, 921600, 0x200, b""),
+            (True, 2000000, 0, b""),
+            (False, 2000000, 0x240, b"\x01"),
+        ):
+            relay = BinaryFakeSerial()
+            relay.version = 2
+            relay.features = features
+            backend = near_dap.SerialDapBackend(
+                "COM99", wireless=wireless, high_baud=baud, port_factory=lambda *_a, **_kw: relay
+            )
+            try:
+                self.assertIsNotNone(relay.nonce)
+                self.assertEqual((relay.nonce or b"")[8:], expected_flags)
+            finally:
+                backend.close()
 
         resumed = BinaryFakeSerial()
         resumed.version = 2

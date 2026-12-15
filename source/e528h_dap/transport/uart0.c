@@ -610,6 +610,18 @@ static void bin_uart_frame_err_cb(uint32_t *buffer, uint32_t length)
     }
 }
 
+static void release_uart0_rx_dma(uint8_t ch)
+{
+    /* V151 leaves LLI intact on disable and on single-block setup. Clear our
+     * ring before another owner (including UART TX) can reuse the channel. */
+    unsigned int irq = osal_irq_lock();
+    if (uapi_dma_end_transfer(ch) == ERRCODE_SUCC) {
+        dma_v151_regs_t *regs = (dma_v151_regs_t *)(uintptr_t)g_dma_base_addr;
+        regs->ch_config[ch].lli.d32 = 0U;
+    }
+    osal_irq_restore(irq);
+}
+
 static bool start_uart0_rx_dma(void)
 {
     if (!g_uart_dma_inited || !g_rx_poll_timer_ready) {
@@ -682,7 +694,7 @@ static bool start_uart0_rx_dma(void)
     dma_regs->ch_config[ch].cfg = ch_cfg;
 
     if (uapi_dma_start_transfer(ch) != ERRCODE_SUCC) {
-        (void)uapi_dma_end_transfer(ch);
+        release_uart0_rx_dma(ch);
         return false;
     }
     g_uart_rx_dma_ch = ch;
@@ -707,7 +719,7 @@ static void stop_uart0_rx_dma(void)
     }
     osal_irq_restore(irq);
     if (active && ch < B_DMA_CHANNEL_MAX_NUM) {
-        (void)uapi_dma_end_transfer(ch);
+        release_uart0_rx_dma(ch);
     }
 }
 #endif
@@ -899,8 +911,9 @@ bool e528h_uart0_should_fallback(uint64_t now_us)
     return fallback || g_tx_irq_fault;
 }
 
-bool e528h_uart0_enter_binary(uint32_t baudrate)
+static bool configure_binary_uart(uint32_t baudrate, bool sle_rx)
 {
+    (void)sle_rx;
     wait_uart0_tx_idle(50U);
 
     uart_pin_config_t pins = {
@@ -924,7 +937,7 @@ bool e528h_uart0_enter_binary(uint32_t baudrate)
         }
     }
     use_tx_dma = g_uart_dma_inited;
-    use_rx_dma = E528H_BOARD_UART0_RX_DMA && g_uart_dma_inited && g_rx_poll_timer_ready;
+    use_rx_dma = sle_rx && E528H_BOARD_SLE_RX_DMA && g_uart_dma_inited && g_rx_poll_timer_ready;
 #endif
     uart_extra_attr_t extra_attr = {
         .tx_dma_enable = use_tx_dma,
@@ -999,6 +1012,38 @@ bool e528h_uart0_enter_binary(uint32_t baudrate)
     g_uart0_bin_active = true;
     signal_tx_ready();
     return true;
+}
+
+bool e528h_uart0_enter_binary(uint32_t baudrate)
+{
+    return configure_binary_uart(baudrate, false);
+}
+
+/* Only called by the RX task after retiring the previous session, before
+ * acknowledging NEW_SESSION. Never reset the UART underneath a TX owner. */
+bool e528h_uart0_select_sle_rx(bool use_dma)
+{
+    if (use_dma == e528h_uart0_rx_dma_active()) {
+        return true;
+    }
+    (void)osal_mutex_lock(&g_tx_mutex);
+    unsigned int irq = osal_irq_lock();
+    bool idle = g_uart0_bin_active && !g_tx_busy && g_tx_ring_ctrl.tail == g_tx_ring_ctrl.head &&
+                g_stream_ring_ctrl.tail == g_stream_ring_ctrl.head && !g_stream_ring_ctrl.writing &&
+                !g_stream_tx_in_flight && !g_tx_irq_fault;
+    if (idle) {
+        g_uart0_bin_active = false;
+    }
+    osal_irq_restore(irq);
+    bool ok = false;
+    if (idle) {
+#if defined(CONFIG_UART_SUPPORT_DMA)
+        stop_uart0_rx_dma();
+#endif
+        ok = configure_binary_uart(g_uart0_baudrate, use_dma);
+    }
+    osal_mutex_unlock(&g_tx_mutex);
+    return ok;
 }
 
 void e528h_uart0_exit_to_at(void)
@@ -1370,7 +1415,7 @@ bool e528h_uart0_init(void)
         g_uart_tx_dma_sem_ready = true;
     }
 #endif
-    if (E528H_BOARD_UART0_RX_DMA && uapi_timer_create(TIMER_INDEX_1, &g_rx_poll_timer) == ERRCODE_SUCC) {
+    if (E528H_BOARD_SLE_RX_DMA && uapi_timer_create(TIMER_INDEX_1, &g_rx_poll_timer) == ERRCODE_SUCC) {
         g_rx_poll_timer_ready = true;
     }
     if (!g_tx_mutex_ready || !g_tx_ready_sem_ready) {
