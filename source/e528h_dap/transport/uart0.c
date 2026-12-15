@@ -1026,24 +1026,36 @@ bool e528h_uart0_select_sle_rx(bool use_dma)
     if (use_dma == e528h_uart0_rx_dma_active()) {
         return true;
     }
-    (void)osal_mutex_lock(&g_tx_mutex);
-    unsigned int irq = osal_irq_lock();
-    bool idle = g_uart0_bin_active && !g_tx_busy && g_tx_ring_ctrl.tail == g_tx_ring_ctrl.head &&
-                g_stream_ring_ctrl.tail == g_stream_ring_ctrl.head && !g_stream_ring_ctrl.writing &&
-                !g_stream_tx_in_flight && !g_tx_irq_fault;
-    if (idle) {
-        g_uart0_bin_active = false;
-    }
-    osal_irq_restore(irq);
-    bool ok = false;
-    if (idle) {
+    /* Wait outside the producer lock. Recheck atomically before disabling TX:
+     * a normal reply may have arrived while we acquired the mutex. */
+    uint64_t deadline = uapi_tcxo_get_us() + UART0_TX_DRAIN_TIMEOUT_US;
+    do {
+        if (e528h_uart_tx_drained(&g_tx_ring_ctrl, &g_stream_ring_ctrl, g_tx_busy, g_stream_tx_in_flight)) {
+            (void)osal_mutex_lock(&g_tx_mutex);
+            unsigned int irq = osal_irq_lock();
+            bool active = g_uart0_bin_active && !g_tx_irq_fault;
+            bool idle = active && e528h_uart_tx_drained(&g_tx_ring_ctrl, &g_stream_ring_ctrl, g_tx_busy,
+                                                       g_stream_tx_in_flight);
+            if (idle) {
+                g_uart0_bin_active = false;
+            }
+            osal_irq_restore(irq);
+            if (idle) {
 #if defined(CONFIG_UART_SUPPORT_DMA)
-        stop_uart0_rx_dma();
+                stop_uart0_rx_dma();
 #endif
-        ok = configure_binary_uart(g_uart0_baudrate, use_dma);
-    }
-    osal_mutex_unlock(&g_tx_mutex);
-    return ok;
+                bool ok = configure_binary_uart(g_uart0_baudrate, use_dma);
+                osal_mutex_unlock(&g_tx_mutex);
+                return ok;
+            }
+            osal_mutex_unlock(&g_tx_mutex);
+            if (!active) {
+                return false;
+            }
+        }
+        osal_msleep(1U);
+    } while (uapi_tcxo_get_us() < deadline);
+    return false;
 }
 
 void e528h_uart0_exit_to_at(void)

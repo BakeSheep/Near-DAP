@@ -209,5 +209,7 @@ e528h_bin_seq_result_t e528h_bin_pipeline_check_data_seq(e528h_bin_pipeline_t *p
                                                          bool *nack_expected_out, uint16_t *expected_seq_out);
 e528h_bin_seq_result_t e528h_bin_pipeline_check_ctrl_seq(const e528h_bin_pipeline_t *pipe, uint16_t seq,
                                                          bool allow_idle_forward_resync, bool any_inflight);
+e528h_bin_seq_result_t e528h_bin_pipeline_accept_ctrl_seq(e528h_bin_pipeline_t *pipe, uint8_t type,
+                                                          uint16_t seq, bool any_inflight);
 
 #endif

@@ -226,12 +226,7 @@ static bool accept_ctrl_seq(uint8_t type, uint16_t seq)
     uint64_t now = uapi_tcxo_get_us();
     (void)osal_mutex_lock(&g_bin_state_mutex);
     bool any_inflight = (g_wired_pending != 0U) || e528h_bin_pipeline_sle_has_active(&g_pipeline, now);
-    e528h_bin_seq_result_t res =
-        e528h_bin_pipeline_check_ctrl_seq(&g_pipeline, seq, true, any_inflight);
-    /* Successful retirement resets the pipeline. BUSY must allow a same-seq retry. */
-    if (res == E528H_BIN_SEQ_OK && type != E528H_BIN_CMD_EXIT_BIN && type != E528H_BIN_CMD_REBOOT) {
-        e528h_bin_pipeline_advance_seq(&g_pipeline, seq);
-    }
+    e528h_bin_seq_result_t res = e528h_bin_pipeline_accept_ctrl_seq(&g_pipeline, type, seq, any_inflight);
     osal_mutex_unlock(&g_bin_state_mutex);
     if (res != E528H_BIN_SEQ_OK) {
         e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
@@ -891,14 +886,15 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (!accept_ctrl_seq(type, seq)) {
                 return BIN_ACTION_CONTINUE;
             }
+            if (mode != 3U && mode != E528H_BOOT_HOST && !e528h_uart0_select_sle_rx(false)) {
+                e528h_uart0_send_frame(type, E528H_BIN_STATUS_BUSY, seq, NULL, 0U);
+                return BIN_ACTION_CONTINUE;
+            }
+            advance_seq_locked_wrapper(seq);
             bool ok = false;
             if (mode == 3U) {
                 ok = e528h_dap_sle_unpair_all();
             } else {
-                if (mode != E528H_BOOT_HOST && !e528h_uart0_select_sle_rx(false)) {
-                    e528h_uart0_send_frame(type, E528H_BIN_STATUS_BUSY, seq, NULL, 0U);
-                    return BIN_ACTION_CONTINUE;
-                }
                 if (g_bin_wired_session_paused) {
                     g_bin_wired_session_paused = false;
                     e528h_dap_sle_set_wired_session_busy(false);

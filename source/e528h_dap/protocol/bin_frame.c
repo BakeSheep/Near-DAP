@@ -602,3 +602,16 @@ e528h_bin_seq_result_t e528h_bin_pipeline_check_ctrl_seq(const e528h_bin_pipelin
     }
     return E528H_BIN_SEQ_MISMATCH;
 }
+
+e528h_bin_seq_result_t e528h_bin_pipeline_accept_ctrl_seq(e528h_bin_pipeline_t *pipe, uint8_t type,
+                                                          uint16_t seq, bool any_inflight)
+{
+    e528h_bin_seq_result_t res = e528h_bin_pipeline_check_ctrl_seq(pipe, seq, true, any_inflight);
+    /* Retirement resets the pipeline. SET_ROLE commits after the last
+     * possible BUSY return so the same sequence can be retried. */
+    if (res == E528H_BIN_SEQ_OK && type != E528H_BIN_CMD_EXIT_BIN && type != E528H_BIN_CMD_REBOOT &&
+        type != E528H_BIN_CMD_SET_ROLE) {
+        e528h_bin_pipeline_advance_seq(pipe, seq);
+    }
+    return res;
+}

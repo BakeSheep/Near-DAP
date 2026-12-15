@@ -62,6 +62,12 @@ typedef struct {
     volatile bool space_waiter;
 } e528h_uart_stream_ring_t;
 
+static inline bool e528h_uart_tx_drained(const e528h_uart_tx_ring_t *tx, const e528h_uart_stream_ring_t *stream,
+                                         bool busy, bool stream_in_flight)
+{
+    return !busy && tx->head == tx->tail && stream->head == stream->tail && !stream->writing && !stream_in_flight;
+}
+
 void e528h_uart_tx_tracker_init(e528h_uart_tx_tracker_t *tracker);
 uint32_t e528h_uart_tx_tracker_begin(e528h_uart_tx_tracker_t *tracker, uint8_t dma_channel);
 bool e528h_uart_tx_tracker_complete(e528h_uart_tx_tracker_t *tracker, uint32_t cookie, bool ok);

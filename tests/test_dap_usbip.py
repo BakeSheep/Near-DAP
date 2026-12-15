@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
 from unittest.mock import Mock, patch
 
 _HOST_DIR = str(pathlib.Path(__file__).resolve().parent.parent / "host")
@@ -26,6 +26,7 @@ if _HOST_DIR not in sys.path:
 
 import near_dap  # noqa: E402
 from near_dap import stream_benchmark  # noqa: E402
+from near_dap import constants as dap_constants  # noqa: E402
 from near_dap.backends import PipelinedOp  # noqa: E402
 from near_dap.constants import BIN_CMD_NEW_SESSION, BIN_CMD_TRANSFER_ABORT, ERR_ENOSPC  # noqa: E402
 from near_dap.usbip_server import UsbipSession  # noqa: E402
@@ -3149,6 +3150,92 @@ class TestNearDapUsbip(unittest.TestCase):
         finally:
             usbip.stop()
             t_usbip.join(timeout=2.0)
+
+    def test_binary_target_restarts_dma_session_after_switching_to_host(self) -> None:
+        serial = near_dap.SerialDapBackend
+        features = dap_constants.FW_FEAT_SLE_RX_DMA
+        target = dict(proto_ver=2, active_role="TARGET", packet_size=1024, pipelined=True,
+                      baudrate=2000000, features=features, local_mac="E21122334455")
+        sessions = []
+
+        def initial(command, payload, **_kwargs):
+            self.assertEqual(command, BIN_CMD_NEW_SESSION)
+            self.assertEqual(len(payload), 8)
+            sessions.append(payload)
+            return near_dap.BIN_STATUS_OK, payload
+
+        def active(command, payload=b"", **_kwargs):
+            if command == BIN_CMD_NEW_SESSION:
+                self.assertEqual(payload[8], dap_constants.BIN_SESSION_FLAG_SLE_RX_DMA)
+                sessions.append(payload)
+                if len(sessions) == 2:
+                    return near_dap.BIN_STATUS_BUSY, b""
+                return near_dap.BIN_STATUS_OK, payload[:8]
+            self.assertIn(command, (near_dap.BIN_CMD_SET_ROLE, near_dap.BIN_CMD_PING))
+            mask = features
+            if command == near_dap.BIN_CMD_PING:
+                mask |= dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE
+            status = (struct.pack("<BBHIBBBBBHH", 2, 0xC7, 1024, 2000000, 0, 1, 5, 2, 10, 12, 1500)
+                      + bytes(18) + struct.pack("<BBBBBbH", 0, 3, 0, 0, 0, -50, mask))
+            return near_dap.BIN_STATUS_OK, status
+
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(serial, "_probe_binary_init", return_value=target))
+            stack.enter_context(patch.object(serial, "_bin_command_sync_init", side_effect=initial))
+            stack.enter_context(patch.object(serial, "_bin_command_active", side_effect=active))
+            stack.enter_context(patch.object(serial, "_start_tx_thread"))
+            stack.enter_context(patch.object(serial, "_start_rx_thread"))
+            sleep = stack.enter_context(patch("near_dap.backends.time.sleep"))
+            backend = serial("COM99", wireless=True, high_baud=2000000, sle_interval=12, port_factory=Mock())
+            try:
+                self.assertEqual(len(sessions), 3)
+                self.assertNotEqual(sessions[0], sessions[1][:8])
+                self.assertEqual(sessions[1], sessions[2])
+                sleep.assert_called_with(0.05)
+                self.assertTrue(backend.last_status["features"] & dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE)
+            finally:
+                backend._binary_mode = False
+                backend.close()
+
+    def test_tcp_pipeline_negotiation_is_per_connection(self) -> None:
+        backend = near_dap.MockDapBackend("NEARDAP-TCP", packet_size=1024, packet_count=6)
+        backend.wireless = True
+        ready = dict(host_ready=True, pipelined=True, baudrate=2000000, tx_phy="4M",
+                     conn_interval=12, packet_size=1024, features=dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE)
+        backend.last_status = dict(ready, host_ready=False, conn_interval=0)
+        backend.query_status = Mock(return_value=ready)
+        bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, backend)
+        thread = threading.Thread(target=bridge.serve_forever, daemon=True)
+        thread.start()
+
+        def exchange(sock, data):
+            sock.sendall(struct.pack("<IHBB", near_dap.TCP_SIGNATURE, len(data), 1, 0) + data)
+            size = struct.unpack("<IHBB", near_dap.recv_exact(sock, 8))[1]
+            return near_dap.recv_exact(sock, size)
+
+        try:
+            for ack, limit in ((b"DAPP\x01", 3), (b"", 1), (b"DAPP\x02", 1)):
+                with socket.create_connection(("127.0.0.1", bridge.bound_port), timeout=2) as c:
+                    self.assertEqual(exchange(c, b"\x00\xfeDAPP\x01"), b"\x00\x01\x01")
+                    self.assertEqual(exchange(c, b"\x00\xff"), b"\x00\x02\x00\x04DAPP\x01")
+                    exchange(c, b"\x00\x09")
+                    exchange(c, b"\x00\xf0")
+                    self.assertEqual(exchange(c, b"\x00\xfe" + ack), bytes((0, 1, limit)))
+                    self.assertEqual(exchange(c, b"\x00\xfeDAPP\x01"), bytes((0, 1, limit)))
+                    exchange(c, b"\x00\xff")
+            self.assertEqual(backend.query_status.call_count, 3)
+            backend.last_status = ready
+            stale = [None, TimeoutError(), dict(ready, features=0), dict(ready, tx_phy="1M"),
+                     dict(ready, conn_interval=32)]
+            backend.query_status.side_effect = stale
+            for _ in stale:
+                with socket.create_connection(("127.0.0.1", bridge.bound_port), timeout=2) as c:
+                    self.assertEqual(exchange(c, b"\x00\xff"), b"\x00\x02\x00\x04")
+                    self.assertEqual(exchange(c, b"\x00\xfeDAPP\x01"), b"\x00\x01\x01")
+            self.assertEqual(backend.query_status.call_count, 3 + len(stale))
+        finally:
+            bridge.stop()
+            thread.join(timeout=2)
 
     def test_tcp_bridge_1024_byte_blocks_and_pipeline_cap(self) -> None:
         backend = near_dap.MockDapBackend("NEARDAP-1024TEST", packet_size=1024, packet_count=6)

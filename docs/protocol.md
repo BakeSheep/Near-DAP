@@ -47,7 +47,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
   - `0x01` `PING` — returns 53-byte status payload (29-byte v2 base + 6-byte pinned peer MAC + 8-byte v0.2 capability/RSSI block + 2-byte Wi-Fi state/RSSI + 8-byte build Git SHA; older 29/35/43-byte firmware remains compatible).
   - `0x02` `DAP_WIRED` — executes local SWD CMSIS-DAP command (up to 1024 B).
   - `0x03` `DAP_SLE` — executes SLE-forwarded CMSIS-DAP command (up to 1024 B, up to 6 in-flight).
-  - `0x04` `SET_ROLE` — `[mode (0=AUTO,1=HOST,2=TARGET,3=UNPAIR), persist]`.
+  - `0x04` `SET_ROLE` — `[mode (0=AUTO,1=HOST,2=TARGET,3=UNPAIR), persist]`. A BUSY response while leaving DMA mode does not consume the sequence. Retry with the same sequence after a short delay.
   - `0x05` `EXIT_BIN` — replies OK, drains TX, and restores UART0 to 115200 AT mode.
   - `0x06` `SET_PEER` — `[pinned (0/1), persist (0/1), optional 6-byte MAC]`.
   - `0x07` `SET_INTV` — `[interval_slots (u16le)]` in `0.125 ms` units (`2..0x0C80`).
@@ -56,6 +56,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
   - `0x0A` `STREAM_DATA` — asynchronous unidirectional stream batch pushed from WS63 to PC (payload `24..1452 B`, default `~1200 B`).
   - `0x0B` `STREAM_HOST_CTRL` — queries/resets Host WS63 SLE RX + UART TX stream counters (`op=0/2`) or toggles Host-only SLE sink benchmark mode (`op=1, sink_only=0/1`).
   - `0x0C` `NEW_SESSION` sends an 8-byte nonce plus an optional 9th `flags` byte and echoes the 8-byte nonce. A new nonce retires the previous session and clears its reply cache and in-flight requests. Retrying the same nonce acknowledges the same session.
+    - On reattach to a binary TARGET, establish a plain session, confirm `SET_ROLE(HOST)`, then request supported Host RX DMA with a **fresh** nonce. Only retries of the same session use the same nonce. Before changing RX mode the firmware waits up to 150 ms for regular and stream TX queues to drain. A timeout returns BUSY.
     - Bit 0 (`BIN_SESSION_FLAG_WIRED`) declares a USB-wired session and pauses the `TARGET` SLE radio until session exit or role switch.
     - Bit 1 (`BIN_SESSION_FLAG_SLE_RX_DMA`) requests UART RX DMA on a 2 Mbps SLE Host advertising feature bit 9. Wired mode takes precedence. Legacy sessions, local SWD activity and active Wi-Fi keep IRQ reception. Wait for the nonce echo before sending more data, then check feature bit 10 in a fresh PING to distinguish DMA from IRQ fallback. While DMA is active, wired DAP commands other than DAP_Info and wired stream control return BUSY. Start a new wired session before using local SWD.
   - `0x0D` `TRANSFER_ABORT` — sends a one-byte route (`0x02` wired or `0x03` SLE) with sequence `0`. The original transfer carries the result.
@@ -168,7 +169,9 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
   - `3` = Autonomous Stream Control Request (`Len <= 1024`, `Reserved = 0`)
   - `4` = Autonomous Stream Control Response (`Len <= 1024`, `Reserved = 0`)
   - `5` = Unsolicited Autonomous Stream Data Batch (`Len <= 1452`, byte 7 = `frame_seq & 0xFF`, `1452 + 8 = 1460 B` full TCP MSS)
-- **OpenOCD compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. The Wi-Fi firmware reports `DAP_Info(PacketCount) = 1` on TCP for OpenOCD `peek_socket` compatibility. The host `OpenOcdTcpBridge` uses the same default. For clients that support pipelining, pass `max_packet_count` to its constructor to increase the cap up to the backend's advertised depth.
+- **OpenOCD compatibility**: Standard OpenOCD clients only send `Type=1` and never receive `Type=5` frames. Wi-Fi firmware and unnegotiated host TCP connections report `DAP_Info(PacketCount) = 1`. An explicit `max_packet_count` on the Python bridge selects a fixed cap and disables negotiation.
+- **Optional SLE pipeline**: At the first PacketSize query on each eligible TCP connection the bridge checks live status with one PING. Missing or failed status keeps the connection at one request. A ready, pipelined 2 Mbps SLE host with 4M PHY, active RX DMA, 1024-byte packets and a 1.50 ms interval can append `44 41 50 50 01` to the `00 02 00 04` PacketSize reply. This padding is outside the DAP_Info byte count, inside the TCP length.
+- A new PacketSize query replaces the pending offer. Other commands can intervene. The next PacketCount query consumes it, whether or not the client appends the matching tag to `00 FE`. The bridge strips the echo before forwarding. A match enables up to three requests on this connection, subject to backend and device limits. Old OpenOCD ignores padding and receives one. Use a fixed cap of one for clients requiring exact-length replies. Never replay writes after a transport failure.
 - A `Type=1` request with payload `07` cancels the sending client's active DAP transfer. The response to the original transfer reports the completed count. The abort has no `Type=2` response. The host enables this behavior for the exact `DAP_Info(0x09)` strings `Near-DAP 2` and `Near-DAP 2 Fast-R4`. The TCP bridge continues to advertise `Near-DAP 2`.
 - The host retires the TCP connection when a stream control reply times out or carries the wrong subcommand. The same connection carries all bytes of a frame. The probe closes the connection when a send fails.
 - **Low-Latency Wi-Fi Firmware Optimizations & Resilience**:

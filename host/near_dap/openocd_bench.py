@@ -20,7 +20,7 @@ import time
 from typing import Iterator, Optional
 
 from .backends import DapBackend, SerialDapBackend
-from .constants import DEFAULT_SLE_INTERVAL
+from .constants import DEFAULT_SLE_INTERVAL, FW_FEAT_SLE_RX_DMA_ACTIVE
 from .elf_symbols import TargetProfile
 from .tcp_bridge import OpenOcdTcpBridge
 
@@ -278,7 +278,7 @@ def run_openocd_flash_case(
 
 @contextlib.contextmanager
 def _serve_local_tcp_bridge(backend: DapBackend) -> Iterator[tuple[str, int]]:
-    bridge = OpenOcdTcpBridge("127.0.0.1", 0, backend, verbose=False, max_packet_count=1)
+    bridge = OpenOcdTcpBridge("127.0.0.1", 0, backend, verbose=False)
     thread = threading.Thread(target=bridge.serve_forever, name="near-dap-bench-tcp", daemon=True)
     thread.start()
     try:
@@ -301,6 +301,8 @@ def run_serial_openocd_flash_matrix(
     cases: list[dict] = []
     if mode == "sle":
         profiles = [(4000, 0x0C, "4MHz_1.5ms"), (8000, 0x20, "8MHz_4.0ms")]
+        if ((backend.last_status or {}).get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE:
+            profiles.insert(1, (8000, 0x0C, "8MHz_1.5ms"))
         orig_intv = backend.last_status["conn_interval"] if backend.last_status else DEFAULT_SLE_INTERVAL
         try:
             for swd_khz, intv_slots, label in profiles:

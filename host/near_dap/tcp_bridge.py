@@ -17,6 +17,7 @@ from typing import Deque, Optional, Tuple
 from .backends import DapBackend, DapSession, PipelinedOp, _CompletedOp
 from .constants import (
     DAP_PRODUCT_FW_VERSION,
+    FW_FEAT_SLE_RX_DMA_ACTIVE,
     STREAM_START_RSP_SIZE,
     STREAM_STATS_RSP_SIZE,
     STREAM_STATUS_OK,
@@ -34,6 +35,30 @@ from .constants import (
     TCP_STREAM_DATA_TYPE,
 )
 from .protocol import recv_exact
+
+# Padded DAP_Info exchange. The counted bytes stay unchanged for legacy
+# clients. Only an explicit echo by this TCP connection opens its window.
+_PIPELINE_V1 = b"DAPP\x01"
+_PACKET_SIZE = b"\x00\xff"
+_PACKET_COUNT = b"\x00\xfe"
+
+
+def sle_pipeline_limit(backend: DapBackend) -> int:
+    query = getattr(backend, "query_status", None)
+    if not getattr(backend, "wireless", False) or not callable(query):
+        return 1
+    # A long-lived bridge can outlast multiple radio connections. A failed
+    # PING leaves last_status unchanged, so only trust this reply.
+    try:
+        status = query()
+    except (OSError, ValueError, RuntimeError):
+        return 1
+    if (status and status.get("host_ready") and status.get("pipelined") and status.get("tx_phy") == "4M"
+            and status.get("baudrate") == 2000000 and status.get("conn_interval") == 12
+            and status.get("packet_size") == 1024 and (status.get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE):
+        # Three and four tied on the H750. Keep one more slot in reserve.
+        return min(3, backend.packet_count)
+    return 1
 
 
 def _stream_error_rsp(subcmd: int, status: int = STREAM_STATUS_PARAM_ERR) -> bytes:
@@ -60,11 +85,11 @@ class OpenOcdTcpBridge:
         port: int,
         backend: DapBackend,
         verbose: bool = False,
-        max_packet_count: int = 1,
+        max_packet_count: Optional[int] = None,
     ) -> None:
         self.backend = backend
         self.verbose = verbose
-        self._max_packet_count = max(1, int(max_packet_count))
+        self._max_packet_count = None if max_packet_count is None else max(1, int(max_packet_count))
         self._state_cond = threading.Condition()
         self._client_state = "idle"  # "idle" | "active" | "closing"
         self._stop = threading.Event()
@@ -97,7 +122,8 @@ class OpenOcdTcpBridge:
         conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         max_len = self.backend.packet_size
         send_lock = threading.Lock()
-        out_q: "queue.Queue[Optional[Tuple[PipelinedOp, bool]]]" = queue.Queue(maxsize=2 * self.backend.packet_count)
+        out_q: "queue.Queue[Optional[Tuple[PipelinedOp, bytes]]]" = queue.Queue(maxsize=2 * self.backend.packet_count)
+        offer = None if self._max_packet_count is None else 1
         client_closed = threading.Event()
         target = DapSession(self.backend)
 
@@ -179,21 +205,31 @@ class OpenOcdTcpBridge:
                 stream_cond.notify_all()
 
         def writer_loop() -> None:
+            offered = 0
+            cap = self._max_packet_count or 1
             while True:
                 item = out_q.get()
                 try:
                     if item is None:
                         break
-                    op, is_pkt_count_query = item
+                    op, query = item
                     rsp = op.result()
                     if client_closed.is_set():
                         continue
-                    # Unpatched Windows OpenOCD's cmsis_dap_tcp backend breaks on non-blocking peek when
-                    # packet_count > 1; callers opt into pipelining via max_packet_count > 1 once patched.
-                    if is_pkt_count_query and len(rsp) >= 3 and rsp[:2] == b"\x00\x01":
-                        pkt_count_cap = max(1, min(self._max_packet_count, self.backend.packet_count))
-                        if rsp[2] > pkt_count_cap:
-                            rsp = bytes([0x00, 0x01, pkt_count_cap]) + rsp[3:]
+                    if query.startswith(_PACKET_SIZE):
+                        offered = 0
+                        if query == _PACKET_SIZE and offer and offer > 1 and rsp == b"\x00\x02\x00\x04":
+                            offered = offer
+                            rsp += _PIPELINE_V1
+                    elif query.startswith(_PACKET_COUNT):
+                        acknowledged = offered if query == _PACKET_COUNT + _PIPELINE_V1 else 0
+                        offered = 0
+                        if len(rsp) >= 3 and rsp[:2] == b"\x00\x01":
+                            if acknowledged and rsp[2]:
+                                cap = min(acknowledged, rsp[2])
+                            pkt_count_cap = max(1, min(cap, self.backend.packet_count))
+                            if rsp[2] > pkt_count_cap:
+                                rsp = bytes([0x00, 0x01, pkt_count_cap]) + rsp[3:]
                     send_tcp_frame(TCP_RSP_TYPE, rsp)
                 except Exception as exc:
                     if self.verbose:
@@ -300,13 +336,18 @@ class OpenOcdTcpBridge:
 
                 if stream_callback_attached and not stream_active:
                     detach_stream_callback()
-                is_pkt_count_query = len(req) >= 2 and req[0] == 0x00 and req[1] == 0xFE
+                query = req if req[0] == 0 else b""
+                # Avoid PINGs for port probes and clients without discovery.
+                if query == _PACKET_SIZE and offer is None:
+                    offer = sle_pipeline_limit(self.backend)
+                if req == _PACKET_COUNT + _PIPELINE_V1:
+                    req = _PACKET_COUNT
                 if req[:2] == b"\x00\x09":
                     op = _CompletedOp(bytes([0x00, len(DAP_PRODUCT_FW_VERSION)]) + DAP_PRODUCT_FW_VERSION)
                 else:
                     op = target.submit(req)
                 if req[0] != 0x07:  # DAP_TransferAbort has no response.
-                    out_q.put((op, is_pkt_count_query))
+                    out_q.put((op, query))
         except (OSError, EOFError):
             pass
         finally:

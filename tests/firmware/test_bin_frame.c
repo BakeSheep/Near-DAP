@@ -165,6 +165,16 @@ static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
     TEST_CHECK(e528h_bin_next_seq(0xFFFFU) == 1U);
     TEST_CHECK(e528h_bin_next_seq(1U) == 2U);
 
+    /* A busy RX transition does not cache a reply or advance SET_ROLE. */
+    e528h_bin_pipeline_advance_seq(&pipe, 6U);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_OK);
+    TEST_CHECK(pipe.expected_seq == 7U);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_OK);
+    e528h_bin_pipeline_advance_seq(&pipe, 7U);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_MISMATCH);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_PEER, 8U, false) == E528H_BIN_SEQ_OK);
+    TEST_CHECK(pipe.expected_seq == 9U);
+
     /* Arm expected_seq = 10. */
     e528h_bin_pipeline_advance_seq(&pipe, 9U);
     TEST_CHECK(pipe.seq_armed && pipe.expected_seq == 10U);

@@ -980,6 +980,28 @@ class SerialDapBackend(DapBackend):
             time.sleep(0.02)
         return None
 
+    def _new_binary_session(self, status: dict, *, active: bool = False) -> None:
+        # Each boundary needs a fresh nonce. Only retries of that boundary
+        # share it. Once the RX thread runs, it owns the UART reader.
+        command = self._bin_command_active if active else self._bin_command_sync_init
+        nonce = os.urandom(8)
+        features = status.get("features") or 0
+        payload = nonce
+        if not self.wireless and features & FW_FEAT_WIRED_SESSION_PAUSE:
+            payload += bytes([BIN_SESSION_FLAG_WIRED])
+        elif (self.wireless and status["active_role"] == "HOST" and features & FW_FEAT_SLE_RX_DMA
+              and status["baudrate"] == 2000000):
+            payload += bytes([BIN_SESSION_FLAG_SLE_RX_DMA])
+        for attempt in range(3):
+            res = command(BIN_CMD_NEW_SESSION, payload, timeout_s=1.5)
+            if res == (BIN_STATUS_OK, nonce):
+                return
+            if res is not None and res[0] == BIN_STATUS_PARAM_ERR and len(payload) > len(nonce):
+                payload = nonce
+            elif res is not None and res[0] == BIN_STATUS_BUSY and attempt < 2:
+                time.sleep(0.05)
+        raise OSError("Near-DAP did not acknowledge the new binary session")
+
     def _setup_session(self, link_wait_s: float) -> None:
         status_dict: Optional[dict] = None
 
@@ -1053,21 +1075,7 @@ class SerialDapBackend(DapBackend):
         if self._binary_mode and status_dict is not None:
             self._binary_version = status_dict["proto_ver"]
             if self._binary_version >= 2:
-                nonce = os.urandom(8)
-                features = status_dict.get("features") or 0
-                session_payload = nonce
-                if not self.wireless and features & FW_FEAT_WIRED_SESSION_PAUSE:
-                    session_payload += bytes([BIN_SESSION_FLAG_WIRED])
-                elif self.wireless and features & FW_FEAT_SLE_RX_DMA and status_dict["baudrate"] == 2000000:
-                    session_payload += bytes([BIN_SESSION_FLAG_SLE_RX_DMA])
-                for _ in range(3):
-                    res = self._bin_command_sync_init(BIN_CMD_NEW_SESSION, session_payload, timeout_s=1.5)
-                    if res == (BIN_STATUS_OK, nonce):
-                        break
-                    if res is not None and res[0] == BIN_STATUS_PARAM_ERR and len(session_payload) > len(nonce):
-                        session_payload = nonce
-                else:
-                    raise OSError("Near-DAP did not acknowledge the new binary session")
+                self._new_binary_session(status_dict)
                 # Discard any partial frame preceding the acknowledged session boundary.
                 self._bin_rx_buf.clear()
                 status_dict = self._probe_binary_init(timeout_s=0.25) or status_dict
@@ -1096,8 +1104,15 @@ class SerialDapBackend(DapBackend):
             if self.wireless and status_dict["active_role"] != "HOST":
                 print(f"[Near-DAP] Switching {self.port_name} to HOST role...")
                 res = self._bin_command_active(BIN_CMD_SET_ROLE, bytes([1, 0]), timeout_s=1.5)
-                if res is not None and len(res[1]) >= BIN_STATUS_PAYLOAD_SIZE:
-                    status_dict = parse_bin_status(res[1])
+                if res is None or res[0] != BIN_STATUS_OK or len(res[1]) < BIN_STATUS_PAYLOAD_SIZE:
+                    raise OSError("Near-DAP did not acknowledge the HOST role")
+                status_dict = parse_bin_status(res[1])
+                if status_dict["active_role"] != "HOST":
+                    raise OSError("Near-DAP did not switch to HOST")
+                if (self._binary_version >= 2 and status_dict["baudrate"] == 2000000
+                        and (status_dict.get("features") or 0) & FW_FEAT_SLE_RX_DMA):
+                    self._new_binary_session(status_dict, active=True)
+                    status_dict = self.query_status() or status_dict
 
             if self.wireless:
                 deadline = time.monotonic() + link_wait_s

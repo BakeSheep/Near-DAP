@@ -11,6 +11,16 @@
 
 static void test_fast_r4_uart_isolation(void)
 {
+    e528h_uart_tx_ring_t tx = { .head = 1U };
+    e528h_uart_stream_ring_t stream = { 0 };
+    TEST_CHECK(!e528h_uart_tx_drained(&tx, &stream, false, false));
+    tx.tail = tx.head;
+    TEST_CHECK(!e528h_uart_tx_drained(&tx, &stream, true, false));
+    TEST_CHECK(!e528h_uart_tx_drained(&tx, &stream, false, true));
+    stream.writing = true;
+    TEST_CHECK(!e528h_uart_tx_drained(&tx, &stream, false, false));
+    stream.writing = false;
+    TEST_CHECK(e528h_uart_tx_drained(&tx, &stream, false, false));
     TEST_CHECK(E528H_BOARD_SLE_RX_DMA == 1U);
     TEST_CHECK(e528h_uart_sle_rx_dma_allowed(2000000U, true, false, true, false));
     TEST_CHECK(!e528h_uart_sle_rx_dma_allowed(2000000U, false, false, true, false));
