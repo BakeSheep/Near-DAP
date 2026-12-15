@@ -41,7 +41,13 @@
 #define E528H_STREAM_MEM_OP_RSP_SIZE 12U
 #define E528H_STREAM_MEM_OP_READ 0U
 #define E528H_STREAM_MEM_OP_WRITE 1U
+#define E528H_STREAM_MEM_OP_EXPECT 2U
 #define E528H_STREAM_MEM_OP_TIMEOUT_MS 250U
+#define E528H_STREAM_MEM_BATCH_MAX_OPS 64U
+#define E528H_STREAM_MEM_BATCH_REQ_HDR_SIZE 4U
+#define E528H_STREAM_MEM_BATCH_ENTRY_SIZE 10U
+#define E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE 4U
+#define E528H_STREAM_MEM_BATCH_TIMEOUT_MS 350U
 
 #define E528H_STREAM_MIN_BATCH_BYTES 64U
 #define E528H_STREAM_DEFAULT_FLUSH_MS 20U
@@ -186,6 +192,25 @@ typedef struct {
     uint32_t value;
     bool ok;
 } e528h_stream_mem_op_t;
+
+typedef struct {
+    uint32_t addr;
+    uint32_t value;
+    uint8_t op;
+    uint8_t size;
+} e528h_stream_mem_batch_entry_t;
+
+typedef struct {
+    uint32_t op_id;
+    uint8_t count;
+    uint8_t ap_index;
+    uint8_t flags;
+    uint8_t status;
+    uint8_t completed_count;
+    uint8_t last_ack;
+    e528h_stream_mem_batch_entry_t ops[E528H_STREAM_MEM_BATCH_MAX_OPS];
+    uint32_t values[E528H_STREAM_MEM_BATCH_MAX_OPS];
+} e528h_stream_mem_batch_t;
 
 static inline uint8_t *e528h_stream_slot_payload(e528h_stream_tx_slot_t *slot)
 {

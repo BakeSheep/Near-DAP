@@ -54,6 +54,7 @@ e528h_stream_runtime_t g_stream_rt;
 
 static bool g_timer2_irq_registered;
 static uint32_t g_sample_vals[E528H_STREAM_MAX_VARS];
+static e528h_stream_mem_batch_t g_sampler_batch;
 static bool g_swd_tar_dirty;
 static uint32_t g_swd_last_csw;
 
@@ -532,6 +533,33 @@ swd_err:
     return false;
 }
 
+static inline uint32_t mask_mem_value(uint32_t value, uint8_t size)
+{
+    if (size == 1U) {
+        return value & 0xFFU;
+    }
+    if (size == 2U) {
+        return value & 0xFFFFU;
+    }
+    return value;
+}
+
+static bool swd_check_stickyerr(uint8_t *ack_out)
+{
+    uint32_t ctrl_stat = 0U;
+    uint8_t ack = swd_xfer_retry(SWD_REQ_DP_CTRL_RD, &ctrl_stat, true);
+    if (ack != DAP_TRANSFER_OK) {
+        *ack_out = ack;
+        return false;
+    }
+    if ((ctrl_stat & 0x20U) != 0U) {
+        *ack_out = DAP_TRANSFER_FAULT;
+        return false;
+    }
+    *ack_out = DAP_TRANSFER_OK;
+    return true;
+}
+
 static void service_inline_mem_op(void)
 {
     e528h_stream_mem_op_t op;
@@ -572,7 +600,8 @@ static void service_inline_mem_op(void)
         }
     }
     if (op.op == E528H_STREAM_MEM_OP_WRITE) {
-        uint32_t wval = op.value << shift;
+        uint32_t masked = mask_mem_value(op.value, op.size);
+        uint32_t wval = masked << shift;
         ack = swd_xfer_retry(SWD_REQ_AP_DRW_WR, &wval, true);
         if (ack != DAP_TRANSFER_OK) {
             goto done;
@@ -582,6 +611,10 @@ static void service_inline_mem_op(void)
         if (ack != DAP_TRANSFER_OK) {
             goto done;
         }
+        if (!swd_check_stickyerr(&ack)) {
+            goto done;
+        }
+        op.value = masked;
         ok = true;
     } else {
         ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL, true);
@@ -593,13 +626,10 @@ static void service_inline_mem_op(void)
         if (ack != DAP_TRANSFER_OK) {
             goto done;
         }
-        uint32_t val = raw >> shift;
-        if (op.size == 1U) {
-            val &= 0xFFU;
-        } else if (op.size == 2U) {
-            val &= 0xFFFFU;
+        if (!swd_check_stickyerr(&ack)) {
+            goto done;
         }
-        op.value = val;
+        op.value = mask_mem_value(raw >> shift, op.size);
         ok = true;
     }
 
@@ -627,6 +657,194 @@ done:
     osal_irq_restore(irq);
     if (notify) {
         osal_sem_up(&g_stream_rt.mem_op_done);
+    }
+}
+
+static void service_inline_mem_batch(void)
+{
+    e528h_stream_mem_batch_t *batch = &g_sampler_batch;
+    unsigned int irq = osal_irq_lock();
+    bool taken = e528h_stream_mem_batch_take(&g_stream_rt.mem_op, batch);
+    osal_irq_restore(irq);
+    if (!taken) {
+        return;
+    }
+
+    uint8_t ack = DAP_TRANSFER_OK;
+    bool switched_ap = (batch->ap_index != g_stream_rt.cfg.ap_index);
+    uint8_t i = 0U;
+    batch->status = STREAM_STATUS_SWD_FAIL;
+    batch->completed_count = 0U;
+    batch->last_ack = 0U;
+
+    if (switched_ap) {
+        uint32_t sel = ((uint32_t)batch->ap_index << 24U);
+        ack = swd_xfer_retry(SWD_REQ_DP_SELECT_WR, &sel, true);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        g_swd_last_csw = UINT32_MAX;
+    }
+
+    while (i < batch->count) {
+        if (!g_stream_rt.running) {
+            batch->status = STREAM_STATUS_BUSY;
+            ack = 0U;
+            goto done;
+        }
+        const e528h_stream_mem_batch_entry_t *entry = &batch->ops[i];
+        if (entry->op == E528H_STREAM_MEM_OP_READ) {
+            uint8_t run_len = 1U;
+            uint32_t page = entry->addr & ~0x3FFU;
+            while ((uint8_t)(i + run_len) < batch->count) {
+                const e528h_stream_mem_batch_entry_t *next = &batch->ops[i + run_len];
+                uint32_t expected_addr = entry->addr + (uint32_t)run_len * (uint32_t)entry->size;
+                if (next->op != E528H_STREAM_MEM_OP_READ || next->size != entry->size ||
+                    next->addr != expected_addr || (next->addr & ~0x3FFU) != page) {
+                    break;
+                }
+                run_len++;
+            }
+            uint32_t csw = (g_stream_rt.cfg.csw_base & ~0x3FU) |
+                           ((run_len > 1U) ? E528H_AP_CSW_ADDRINC_SINGLE : E528H_AP_CSW_ADDRINC_OFF) |
+                           e528h_stream_csw_size_code(entry->size);
+            if (csw != g_swd_last_csw) {
+                uint32_t csw_wr = csw;
+                ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw_wr, true);
+                if (ack != DAP_TRANSFER_OK) {
+                    goto done;
+                }
+                g_swd_last_csw = csw;
+            }
+            uint32_t addr = entry->addr;
+            ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            for (uint8_t j = 1U; j < run_len; j++) {
+                uint32_t raw = 0U;
+                ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, &raw, true);
+                if (ack != DAP_TRANSFER_OK) {
+                    goto done;
+                }
+                uint8_t idx = (uint8_t)(i + j - 1U);
+                uint32_t shift = (batch->ops[idx].addr & 3U) * 8U;
+                batch->values[idx] = mask_mem_value(raw >> shift, entry->size);
+                batch->completed_count = (uint8_t)(idx + 1U);
+            }
+            uint8_t last_idx = (uint8_t)(i + run_len - 1U);
+            uint32_t raw = 0U;
+            ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            if (!swd_check_stickyerr(&ack)) {
+                goto done;
+            }
+            uint32_t shift = (batch->ops[last_idx].addr & 3U) * 8U;
+            batch->values[last_idx] = mask_mem_value(raw >> shift, entry->size);
+            batch->completed_count = (uint8_t)(last_idx + 1U);
+            i = (uint8_t)(i + run_len);
+            continue;
+        }
+
+        uint32_t csw =
+            (g_stream_rt.cfg.csw_base & ~0x3FU) | E528H_AP_CSW_ADDRINC_OFF | e528h_stream_csw_size_code(entry->size);
+        if (csw != g_swd_last_csw) {
+            uint32_t csw_wr = csw;
+            ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw_wr, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            g_swd_last_csw = csw;
+        }
+        uint32_t addr = entry->addr;
+        ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr, true);
+        if (ack != DAP_TRANSFER_OK) {
+            goto done;
+        }
+        uint32_t shift = (entry->addr & 3U) * 8U;
+        if (entry->op == E528H_STREAM_MEM_OP_EXPECT) {
+            ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            uint32_t raw = 0U;
+            ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            if (!swd_check_stickyerr(&ack)) {
+                goto done;
+            }
+            uint32_t val = mask_mem_value(raw >> shift, entry->size);
+            batch->values[i] = val;
+            batch->completed_count = (uint8_t)(i + 1U);
+            if (val != mask_mem_value(entry->value, entry->size)) {
+                batch->status = STREAM_STATUS_VALUE_MISMATCH;
+                ack = DAP_TRANSFER_OK;
+                goto done;
+            }
+        } else {
+            uint32_t masked = mask_mem_value(entry->value, entry->size);
+            uint32_t wval = masked << shift;
+            ack = swd_xfer_retry(SWD_REQ_AP_DRW_WR, &wval, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            uint32_t dummy = 0U;
+            ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &dummy, true);
+            if (ack != DAP_TRANSFER_OK) {
+                goto done;
+            }
+            if (!swd_check_stickyerr(&ack)) {
+                goto done;
+            }
+            batch->values[i] = masked;
+            batch->completed_count = (uint8_t)(i + 1U);
+        }
+        i++;
+    }
+
+    batch->status = STREAM_STATUS_OK;
+    ack = DAP_TRANSFER_OK;
+
+done:
+    if (batch->status == STREAM_STATUS_SWD_FAIL) {
+        uint32_t abort_val = 0x1EU;
+        bool protocol_err = (ack != DAP_TRANSFER_OK && ack != DAP_TRANSFER_FAULT && ack != DAP_TRANSFER_WAIT);
+        if (protocol_err || swd_xfer_retry(SWD_REQ_DP_ABORT_WR, &abort_val, false) != DAP_TRANSFER_OK) {
+            swd_recover_protocol_error(false);
+            switched_ap = false;
+        }
+        g_swd_last_csw = UINT32_MAX;
+    }
+    if (switched_ap) {
+        uint32_t restore_sel = ((uint32_t)g_stream_rt.cfg.ap_index << 24U);
+        (void)swd_xfer_retry(SWD_REQ_DP_SELECT_WR, &restore_sel, false);
+        g_swd_last_csw = UINT32_MAX;
+    }
+    g_swd_tar_dirty = true;
+    batch->last_ack = ack;
+
+    irq = osal_irq_lock();
+    bool notify = e528h_stream_mem_batch_complete(&g_stream_rt.mem_op, batch);
+    osal_irq_restore(irq);
+    if (notify) {
+        osal_sem_up(&g_stream_rt.mem_op_done);
+    }
+}
+
+static void service_inline_mem_request(void)
+{
+    if (g_stream_rt.mem_op.is_batch) {
+        service_inline_mem_batch();
+    } else {
+        service_inline_mem_op();
     }
 }
 
@@ -829,7 +1047,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                         note_swd_flush_error(flush_ack);
                     }
                 }
-                service_inline_mem_op();
+                service_inline_mem_request();
                 poll_window_start_cyc = (uint32_t)rdcycle();
                 in_poll_cooldown = false;
             }

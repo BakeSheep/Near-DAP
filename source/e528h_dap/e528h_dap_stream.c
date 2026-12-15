@@ -22,6 +22,7 @@ static bool g_stream_ready;
 static uint16_t g_next_session_id;
 static uint32_t g_next_generation;
 static e528h_stream_cfg_t g_staged_cfg;
+static e528h_stream_mem_batch_t g_staged_batch;
 
 static uint16_t build_stats_rsp(uint8_t subcmd, uint8_t status, uint8_t rsp[DAP_PACKET_SIZE])
 {
@@ -242,7 +243,7 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     cfg->sample_rate_hz = sample_rate_hz;
     cfg->swd_clock_hz = swd_clock_hz;
     cfg->ap_index = ap_index;
-    cfg->csw_base = (csw_base == 0U) ? E528H_AP_CSW_DEFAULT_BASE : csw_base;
+    cfg->csw_base = ((csw_base & 0x3F000000U) == 0U) ? E528H_AP_CSW_DEFAULT_BASE : csw_base;
     cfg->max_batch_bytes = max_batch_bytes;
     cfg->max_flush_us = (uint32_t)max_flush_ms * 1000U;
     if (keepalive_ms != 0U && keepalive_ms < E528H_STREAM_KEEPALIVE_MIN_MS) {
@@ -474,6 +475,63 @@ static uint16_t handle_mem_op_locked(const uint8_t *req, uint16_t req_len,
     return E528H_STREAM_MEM_OP_RSP_SIZE;
 }
 
+static uint16_t build_mem_batch_err_rsp(uint8_t status, uint8_t rsp[DAP_PACKET_SIZE])
+{
+    rsp[0] = STREAM_SUBCMD_MEM_OP_BATCH;
+    rsp[1] = status;
+    rsp[2] = 0U;
+    rsp[3] = 0U;
+    return E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE;
+}
+
+static uint16_t handle_mem_batch_locked(const uint8_t *req, uint16_t req_len,
+                                        uint8_t rsp[DAP_PACKET_SIZE], e528h_dap_session_t session)
+{
+    e528h_stream_mem_batch_t *batch = &g_staged_batch;
+    if (!e528h_stream_mem_batch_parse_req(req, req_len, batch)) {
+        return build_mem_batch_err_rsp(STREAM_STATUS_PARAM_ERR, rsp);
+    }
+    if (!g_stream_rt.running || !g_stream_rt.session_active ||
+        !e528h_dap_same_session(g_stream_rt.cfg.transport, session)) {
+        return build_mem_batch_err_rsp(STREAM_STATUS_BUSY, rsp);
+    }
+    if ((g_stream_rt.cfg.flags & E528H_STREAM_FLAG_SYNTHETIC) != 0U) {
+        return build_mem_batch_err_rsp(STREAM_STATUS_PARAM_ERR, rsp);
+    }
+
+    while (osal_sem_down_timeout(&g_stream_rt.mem_op_done, 0U) == OSAL_SUCCESS) {
+    }
+    uint32_t op_id = 0U;
+    unsigned int irq = osal_irq_lock();
+    bool submitted = e528h_stream_mem_batch_submit(&g_stream_rt.mem_op, g_stream_rt.running, batch, &op_id);
+    if (submitted) {
+        g_stream_rt.last_keepalive_us = uapi_tcxo_get_us();
+    }
+    osal_irq_restore(irq);
+    if (!submitted) {
+        return build_mem_batch_err_rsp(STREAM_STATUS_BUSY, rsp);
+    }
+
+    osal_sem_up(&g_stream_rt.tick_sem);
+    (void)osal_sem_down_timeout(&g_stream_rt.mem_op_done, E528H_STREAM_MEM_BATCH_TIMEOUT_MS);
+
+    if (g_stream_rt.mem_op.state == E528H_MEM_OP_RUNNING) {
+        uint64_t wait_deadline = uapi_tcxo_get_us() + 50000ULL;
+        while (g_stream_rt.mem_op.state == E528H_MEM_OP_RUNNING && uapi_tcxo_get_us() < wait_deadline) {
+            osal_msleep(1U);
+        }
+    }
+
+    irq = osal_irq_lock();
+    bool finished = e528h_stream_mem_batch_collect(&g_stream_rt.mem_op, op_id, batch);
+    osal_irq_restore(irq);
+
+    if (!finished) {
+        return build_mem_batch_err_rsp(STREAM_STATUS_STOP_TIMEOUT, rsp);
+    }
+    return e528h_stream_mem_batch_encode_rsp(batch, rsp);
+}
+
 uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
                                       uint8_t rsp[DAP_PACKET_SIZE], e528h_dap_session_t session)
 {
@@ -492,6 +550,9 @@ uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
             rsp[0] = req[0];
             rsp[1] = STREAM_STATUS_UNAVAILABLE;
             return E528H_STREAM_MEM_OP_RSP_SIZE;
+        }
+        if (req[0] == STREAM_SUBCMD_MEM_OP_BATCH) {
+            return build_mem_batch_err_rsp(STREAM_STATUS_UNAVAILABLE, rsp);
         }
         return build_stats_rsp(req[0], STREAM_STATUS_UNAVAILABLE, rsp);
     }
@@ -519,6 +580,9 @@ uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
             break;
         case STREAM_SUBCMD_MEM_OP:
             rsp_len = handle_mem_op_locked(req, req_len, rsp, session);
+            break;
+        case STREAM_SUBCMD_MEM_OP_BATCH:
+            rsp_len = handle_mem_batch_locked(req, req_len, rsp, session);
             break;
         default:
             rsp[0] = req[0];

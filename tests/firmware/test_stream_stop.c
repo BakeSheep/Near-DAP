@@ -8,6 +8,7 @@
 #include <string.h>
 #include "DAP_config.h"
 #include "DAP.h"
+#include "e528h_dap_transport.h"
 #include "fake_clock.h"
 #include "fake_osal.h"
 #include "stream/tx.h"
@@ -230,6 +231,145 @@ static void test_fw_h11_mem_op_cancel_and_late_completion(void)
     TEST_CHECK(id5 == 5U && ctrl.state == E528H_MEM_OP_PENDING);
 }
 
+static void encode_batch_entry(uint8_t *dst, uint8_t op, uint8_t size, uint32_t addr, uint32_t value)
+{
+    dst[0] = op;
+    dst[1] = size;
+    e528h_stream_wr_u32_le(dst + 2U, addr);
+    e528h_stream_wr_u32_le(dst + 6U, value);
+}
+
+static void test_stream_mem_batch_parse_and_encode(void)
+{
+    uint8_t req[64];
+    (void)memset(req, 0, sizeof(req));
+    req[0] = STREAM_SUBCMD_MEM_OP_BATCH;
+    req[1] = 3U;
+    req[2] = 2U; /* ap_index */
+    req[3] = 0U; /* flags */
+    encode_batch_entry(req + 4U, E528H_STREAM_MEM_OP_EXPECT, 4U, 0x40020000U, 0x12345678U);
+    encode_batch_entry(req + 14U, E528H_STREAM_MEM_OP_WRITE, 2U, 0x40020004U, 0xABCDU);
+    encode_batch_entry(req + 24U, E528H_STREAM_MEM_OP_READ, 1U, 0x40020007U, 0U);
+
+    e528h_stream_mem_batch_t parsed;
+    TEST_CHECK(e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    TEST_CHECK(parsed.count == 3U && parsed.ap_index == 2U && parsed.flags == 0U);
+    TEST_CHECK(parsed.ops[0].op == E528H_STREAM_MEM_OP_EXPECT && parsed.ops[0].size == 4U &&
+               parsed.ops[0].addr == 0x40020000U && parsed.ops[0].value == 0x12345678U);
+    TEST_CHECK(parsed.ops[1].op == E528H_STREAM_MEM_OP_WRITE && parsed.ops[1].size == 2U &&
+               parsed.ops[1].addr == 0x40020004U && parsed.ops[1].value == 0xABCDU);
+    TEST_CHECK(parsed.ops[2].op == E528H_STREAM_MEM_OP_READ && parsed.ops[2].size == 1U &&
+               parsed.ops[2].addr == 0x40020007U);
+
+    /* Reject truncated payload, zero/overflow count, nonzero flags, bad op, bad size, misaligned addresses. */
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 33U, &parsed));
+    req[1] = 0U;
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[1] = E528H_STREAM_MEM_BATCH_MAX_OPS + 1U;
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[1] = 3U;
+    req[3] = 1U;
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[3] = 0U;
+    req[4] = 3U; /* invalid op */
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[4] = E528H_STREAM_MEM_OP_READ;
+    req[5] = 3U; /* invalid size */
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[5] = 4U;
+    e528h_stream_wr_u32_le(req + 6U, 0x40020002U); /* misaligned u32 */
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+    req[5] = 2U;
+    e528h_stream_wr_u32_le(req + 6U, 0x40020001U); /* misaligned u16 */
+    TEST_CHECK(!e528h_stream_mem_batch_parse_req(req, 34U, &parsed));
+
+    /* Response encoding preserves status, completed_count, last_ack, and values. */
+    e528h_stream_mem_batch_t res;
+    (void)memset(&res, 0, sizeof(res));
+    res.status = STREAM_STATUS_VALUE_MISMATCH;
+    res.completed_count = 2U;
+    res.last_ack = DAP_TRANSFER_OK;
+    res.values[0] = 0x11223344U;
+    res.values[1] = 0x55667788U;
+    uint8_t rsp[DAP_PACKET_SIZE];
+    uint16_t rsp_len = e528h_stream_mem_batch_encode_rsp(&res, rsp);
+    TEST_CHECK(rsp_len == 12U);
+    TEST_CHECK(rsp[0] == STREAM_SUBCMD_MEM_OP_BATCH);
+    TEST_CHECK(rsp[1] == STREAM_STATUS_VALUE_MISMATCH);
+    TEST_CHECK(rsp[2] == 2U);
+    TEST_CHECK(rsp[3] == DAP_TRANSFER_OK);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 4U) == 0x11223344U);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 8U) == 0x55667788U);
+}
+
+static void test_stream_mem_batch_state_machine_and_fw_h11(void)
+{
+    e528h_stream_mem_op_ctrl_t ctrl;
+    e528h_stream_mem_op_init(&ctrl);
+
+    e528h_stream_mem_batch_t req;
+    (void)memset(&req, 0, sizeof(req));
+    req.count = 2U;
+    req.ap_index = 0U;
+    req.ops[0] = (e528h_stream_mem_batch_entry_t){
+        .addr = 0x40020000U, .value = 0U, .op = E528H_STREAM_MEM_OP_READ, .size = 4U
+    };
+    req.ops[1] = (e528h_stream_mem_batch_entry_t){
+        .addr = 0x40020014U, .value = 0xA5U, .op = E528H_STREAM_MEM_OP_WRITE, .size = 4U
+    };
+
+    /* 1) Normal batch round-trip; single-op take/collect must reject while batch is active. */
+    uint32_t id1 = 0U;
+    TEST_CHECK(e528h_stream_mem_batch_submit(&ctrl, true, &req, &id1));
+    TEST_CHECK(id1 == 1U && ctrl.is_batch && ctrl.state == E528H_MEM_OP_PENDING);
+    e528h_stream_mem_op_t single_dummy;
+    TEST_CHECK(!e528h_stream_mem_op_take(&ctrl, &single_dummy));
+
+    e528h_stream_mem_batch_t taken;
+    TEST_CHECK(e528h_stream_mem_batch_take(&ctrl, &taken));
+    TEST_CHECK(taken.op_id == id1 && taken.count == 2U && ctrl.state == E528H_MEM_OP_RUNNING);
+    taken.status = STREAM_STATUS_OK;
+    taken.completed_count = 2U;
+    taken.last_ack = DAP_TRANSFER_OK;
+    taken.values[0] = 0x01020304U;
+    taken.values[1] = 0x000000A5U;
+    TEST_CHECK(e528h_stream_mem_batch_complete(&ctrl, &taken));
+    TEST_CHECK(ctrl.state == E528H_MEM_OP_DONE);
+    TEST_CHECK(!e528h_stream_mem_op_collect(&ctrl, id1, &single_dummy));
+
+    e528h_stream_mem_batch_t res;
+    TEST_CHECK(e528h_stream_mem_batch_collect(&ctrl, id1, &res));
+    TEST_CHECK(res.status == STREAM_STATUS_OK && res.completed_count == 2U);
+    TEST_CHECK(res.values[0] == 0x01020304U && res.values[1] == 0x000000A5U);
+    TEST_CHECK(!ctrl.is_batch && ctrl.state == E528H_MEM_OP_IDLE);
+
+    /* 2) Sampler stops while batch PENDING -> cancel_pending reports BUSY and 0 completed. */
+    uint32_t id2 = 0U;
+    TEST_CHECK(e528h_stream_mem_batch_submit(&ctrl, true, &req, &id2));
+    TEST_CHECK(e528h_stream_mem_op_cancel_pending(&ctrl));
+    TEST_CHECK(e528h_stream_mem_batch_collect(&ctrl, id2, &res));
+    TEST_CHECK(res.status == STREAM_STATUS_BUSY && res.completed_count == 0U && ctrl.state == E528H_MEM_OP_IDLE);
+
+    /* 3) FW-H11: Caller times out while batch RUNNING; late complete clears IDLE so next single op works. */
+    uint32_t id3 = 0U;
+    TEST_CHECK(e528h_stream_mem_batch_submit(&ctrl, true, &req, &id3));
+    TEST_CHECK(e528h_stream_mem_batch_take(&ctrl, &taken));
+    TEST_CHECK(!e528h_stream_mem_batch_collect(&ctrl, id3, &res));
+    TEST_CHECK(ctrl.state == E528H_MEM_OP_RUNNING);
+    taken.status = STREAM_STATUS_OK;
+    taken.completed_count = 2U;
+    TEST_CHECK(!e528h_stream_mem_batch_complete(&ctrl, &taken));
+    TEST_CHECK(!ctrl.is_batch && ctrl.state == E528H_MEM_OP_IDLE);
+
+    e528h_stream_mem_op_t single_req = {
+        .op_id = 0U, .op = E528H_STREAM_MEM_OP_READ, .size = 4U, .ap_index = 0U,
+        .ack = 0U, .addr = 0x20000000U, .value = 0U, .ok = false
+    };
+    uint32_t id4 = 0U;
+    TEST_CHECK(e528h_stream_mem_op_submit(&ctrl, true, &single_req, &id4));
+    TEST_CHECK(id4 == 4U && !ctrl.is_batch && ctrl.state == E528H_MEM_OP_PENDING);
+}
+
 static void test_fw_h9_and_fw_m16_dap_clock_and_wait_yield(void)
 {
     DAP_Setup();
@@ -300,6 +440,8 @@ int main(void)
     test_finish_conditions_and_keep_connected();
     test_fw_m22_keepalive_timeout();
     test_fw_h11_mem_op_cancel_and_late_completion();
+    test_stream_mem_batch_parse_and_encode();
+    test_stream_mem_batch_state_machine_and_fw_h11();
     test_fw_h9_and_fw_m16_dap_clock_and_wait_yield();
     (void)printf("test_stream_stop: PASS\n");
     return 0;

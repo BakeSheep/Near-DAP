@@ -10,6 +10,14 @@
 
 #include "stream/tx.h"
 #include <string.h>
+#include "e528h_dap_transport.h"
+
+_Static_assert(E528H_STREAM_MEM_BATCH_REQ_HDR_SIZE +
+                   E528H_STREAM_MEM_BATCH_MAX_OPS * E528H_STREAM_MEM_BATCH_ENTRY_SIZE <=
+               DAP_PACKET_SIZE,
+               "Stream memory batch request must fit in DAP_PACKET_SIZE");
+_Static_assert(E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE + E528H_STREAM_MEM_BATCH_MAX_OPS * 4U <= DAP_PACKET_SIZE,
+               "Stream memory batch response must fit in DAP_PACKET_SIZE");
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -196,6 +204,7 @@ bool e528h_stream_mem_op_submit(e528h_stream_mem_op_ctrl_t *ctrl, bool stream_ru
         ++ctrl->next_op_id;
     }
     uint32_t id = ctrl->next_op_id;
+    ctrl->is_batch = false;
     ctrl->op = *req;
     ctrl->op.op_id = id;
     ctrl->op.ack = 0U;
@@ -211,7 +220,7 @@ bool e528h_stream_mem_op_submit(e528h_stream_mem_op_ctrl_t *ctrl, bool stream_ru
 
 bool e528h_stream_mem_op_take(e528h_stream_mem_op_ctrl_t *ctrl, e528h_stream_mem_op_t *op_out)
 {
-    if (ctrl == NULL || ctrl->state != E528H_MEM_OP_PENDING) {
+    if (ctrl == NULL || ctrl->state != E528H_MEM_OP_PENDING || ctrl->is_batch) {
         return false;
     }
     ctrl->state = E528H_MEM_OP_RUNNING;
@@ -223,7 +232,7 @@ bool e528h_stream_mem_op_take(e528h_stream_mem_op_ctrl_t *ctrl, e528h_stream_mem
 
 bool e528h_stream_mem_op_complete(e528h_stream_mem_op_ctrl_t *ctrl, const e528h_stream_mem_op_t *completed)
 {
-    if (ctrl == NULL || completed == NULL || ctrl->state != E528H_MEM_OP_RUNNING ||
+    if (ctrl == NULL || completed == NULL || ctrl->is_batch || ctrl->state != E528H_MEM_OP_RUNNING ||
         completed->op_id == 0U || completed->op_id != ctrl->active_op_id) {
         return false;
     }
@@ -244,15 +253,21 @@ bool e528h_stream_mem_op_cancel_pending(e528h_stream_mem_op_ctrl_t *ctrl)
     if (ctrl == NULL || ctrl->state != E528H_MEM_OP_PENDING) {
         return false;
     }
-    ctrl->op.ok = false;
-    ctrl->op.ack = 0U;
+    if (ctrl->is_batch) {
+        ctrl->batch.status = STREAM_STATUS_BUSY;
+        ctrl->batch.completed_count = 0U;
+        ctrl->batch.last_ack = 0U;
+    } else {
+        ctrl->op.ok = false;
+        ctrl->op.ack = 0U;
+    }
     ctrl->state = E528H_MEM_OP_DONE;
     return true;
 }
 
 bool e528h_stream_mem_op_collect(e528h_stream_mem_op_ctrl_t *ctrl, uint32_t op_id, e528h_stream_mem_op_t *res_out)
 {
-    if (ctrl == NULL || op_id == 0U || ctrl->active_op_id != op_id) {
+    if (ctrl == NULL || op_id == 0U || ctrl->is_batch || ctrl->active_op_id != op_id) {
         return false;
     }
     if (ctrl->state == E528H_MEM_OP_PENDING) {
@@ -272,6 +287,195 @@ bool e528h_stream_mem_op_collect(e528h_stream_mem_op_ctrl_t *ctrl, uint32_t op_i
     }
     if (ctrl->state == E528H_MEM_OP_RUNNING) {
         /* Mark timed out so late sampler completion auto-clears back to IDLE instead of wedging DONE (FW-H11). */
+        ctrl->timed_out_op_id = op_id;
+    }
+    return false;
+}
+
+bool e528h_stream_mem_batch_parse_req(const uint8_t *req, uint16_t req_len, e528h_stream_mem_batch_t *out)
+{
+    if (req == NULL || out == NULL || req_len < E528H_STREAM_MEM_BATCH_REQ_HDR_SIZE ||
+        req[0] != STREAM_SUBCMD_MEM_OP_BATCH) {
+        return false;
+    }
+    uint8_t count = req[1];
+    uint8_t ap_index = req[2];
+    uint8_t flags = req[3];
+    if (count == 0U || count > E528H_STREAM_MEM_BATCH_MAX_OPS || flags != 0U) {
+        return false;
+    }
+    uint16_t expected_len =
+        (uint16_t)(E528H_STREAM_MEM_BATCH_REQ_HDR_SIZE + (uint16_t)count * E528H_STREAM_MEM_BATCH_ENTRY_SIZE);
+    if (req_len < expected_len) {
+        return false;
+    }
+    out->op_id = 0U;
+    out->count = count;
+    out->ap_index = ap_index;
+    out->flags = flags;
+    out->status = STREAM_STATUS_BUSY;
+    out->completed_count = 0U;
+    out->last_ack = 0U;
+    for (uint8_t i = 0U; i < count; i++) {
+        const uint8_t *ep =
+            req + E528H_STREAM_MEM_BATCH_REQ_HDR_SIZE + (size_t)i * E528H_STREAM_MEM_BATCH_ENTRY_SIZE;
+        uint8_t op = ep[0];
+        uint8_t size = ep[1];
+        uint32_t addr = e528h_stream_rd_u32_le(ep + 2U);
+        uint32_t value = e528h_stream_rd_u32_le(ep + 6U);
+        if ((op != E528H_STREAM_MEM_OP_READ && op != E528H_STREAM_MEM_OP_WRITE &&
+             op != E528H_STREAM_MEM_OP_EXPECT) ||
+            (size != 1U && size != 2U && size != 4U) ||
+            (size == 2U && (addr & 1U) != 0U) ||
+            (size == 4U && (addr & 3U) != 0U)) {
+            return false;
+        }
+        out->ops[i].op = op;
+        out->ops[i].size = size;
+        out->ops[i].addr = addr;
+        out->ops[i].value = value;
+    }
+    return true;
+}
+
+uint16_t e528h_stream_mem_batch_encode_rsp(const e528h_stream_mem_batch_t *res, uint8_t rsp[DAP_PACKET_SIZE])
+{
+    if (rsp == NULL) {
+        return 0U;
+    }
+    if (res == NULL) {
+        rsp[0] = STREAM_SUBCMD_MEM_OP_BATCH;
+        rsp[1] = STREAM_STATUS_PARAM_ERR;
+        rsp[2] = 0U;
+        rsp[3] = 0U;
+        return E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE;
+    }
+    uint8_t completed = res->completed_count;
+    if (completed > E528H_STREAM_MEM_BATCH_MAX_OPS) {
+        completed = E528H_STREAM_MEM_BATCH_MAX_OPS;
+    }
+    rsp[0] = STREAM_SUBCMD_MEM_OP_BATCH;
+    rsp[1] = res->status;
+    rsp[2] = completed;
+    rsp[3] = res->last_ack;
+    for (uint8_t i = 0U; i < completed; i++) {
+        e528h_stream_wr_u32_le(rsp + E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE + (size_t)i * 4U, res->values[i]);
+    }
+    return (uint16_t)(E528H_STREAM_MEM_BATCH_RSP_HDR_SIZE + (uint16_t)completed * 4U);
+}
+
+bool e528h_stream_mem_batch_submit(e528h_stream_mem_op_ctrl_t *ctrl, bool stream_running,
+                                   const e528h_stream_mem_batch_t *req, uint32_t *op_id_out)
+{
+    if (ctrl == NULL || req == NULL || !stream_running || ctrl->state != E528H_MEM_OP_IDLE ||
+        req->count == 0U || req->count > E528H_STREAM_MEM_BATCH_MAX_OPS) {
+        return false;
+    }
+    if (++ctrl->next_op_id == 0U) {
+        ++ctrl->next_op_id;
+    }
+    uint32_t id = ctrl->next_op_id;
+    ctrl->is_batch = true;
+    ctrl->batch.op_id = id;
+    ctrl->batch.count = req->count;
+    ctrl->batch.ap_index = req->ap_index;
+    ctrl->batch.flags = req->flags;
+    ctrl->batch.status = STREAM_STATUS_BUSY;
+    ctrl->batch.completed_count = 0U;
+    ctrl->batch.last_ack = 0U;
+    (void)memcpy(ctrl->batch.ops, req->ops, (size_t)req->count * sizeof(req->ops[0]));
+    ctrl->active_op_id = id;
+    ctrl->timed_out_op_id = 0U;
+    ctrl->state = E528H_MEM_OP_PENDING;
+    if (op_id_out != NULL) {
+        *op_id_out = id;
+    }
+    return true;
+}
+
+bool e528h_stream_mem_batch_take(e528h_stream_mem_op_ctrl_t *ctrl, e528h_stream_mem_batch_t *batch_out)
+{
+    if (ctrl == NULL || ctrl->state != E528H_MEM_OP_PENDING || !ctrl->is_batch) {
+        return false;
+    }
+    ctrl->state = E528H_MEM_OP_RUNNING;
+    if (batch_out != NULL) {
+        batch_out->op_id = ctrl->batch.op_id;
+        batch_out->count = ctrl->batch.count;
+        batch_out->ap_index = ctrl->batch.ap_index;
+        batch_out->flags = ctrl->batch.flags;
+        batch_out->status = ctrl->batch.status;
+        batch_out->completed_count = 0U;
+        batch_out->last_ack = 0U;
+        (void)memcpy(batch_out->ops, ctrl->batch.ops, (size_t)ctrl->batch.count * sizeof(ctrl->batch.ops[0]));
+    }
+    return true;
+}
+
+bool e528h_stream_mem_batch_complete(e528h_stream_mem_op_ctrl_t *ctrl, const e528h_stream_mem_batch_t *completed)
+{
+    if (ctrl == NULL || completed == NULL || !ctrl->is_batch || ctrl->state != E528H_MEM_OP_RUNNING ||
+        completed->op_id == 0U || completed->op_id != ctrl->active_op_id) {
+        return false;
+    }
+    if (ctrl->timed_out_op_id == completed->op_id) {
+        ctrl->is_batch = false;
+        ctrl->active_op_id = 0U;
+        ctrl->timed_out_op_id = 0U;
+        ctrl->state = E528H_MEM_OP_IDLE;
+        return false;
+    }
+    uint8_t n = completed->completed_count;
+    if (n > ctrl->batch.count) {
+        n = ctrl->batch.count;
+    }
+    ctrl->batch.status = completed->status;
+    ctrl->batch.completed_count = n;
+    ctrl->batch.last_ack = completed->last_ack;
+    if (n > 0U) {
+        (void)memcpy(ctrl->batch.values, completed->values, (size_t)n * sizeof(completed->values[0]));
+    }
+    ctrl->state = E528H_MEM_OP_DONE;
+    return true;
+}
+
+bool e528h_stream_mem_batch_collect(e528h_stream_mem_op_ctrl_t *ctrl, uint32_t op_id,
+                                    e528h_stream_mem_batch_t *res_out)
+{
+    if (ctrl == NULL || op_id == 0U || !ctrl->is_batch || ctrl->active_op_id != op_id) {
+        return false;
+    }
+    if (ctrl->state == E528H_MEM_OP_PENDING) {
+        ctrl->is_batch = false;
+        ctrl->active_op_id = 0U;
+        ctrl->timed_out_op_id = 0U;
+        ctrl->state = E528H_MEM_OP_IDLE;
+        return false;
+    }
+    if (ctrl->state == E528H_MEM_OP_DONE) {
+        if (res_out != NULL) {
+            uint8_t n = ctrl->batch.completed_count;
+            if (n > E528H_STREAM_MEM_BATCH_MAX_OPS) {
+                n = E528H_STREAM_MEM_BATCH_MAX_OPS;
+            }
+            res_out->op_id = ctrl->batch.op_id;
+            res_out->count = ctrl->batch.count;
+            res_out->ap_index = ctrl->batch.ap_index;
+            res_out->flags = ctrl->batch.flags;
+            res_out->status = ctrl->batch.status;
+            res_out->completed_count = n;
+            res_out->last_ack = ctrl->batch.last_ack;
+            if (n > 0U) {
+                (void)memcpy(res_out->values, ctrl->batch.values, (size_t)n * sizeof(ctrl->batch.values[0]));
+            }
+        }
+        ctrl->is_batch = false;
+        ctrl->active_op_id = 0U;
+        ctrl->timed_out_op_id = 0U;
+        ctrl->state = E528H_MEM_OP_IDLE;
+        return true;
+    }
+    if (ctrl->state == E528H_MEM_OP_RUNNING) {
         ctrl->timed_out_op_id = op_id;
     }
     return false;

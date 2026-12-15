@@ -25,10 +25,12 @@ typedef struct {
 
 typedef struct {
     volatile e528h_stream_mem_op_state_t state;
+    bool is_batch;
     uint32_t next_op_id;
     uint32_t active_op_id;
     uint32_t timed_out_op_id;
     e528h_stream_mem_op_t op;
+    e528h_stream_mem_batch_t batch;
 } e528h_stream_mem_op_ctrl_t;
 
 typedef struct {
@@ -79,6 +81,15 @@ bool e528h_stream_mem_op_take(e528h_stream_mem_op_ctrl_t *ctrl, e528h_stream_mem
 bool e528h_stream_mem_op_complete(e528h_stream_mem_op_ctrl_t *ctrl, const e528h_stream_mem_op_t *completed);
 bool e528h_stream_mem_op_cancel_pending(e528h_stream_mem_op_ctrl_t *ctrl);
 bool e528h_stream_mem_op_collect(e528h_stream_mem_op_ctrl_t *ctrl, uint32_t op_id, e528h_stream_mem_op_t *res_out);
+
+bool e528h_stream_mem_batch_parse_req(const uint8_t *req, uint16_t req_len, e528h_stream_mem_batch_t *out);
+uint16_t e528h_stream_mem_batch_encode_rsp(const e528h_stream_mem_batch_t *res, uint8_t rsp[DAP_PACKET_SIZE]);
+bool e528h_stream_mem_batch_submit(e528h_stream_mem_op_ctrl_t *ctrl, bool stream_running,
+                                   const e528h_stream_mem_batch_t *req, uint32_t *op_id_out);
+bool e528h_stream_mem_batch_take(e528h_stream_mem_op_ctrl_t *ctrl, e528h_stream_mem_batch_t *batch_out);
+bool e528h_stream_mem_batch_complete(e528h_stream_mem_op_ctrl_t *ctrl, const e528h_stream_mem_batch_t *completed);
+bool e528h_stream_mem_batch_collect(e528h_stream_mem_op_ctrl_t *ctrl, uint32_t op_id,
+                                    e528h_stream_mem_batch_t *res_out);
 
 bool e528h_stream_keepalive_is_expired(uint64_t now_us, uint64_t keepalive_us, uint64_t last_ctrl_us,
                                        uint64_t transport_rx_us);
