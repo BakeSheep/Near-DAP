@@ -207,6 +207,31 @@ static void test_fw_m19_interval_boost_lifecycle(void)
     TEST_CHECK(!e528h_sle_intv_boost_end(&st, true, true, false, 0x20U, 0x0CU, &target));
 }
 
+static void test_ctrl_reply_credit_priority_and_weak_rssi_restore_gate(void)
+{
+    /* Stream TX yields when control replies are pending and credits are scarce (<= 2). */
+    TEST_CHECK(!e528h_sle_stream_should_yield_for_ctrl(0U, 0U));
+    TEST_CHECK(!e528h_sle_stream_should_yield_for_ctrl(0U, 1U));
+    TEST_CHECK(e528h_sle_stream_should_yield_for_ctrl(1U, 0U));
+    TEST_CHECK(e528h_sle_stream_should_yield_for_ctrl(1U, 2U));
+    TEST_CHECK(!e528h_sle_stream_should_yield_for_ctrl(1U, 3U));
+
+    /* Control reply retries remain bounded by connection state and deadline. */
+    TEST_CHECK(e528h_sle_ctrl_reply_should_retry(true, false, 100ULL, 600100ULL));
+    TEST_CHECK(!e528h_sle_ctrl_reply_should_retry(true, false, 600100ULL, 600100ULL));
+    TEST_CHECK(!e528h_sle_ctrl_reply_should_retry(false, false, 100ULL, 600100ULL));
+    TEST_CHECK(!e528h_sle_ctrl_reply_should_retry(true, true, 100ULL, 600100ULL));
+
+    /* Weak-signal RSSI (< -75 dBm) suppresses restoring 0x20 -> 0x0C; strong or unknown RSSI allows restore. */
+    TEST_CHECK(e528h_sle_intv_should_restore(-35, 0x0CU, 0x20U));
+    TEST_CHECK(e528h_sle_intv_should_restore(-75, 0x0CU, 0x20U));
+    TEST_CHECK(!e528h_sle_intv_should_restore(-76, 0x0CU, 0x20U));
+    TEST_CHECK(!e528h_sle_intv_should_restore(-90, 0x0CU, 0x20U));
+    TEST_CHECK(e528h_sle_intv_should_restore(0, 0x0CU, 0x20U));
+    TEST_CHECK(e528h_sle_intv_should_restore((int8_t)E528H_SLE_RSSI_UNKNOWN, 0x0CU, 0x20U));
+    TEST_CHECK(!e528h_sle_intv_should_restore(-35, 0x20U, 0x20U));
+}
+
 int main(void)
 {
     test_fw_h16_stacked_pause_disconnect();
@@ -215,6 +240,7 @@ int main(void)
     test_fw_h17_mtu_validation_and_stream_cap();
     test_fw_m18_unknown_rssi_filtering();
     test_fw_m19_interval_boost_lifecycle();
+    test_ctrl_reply_credit_priority_and_weak_rssi_restore_gate();
     (void)printf("test_sle_state: PASS\n");
     return 0;
 }

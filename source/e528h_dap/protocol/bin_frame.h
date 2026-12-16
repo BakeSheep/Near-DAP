@@ -49,6 +49,7 @@
 #define E528H_BIN_CACHE_SLOTS 8U
 #define E528H_BIN_INFLIGHT_SLOTS 8U
 #define E528H_BIN_INFLIGHT_EXPIRE_US 3500000ULL
+#define E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US 1200000ULL
 
 typedef enum {
     E528H_BIN_PARSE_MAGIC_0 = 0,
@@ -110,6 +111,7 @@ typedef struct {
     uint8_t type;
     uint8_t subcmd;
     bool completing;
+    bool idempotent;
     uint16_t seq;
     uint32_t tag;
     uint32_t link_generation;
@@ -191,11 +193,15 @@ bool e528h_bin_pipeline_lookup_cache(const e528h_bin_pipeline_t *pipe, uint8_t t
 void e528h_bin_pipeline_store_cache(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint8_t status,
                                     const uint8_t *data, uint16_t len);
 
+bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint16_t len);
 void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us);
 bool e528h_bin_pipeline_sle_has_active(e528h_bin_pipeline_t *pipe, uint64_t now_us);
 bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us);
 bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
                                           uint8_t subcmd, uint32_t link_generation, uint64_t now_us);
+bool e528h_bin_pipeline_sle_mark_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
+                                             uint8_t subcmd, uint32_t link_generation, uint64_t now_us,
+                                             bool idempotent);
 e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag);
 bool e528h_bin_pipeline_sle_finish(e528h_bin_pipeline_t *pipe, uint32_t tag, uint32_t wired_generation,
                                     uint32_t link_generation, const uint8_t *data, uint16_t len);

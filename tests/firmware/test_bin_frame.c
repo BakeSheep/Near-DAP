@@ -236,6 +236,44 @@ static void test_sle_reply_lifetime(void)
     TEST_CHECK(!e528h_bin_pipeline_lookup_cache(&pipe, type, 7U, &status, &len, copy));
 }
 
+static void test_sle_idempotent_classification_and_expiry(void)
+{
+    const uint8_t stop_cmd[] = { 0x02U };
+    const uint8_t stats_cmd[] = { 0x03U };
+    const uint8_t start_cmd[] = { 0x01U, 0x01U };
+    const uint8_t mem_read[] = { 0x04U, 0x00U, 0x04U, 0x00U };
+    const uint8_t mem_write[] = { 0x04U, 0x01U, 0x04U, 0x00U };
+    uint8_t batch_read[4U + 2U * 10U] = { 0x05U, 2U, 0U, 0U };
+    uint8_t batch_write[4U + 2U * 10U] = { 0x05U, 2U, 0U, 0U };
+    batch_write[4U + 10U] = 1U; /* 2nd entry is WRITE */
+    const uint8_t dap_connect[] = { 0x02U, 0x01U };
+    const uint8_t dap_transfer[] = { 0x05U, 0x00U, 0x01U, 0x00U };
+
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, stop_cmd, sizeof(stop_cmd)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, stats_cmd, sizeof(stats_cmd)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, start_cmd, sizeof(start_cmd)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read, sizeof(mem_read)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_write, sizeof(mem_write)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_read, sizeof(batch_read)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_write, sizeof(batch_write)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_connect, sizeof(dap_connect)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_transfer, sizeof(dap_transfer)));
+
+    /* Idempotent SLE ops expire at 1.2 s so lost replies unblock retries, while non-idempotent ops keep 3.5 s. */
+    e528h_bin_pipeline_t pipe;
+    e528h_bin_pipeline_reset(&pipe, 1U);
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_ex(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 0x53430001U,
+                                                       0x02U, 1U, 1000ULL, true));
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_ex(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U, 0x53430002U,
+                                                       0x01U, 1U, 1000ULL, false));
+    TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 1000ULL + 1000000ULL));
+    TEST_CHECK(!e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U,
+                                                   1000ULL + E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US + 1ULL));
+    TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U,
+                                                  1000ULL + E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US + 1ULL));
+    TEST_CHECK(!e528h_bin_pipeline_sle_has_active(&pipe, 1000ULL + E528H_BIN_INFLIGHT_EXPIRE_US + 1ULL));
+}
+
 int main(void)
 {
     test_sle_reply_lifetime();
@@ -243,6 +281,7 @@ int main(void)
     test_fw_m6_nack_policy_resync_and_timeout();
     test_at_escape_detection();
     test_fw_h5_and_fw_m7_pipeline_seq_and_inflight();
+    test_sle_idempotent_classification_and_expiry();
     (void)printf("test_bin_frame: PASS\n");
     return 0;
 }

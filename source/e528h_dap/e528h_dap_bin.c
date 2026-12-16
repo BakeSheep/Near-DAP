@@ -23,7 +23,7 @@
 #define BIN_SCAN_MIN_MS 200U
 #define BIN_SCAN_MAX_MS 3000U
 #define BIN_STREAM_KEEPALIVE_MIN_MS 500U
-#define BIN_STREAM_DRAIN_TIMEOUT_US 800000U
+#define BIN_STREAM_DRAIN_TIMEOUT_US 250000U
 #define BIN_TX_DRAIN_TIMEOUT_US 150000U
 #define BIN_STATUS_PAYLOAD_SIZE 53U
 #define BIN_STATUS_GIT_SHA_SIZE 8U
@@ -186,12 +186,12 @@ static uint32_t next_sle_dap_tag(bool native)
     return kind | (++g_sle_dap_sequence & SLE_TAG_DAP_SEQUENCE_MASK);
 }
 
-static bool mark_sle_inflight(uint8_t type, uint16_t seq, uint32_t tag, uint8_t subcmd)
+static bool mark_sle_inflight(uint8_t type, uint16_t seq, uint32_t tag, uint8_t subcmd, bool idempotent)
 {
     uint64_t now = uapi_tcxo_get_us();
     uint32_t gen = e528h_dap_sle_link_generation();
     (void)osal_mutex_lock(&g_bin_state_mutex);
-    bool added = e528h_bin_pipeline_sle_mark_inflight(&g_pipeline, type, seq, tag, subcmd, gen, now);
+    bool added = e528h_bin_pipeline_sle_mark_inflight_ex(&g_pipeline, type, seq, tag, subcmd, gen, now, idempotent);
     osal_mutex_unlock(&g_bin_state_mutex);
     return added;
 }
@@ -219,6 +219,20 @@ static bool check_and_nack_data_seq(uint8_t type, uint16_t seq, bool send_expect
     }
     e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
     return false;
+}
+
+static bool check_and_nack_stream_ctrl_seq(uint8_t type, uint16_t seq)
+{
+    uint64_t now = uapi_tcxo_get_us();
+    (void)osal_mutex_lock(&g_bin_state_mutex);
+    bool any_inflight = (g_wired_pending != 0U) || e528h_bin_pipeline_sle_has_active(&g_pipeline, now);
+    e528h_bin_seq_result_t res = e528h_bin_pipeline_check_ctrl_seq(&g_pipeline, seq, true, any_inflight);
+    osal_mutex_unlock(&g_bin_state_mutex);
+    if (res != E528H_BIN_SEQ_OK) {
+        e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
+        return false;
+    }
+    return true;
 }
 
 static bool accept_ctrl_seq(uint8_t type, uint16_t seq)
@@ -627,7 +641,6 @@ static int bin_sle_reply_task(void *arg)
         if (stream_started) {
             e528h_dap_led_clear_error();
             e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
-            e528h_dap_sle_set_stream_interval_boost(true);
         } else if (stream_start_failed) {
             if (g_async_rsp[1] == STREAM_STATUS_SWD_FAIL || g_async_rsp[1] == STREAM_STATUS_TIMER_FAIL) {
                 e528h_dap_led_note_error();
@@ -638,8 +651,6 @@ static int bin_sle_reply_task(void *arg)
             if (!e528h_uart0_stream_drain(BIN_STREAM_DRAIN_TIMEOUT_US)) {
                 g_async_rsp[1] = STREAM_STATUS_STOP_TIMEOUT;
             }
-            /* Restore SLE interval AFTER UART stream drain so 0x20 -> 0x0C settles before STOP reply reaches PC. */
-            e528h_dap_sle_set_stream_interval_boost(false);
         }
         bool still_valid = false;
         (void)osal_mutex_lock(&g_bin_state_mutex);
@@ -654,6 +665,10 @@ static int bin_sle_reply_task(void *arg)
         osal_mutex_unlock(&g_bin_state_mutex);
         if (still_valid) {
             e528h_uart0_send_sle_reply(wired_gen, link_gen, op_type, op_seq, g_async_rsp, rsp_len);
+        }
+        if (stream_stopped) {
+            /* Trigger async interval restore AFTER STOP reply is enqueued to PC. */
+            e528h_dap_sle_set_stream_interval_boost(false);
         }
     }
     return 0;
@@ -853,7 +868,8 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 return BIN_ACTION_CONTINUE;
             }
             uint32_t tag = next_sle_dap_tag(native);
-            if (!mark_sle_inflight(type, seq, tag, payload[0])) {
+            bool idempotent = e528h_bin_sle_cmd_is_idempotent(type, payload, len);
+            if (!mark_sle_inflight(type, seq, tag, payload[0], idempotent)) {
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
@@ -973,7 +989,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (handle_sle_duplicate(type, seq)) {
                 return BIN_ACTION_CONTINUE;
             }
-            if (!check_and_nack_data_seq(type, seq, false)) {
+            if (!check_and_nack_stream_ctrl_seq(type, seq)) {
                 return BIN_ACTION_CONTINUE;
             }
             const uint8_t *fwd_payload = payload;
@@ -1008,7 +1024,8 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 pre_boosted = true;
             }
             uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
-            if (!mark_sle_inflight(type, seq, tag, payload[0])) {
+            bool idempotent = e528h_bin_sle_cmd_is_idempotent(type, payload, len);
+            if (!mark_sle_inflight(type, seq, tag, payload[0], idempotent)) {
                 if (pre_boosted) {
                     e528h_dap_sle_set_stream_interval_boost(false);
                 }

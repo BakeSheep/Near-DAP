@@ -125,6 +125,18 @@ bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, ui
     return waited_us < min_wait_us;
 }
 
+bool e528h_sle_stream_should_yield_for_ctrl(uint32_t ctrl_reply_pending, uint8_t credits_avail)
+{
+    /* Reserve the last two SLE TX credits for pending control/DAP replies so high-priority
+     * stream TX cannot starve serve_requests_task under weak-signal air retransmissions. */
+    return ctrl_reply_pending > 0U && credits_avail <= 2U;
+}
+
+bool e528h_sle_ctrl_reply_should_retry(bool connected, bool switching, uint64_t now_us, uint64_t deadline_us)
+{
+    return connected && !switching && now_us < deadline_us;
+}
+
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs)
 {
     if (hs == NULL) {
@@ -353,6 +365,19 @@ bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, b
         st->target_interval = 0U;
     }
     return false;
+}
+
+bool e528h_sle_intv_should_restore(int8_t link_rssi, uint16_t target_restore_intv, uint16_t boost_intv)
+{
+    if (target_restore_intv < 2U || target_restore_intv >= boost_intv) {
+        return false;
+    }
+    /* Under weak through-wall signal (< -75 dBm), keep the safer 4.00 ms interval rather than
+     * dropping back to 1.50 ms where LL param updates stall and retransmission margin shrinks. */
+    if (e528h_sle_rssi_is_valid(link_rssi) && link_rssi < 0 && link_rssi < -75) {
+        return false;
+    }
+    return true;
 }
 
 void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_intv)

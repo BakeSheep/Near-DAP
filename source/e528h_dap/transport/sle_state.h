@@ -72,6 +72,8 @@ uint32_t e528h_sle_credit_timer_start_failed(e528h_sle_credit_state_t *st);
 uint32_t e528h_sle_credit_wake_all(e528h_sle_credit_state_t *st, bool from_timer);
 bool e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st);
 bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, uint32_t step_us);
+bool e528h_sle_stream_should_yield_for_ctrl(uint32_t ctrl_reply_pending, uint8_t credits_avail);
+bool e528h_sle_ctrl_reply_should_retry(bool connected, bool switching, uint64_t now_us, uint64_t deadline_us);
 
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs);
 void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_host, uint64_t now_us, uint64_t timeout_us);
@@ -96,6 +98,7 @@ bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool con
                               uint16_t current_intv, uint16_t default_intv, uint16_t *target_intv_out);
 bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
                                      uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out);
+bool e528h_sle_intv_should_restore(int8_t link_rssi, uint16_t target_restore_intv, uint16_t boost_intv);
 void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_intv);
 
 #endif

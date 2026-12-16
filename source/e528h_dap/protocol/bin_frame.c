@@ -417,15 +417,63 @@ void e528h_bin_pipeline_store_cache(e528h_bin_pipeline_t *pipe, uint8_t type, ui
     }
 }
 
+bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint16_t len)
+{
+    if (payload == NULL || len == 0U) {
+        return false;
+    }
+    if (type == E528H_BIN_CMD_STREAM_CTRL_SLE) {
+        uint8_t subcmd = payload[0];
+        if (subcmd == 0x02U || subcmd == 0x03U) { /* STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS */
+            return true;
+        }
+        if (subcmd == 0x04U) { /* STREAM_SUBCMD_MEM_OP: op=0 READ only */
+            return len >= 2U && payload[1] == 0U;
+        }
+        if (subcmd == 0x05U) { /* STREAM_SUBCMD_MEM_OP_BATCH: only if no WRITE entry (op==1) */
+            if (len < 4U) {
+                return false;
+            }
+            uint8_t count = payload[1];
+            if (count == 0U || count > 64U || len < (uint16_t)(4U + (uint16_t)count * 10U)) {
+                return false;
+            }
+            for (uint8_t i = 0U; i < count; i++) {
+                if (payload[4U + (uint16_t)i * 10U] == 1U) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    }
+    if (type == E528H_BIN_CMD_DAP_SLE) {
+        switch (payload[0]) {
+            case 0x00U: /* ID_DAP_Info */
+            case 0x01U: /* ID_DAP_HostStatus */
+            case 0x02U: /* ID_DAP_Connect */
+            case 0x03U: /* ID_DAP_Disconnect */
+            case 0x04U: /* ID_DAP_TransferConfigure */
+            case 0x11U: /* ID_DAP_SWJ_Clock */
+            case 0x13U: /* ID_DAP_SWD_Configure */
+                return true;
+            default:
+                return false;
+        }
+    }
+    return false;
+}
+
 void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us)
 {
     if (pipe == NULL) {
         return;
     }
     for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
+        uint64_t ttl = pipe->sle_inflight[i].idempotent ? E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US
+                                                        : E528H_BIN_INFLIGHT_EXPIRE_US;
         if (pipe->sle_inflight[i].active && !pipe->sle_inflight[i].completing &&
-            now_us >= pipe->sle_inflight[i].sent_us &&
-            (now_us - pipe->sle_inflight[i].sent_us) > E528H_BIN_INFLIGHT_EXPIRE_US) {
+            now_us >= pipe->sle_inflight[i].sent_us && (now_us - pipe->sle_inflight[i].sent_us) > ttl) {
             pipe->sle_inflight[i].active = false;
         }
     }
@@ -459,8 +507,9 @@ bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type
     return false;
 }
 
-bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
-                                          uint8_t subcmd, uint32_t link_generation, uint64_t now_us)
+bool e528h_bin_pipeline_sle_mark_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
+                                             uint8_t subcmd, uint32_t link_generation, uint64_t now_us,
+                                             bool idempotent)
 {
     if (pipe == NULL) {
         return false;
@@ -472,6 +521,8 @@ bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t ty
                 .active = true,
                 .type = type,
                 .subcmd = subcmd,
+                .completing = false,
+                .idempotent = idempotent,
                 .seq = seq,
                 .tag = tag,
                 .link_generation = link_generation,
@@ -481,6 +532,12 @@ bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t ty
         }
     }
     return false;
+}
+
+bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
+                                          uint8_t subcmd, uint32_t link_generation, uint64_t now_us)
+{
+    return e528h_bin_pipeline_sle_mark_inflight_ex(pipe, type, seq, tag, subcmd, link_generation, now_us, false);
 }
 
 e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag)
