@@ -69,6 +69,7 @@ from .constants import (
     STREAM_STATUS_OK,
     STREAM_STATUS_PARAM_ERR,
     STREAM_SUBCMD_MEM_OP,
+    STREAM_SUBCMD_MEM_OP_BATCH,
     STREAM_SUBCMD_START,
     STREAM_SUBCMD_STATS,
     STREAM_SUBCMD_STOP,
@@ -1379,6 +1380,24 @@ class SerialDapBackend(DapBackend):
             self._stream_crc_errors = 0
             self._stream_queue_drops = 0
 
+    @staticmethod
+    def _is_idempotent_stream_ctrl(payload: bytes) -> bool:
+        if not payload:
+            return False
+        subcmd = payload[0]
+        if subcmd in (STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS):
+            return True
+        if subcmd == STREAM_SUBCMD_MEM_OP:
+            return len(payload) >= 2 and payload[1] == STREAM_MEM_OP_READ
+        if subcmd == STREAM_SUBCMD_MEM_OP_BATCH:
+            if len(payload) < 4:
+                return False
+            count = payload[1]
+            if count == 0 or count > 64 or len(payload) < 4 + count * 10:
+                return False
+            return all(payload[4 + i * 10] != STREAM_MEM_OP_WRITE for i in range(count))
+        return False
+
     def _stream_ctrl_exchange(self, payload: bytes, timeout_s: float = 1.5, retries: int = 3) -> bytes:
         if not self._binary_mode:
             raise RuntimeError("Autonomous streaming requires high-speed binary UART mode.")
@@ -1386,8 +1405,11 @@ class SerialDapBackend(DapBackend):
         seq = self._alloc_seq()
         last_status = None
         saw_timeout = False
-        idempotent_ctrl = len(payload) > 0 and payload[0] in (STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS)
-        for _ in range(retries):
+        idempotent_ctrl = self._is_idempotent_stream_ctrl(payload)
+        resync_budget = 1 if idempotent_ctrl else 0
+        remaining = max(1, int(retries))
+        while remaining > 0:
+            remaining -= 1
             res = self._bin_command_active(cmd, payload, timeout_s=timeout_s, seq=seq)
             if res is None:
                 saw_timeout = True
@@ -1399,9 +1421,12 @@ class SerialDapBackend(DapBackend):
             if status == BIN_STATUS_CRC_ERR:
                 if saw_timeout and idempotent_ctrl:
                     # Host may have expired the timed-out in-flight seq while advancing expected_seq;
-                    # allocate a fresh seq so idempotent STOP/STATS can recover instead of NACKing forever.
+                    # allocate a fresh seq so idempotent STOP/STATS/read ops can recover cleanly.
                     seq = self._alloc_seq()
                     saw_timeout = False
+                    if remaining == 0 and resync_budget > 0:
+                        resync_budget -= 1
+                        remaining = 1
                 time.sleep(0.005)
                 continue
             if status == BIN_STATUS_SLE_LINK:
@@ -1476,7 +1501,17 @@ class SerialDapBackend(DapBackend):
         )
         self.clear_stream_queue()
         self._stream_var_sizes = tuple(v.size for v in variables)
-        rsp = self._stream_ctrl_exchange(req, timeout_s=2.0)
+        try:
+            rsp = self._stream_ctrl_exchange(req, timeout_s=2.0)
+        except TimeoutError:
+            # Reconcile orphan target stream if Target started but its START reply was lost.
+            try:
+                st = self.stream_target_stats()
+                if st.get("running"):
+                    self.stream_stop()
+            except Exception:
+                pass
+            raise
         parsed = parse_stream_start_rsp(rsp)
         if parsed["status"] != STREAM_STATUS_OK:
             raise RuntimeError(f"Target rejected stream start (status={parsed['status']})")

@@ -3336,6 +3336,40 @@ class TestNearDapUsbip(unittest.TestCase):
             b_start._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_START, 0]), retries=3)
         self.assertEqual(seen_start_seqs, [10, 10, 10])
 
+        # Idempotent read-only MEM_OP gets an extra resync shot even when CRC_ERR lands on the final retry.
+        b_mem = make_stub()
+        seen_mem_seqs: list[int] = []
+        mem_read_req = near_dap.encode_stream_mem_op_req(0x20000000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+
+        def fake_mem_cmd(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_mem_seqs.append(seq)
+            if len(seen_mem_seqs) <= 2:
+                return None
+            if len(seen_mem_seqs) == 3:
+                return (near_dap.BIN_STATUS_CRC_ERR, b"")
+            return (near_dap.BIN_STATUS_OK, bytes([payload[0], near_dap.STREAM_STATUS_OK]))
+
+        b_mem._bin_command_active = fake_mem_cmd
+        rsp = b_mem._stream_ctrl_exchange(mem_read_req, retries=3)
+        self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_MEM_OP, near_dap.STREAM_STATUS_OK]))
+        self.assertEqual(seen_mem_seqs, [10, 10, 10, 11])
+
+        # Weak-signal RSSI (< -75 dBm) gates off SLE TCP pipelining.
+        from near_dap.tcp_bridge import sle_pipeline_limit
+
+        weak_backend = near_dap.MockDapBackend("NEARDAP-WEAK", packet_size=1024, packet_count=6)
+        weak_backend.wireless = True
+        weak_backend.query_status = Mock(return_value=dict(
+            host_ready=True, pipelined=True, baudrate=2000000, tx_phy="4M",
+            conn_interval=12, packet_size=1024, features=dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE, sle_rssi=-90,
+        ))
+        self.assertEqual(sle_pipeline_limit(weak_backend), 1)
+        weak_backend.query_status = Mock(return_value=dict(
+            host_ready=True, pipelined=True, baudrate=2000000, tx_phy="4M",
+            conn_interval=12, packet_size=1024, features=dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE, sle_rssi=-60,
+        ))
+        self.assertEqual(sle_pipeline_limit(weak_backend), 3)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

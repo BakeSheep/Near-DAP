@@ -41,6 +41,7 @@ from .protocol import recv_exact
 _PIPELINE_V1 = b"DAPP\x01"
 _PACKET_SIZE = b"\x00\xff"
 _PACKET_COUNT = b"\x00\xfe"
+_SLE_PIPELINE_MIN_RSSI_DBM = -75
 
 
 def sle_pipeline_limit(backend: DapBackend) -> int:
@@ -53,7 +54,12 @@ def sle_pipeline_limit(backend: DapBackend) -> int:
         status = query()
     except (OSError, ValueError, RuntimeError):
         return 1
-    if (status and status.get("host_ready") and status.get("pipelined") and status.get("tx_phy") == "4M"
+    if not status:
+        return 1
+    rssi = status.get("sle_rssi")
+    if isinstance(rssi, (int, float)) and rssi < 0 and rssi < _SLE_PIPELINE_MIN_RSSI_DBM:
+        return 1
+    if (status.get("host_ready") and status.get("pipelined") and status.get("tx_phy") == "4M"
             and status.get("baudrate") == 2000000 and status.get("conn_interval") == 12
             and status.get("packet_size") == 1024 and (status.get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE):
         # Three and four tied on the H750. Keep one more slot in reserve.
