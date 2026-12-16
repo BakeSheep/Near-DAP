@@ -20,16 +20,18 @@ class TestWin32Rx(unittest.TestCase):
     def setUp(self):
         api = self.api = Mock()
         api.CreateFileW.return_value = 11
-        api.CreateEventW.side_effect = [12, 13]
+        api.CreateEventW.side_effect = [12, 13, 14]
         self.pending = None
         self.cancelled = False
         self.queue = bytearray()
         self.stale = False
+        self.miss_rx_event = False
         api.ReadFile.side_effect = self.read
         api.WaitCommEvent.side_effect = self.arm
         api.WaitForSingleObject.side_effect = self.wait
         api.GetOverlappedResult.side_effect = self.reap
-        api.ResetEvent.side_effect = self.check_idle
+        api.ClearCommError.side_effect = self.clear_comm_error
+        api.ResetEvent.side_effect = self.reset_event
         api.SetCommState.side_effect = self.check_idle
         api.CloseHandle.side_effect = self.check_idle
         api.CancelIoEx.side_effect = self.cancel
@@ -40,11 +42,22 @@ class TestWin32Rx(unittest.TestCase):
         self.addCleanup(self.port.close)
 
     def check_idle(self, *_):
-        self.assertIsNone(self.pending, "OVERLAPPED still in use")
+        self.assertIsNone(self.pending, "Wait OVERLAPPED still in use")
+        return True
+
+    def reset_event(self, event):
+        if event == 13:
+            self.check_idle()
+        return True
+
+    def clear_comm_error(self, handle, errors, comstat):
+        comstat._obj.cbInQue = len(self.queue)
         return True
 
     def read(self, handle, buf, size, count, ov):
-        self.check_idle()
+        # ReadFile uses dedicated _rx_ov, never aliasing a pending WaitCommEvent _wait_ov.
+        if self.pending is not None:
+            self.assertIsNot(ov._obj, self.pending[1], "ReadFile must not alias pending WaitCommEvent OVERLAPPED")
         n = min(len(self.queue), size)
         buf[:n] = self.queue[:n]
         del self.queue[:n]
@@ -62,9 +75,9 @@ class TestWin32Rx(unittest.TestCase):
         return False
 
     def wait(self, event, ms):
-        self.assertEqual(event, 12)
+        self.assertEqual(event, 13)
         self.assertTrue(0 < ms <= 20)
-        if not self.queue:
+        if self.miss_rx_event or not self.queue:
             return 258
         self.pending[0].value = 1
         return 0
@@ -108,7 +121,7 @@ class TestWin32Rx(unittest.TestCase):
         self.port.close()
         self.port.close()
         self.assertEqual(self.api.GetOverlappedResult.call_count, 2)
-        self.assertEqual(self.api.CloseHandle.call_count, 3)
+        self.assertEqual(self.api.CloseHandle.call_count, 4)
 
     def test_close_during_active_wait(self):
         armed, released = threading.Event(), threading.Event()
@@ -133,7 +146,7 @@ class TestWin32Rx(unittest.TestCase):
         thread.join(2)
         self.assertEqual(result, [b""])
         self.assertIsNone(self.pending)
-        self.assertEqual(self.api.CloseHandle.call_count, 3)
+        self.assertEqual(self.api.CloseHandle.call_count, 4)
 
     def test_pending_read_and_error(self):
         def pending(*_):
@@ -160,11 +173,33 @@ class TestWin32Rx(unittest.TestCase):
 
     def test_failed_mask_closes_handles(self):
         self.port.close()
-        self.api.CreateEventW.side_effect = [14, 15]
+        self.api.CreateEventW.side_effect = [15, 16, 17]
         self.api.SetCommMask.return_value = False
         with self.assertRaisesRegex(OSError, "SetCommMask"):
             serial.Win32SerialPort("MOCK")
-        self.assertEqual(self.api.CloseHandle.call_count, 6)
+        self.assertEqual(self.api.CloseHandle.call_count, 8)
+
+    def test_missed_rxchar_rescued_via_clear_comm_error(self):
+        # Arm WaitCommEvent on empty queue, then arrive bytes while driver misses EV_RXCHAR.
+        self.assertEqual(self.port.read_some(), b"")
+        self.assertIsNotNone(self.pending)
+        self.miss_rx_event = True
+        self.queue.extend(b"tail-packet")
+        self.assertEqual(self.port.read_some(), b"tail-packet")
+        # WaitCommEvent OVERLAPPED stayed valid until explicitly reaped on flush_input().
+        self.assertIsNotNone(self.pending)
+        self.port.flush_input()
+        self.assertIsNone(self.pending)
+
+    def test_sync_rxchar_empty_read_is_capped(self):
+        def always_stale(_handle, mask, _ov):
+            mask._obj.value = 1
+            return True
+
+        self.api.WaitCommEvent.side_effect = always_stale
+        self.assertEqual(self.port.read_some(), b"")
+        self.assertEqual(self.api.WaitCommEvent.call_count, serial.MAX_SYNC_RX_SPINS)
+        self.assertEqual(self.api.ReadFile.call_count, serial.MAX_SYNC_RX_SPINS + 1)
 
 
 if __name__ == "__main__":
