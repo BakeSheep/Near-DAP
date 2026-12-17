@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-17
+
+### Added
+- **Inline stream memory batch op & STICKYERR checks**: Added `STREAM_SUBCMD_MEM_OP` batch support (`E528H_FEAT_STREAM_MEM_BATCH`) with STICKYERR fault verification during active streaming.
+- **Negotiated SLE Host RX DMA & DAPP v1 TCP pipelining**: Added Host UART0 RX DMA capability negotiation (`E528H_FEAT_SLE_RX_DMA`) and RSSI-gated DAPP v1 multi-request pipelining (`win=1..3`) in `OpenOcdTcpBridge`, significantly accelerating SLE Flash programming and 64 KiB SRAM transfers.
+- **Stream stage diagnostics (`STG1` / `IDX1`) & sustainable sweep**: Extended target/host stream statistics with per-stage drop counters (ring / TX submit / preempt), credit-wait microseconds, and SID-rejected counts, plus automated 3×45 s zero-loss sustainable frequency sweep and independent read-only Flash SHA-256 readback verification (`manifest.json` + raw dump).
+- **Opt-in RF lab TX-power tooling (`E528H_RF_LAB=1`)**: Added compile-time opt-in TX-power test commands (`source/e528h_dap/services/rf_lab.c`, `tools/benchmark_sle_power.py`, `docs/sle-rf-lab.md`), excluded from production firmware builds and verified by `check_firmware_artifacts.py`.
+
+### Changed
+- **SLE adaptive rate policy & weak-signal resilience**: Hardened `link_policy` to prevent spurious idle/overload downshifts, adopted WS63-compatible Tier 1 (`4M / MCS6 / 4:1` pilot) and Tier 2 (`2M / MCS6 / 16:1`), added explicit Flash adaptive-rate freeze (`STREAM_HOST_CTRL op=4`), and restored `4M / MCS10` cleanly after `STREAM_STOP`.
+- **Session teardown, parameter confirmation & retry safety**: Separated clean `AUTO_ATTACH` stream exit from dirty session restarts, serialized SLE interval/PHY update confirmation in `sle_state`, aligned BIN inflight/reply/dedup deadlines with stream drain budgets, restricted blind retries to read-only operations, and hardened Win32 serial RX `OVERLAPPED` waits.
+- **Zero-jitter WS2812 LED states**: Refactored onboard RGB status LEDs to direct solid states during SWD/streaming activity to eliminate interrupt-mask jitter, and synced the Web Flasher UI.
+- **Benchmark suite hygiene & latest report**: Removed hardcoded EmberProbe worktree paths and absolute local paths from generated benchmark Markdown/JSON outputs (supporting `--emberprobe-dir` / `EMBERPROBE_DIR` and `--openocd` / `OPENOCD_BIN`), added CI personal-path guards, and updated `docs/benchmark-report.md` and `README.md` with the latest USB wired, near-range SLE, and 5 m through-wall SLE measurements.
+
 ## [0.3.0] - 2026-12-14
 
 ### Added

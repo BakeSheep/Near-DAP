@@ -34,10 +34,10 @@
 #define E528H_FW_VERSION_MINOR 3U
 #endif
 #ifndef E528H_FW_VERSION_PATCH
-#define E528H_FW_VERSION_PATCH 0U
+#define E528H_FW_VERSION_PATCH 1U
 #endif
 #ifndef E528H_FW_VERSION_STR
-#define E528H_FW_VERSION_STR "0.3.0"
+#define E528H_FW_VERSION_STR "0.3.1"
 #endif
 #ifndef E528H_FW_GIT_SHA
 #define E528H_FW_GIT_SHA "unknown"
