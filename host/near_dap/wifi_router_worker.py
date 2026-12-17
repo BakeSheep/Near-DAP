@@ -292,6 +292,9 @@ def _parse_stream_batch(payload: bytes, var_count: int, rx_ns: int) -> dict:
     )
     delta_ts = bool(flags & STREAM_BATCH_FLAG_DELTA_TS)
     rec_fmt = struct.Struct("<" + ("H" if delta_ts else "I") + "I" * var_count)
+    if (version != STREAM_PROTO_VER or hdr_vars != var_count or record_bytes != rec_fmt.size
+            or len(payload) != _STREAM_BATCH_HDR.size + sample_count * record_bytes):
+        raise ValueError("Invalid Wi-Fi stream batch")
     samples: list[tuple[int, tuple[int, ...]]] = []
     off = _STREAM_BATCH_HDR.size
     if delta_ts:
@@ -603,7 +606,7 @@ def _run_stream_one(
     client.stream_q.clear()
     pc_start_ns = time.perf_counter_ns()
     start_rsp = _parse_stream_start_rsp(client.stream_ctrl(bytes(req), STREAM_SUBCMD_START))
-    if start_rsp["status"] != STREAM_STATUS_OK:
+    if start_rsp["status"] != STREAM_STATUS_OK or not start_rsp["session_id"]:
         raise RuntimeError(f"Wi-Fi stream start rejected: status={start_rsp['status']}")
     sid = start_rsp["session_id"]
 
@@ -635,13 +638,16 @@ def _run_stream_one(
     total_samples = 0
     total_bytes = 0
     seq_gaps = 0
-    expected_seq: Optional[int] = None
+    expected_seq = discontinuities = 0
     dts: list[int] = []
     prev_ts: Optional[int] = None
     for b in batches:
-        if expected_seq is not None and b["frame_seq"] != expected_seq:
-            seq_gaps += max(0, b["frame_seq"] - expected_seq)
-        expected_seq = b["frame_seq"] + 1
+        delta = (b["frame_seq"] - expected_seq) & 0xFFFFFFFF
+        if delta or b["first_sample_idx"] != total_samples or not b["sample_count"]:
+            discontinuities += 1
+        if delta < 0x80000000:
+            seq_gaps += delta
+        expected_seq = (b["frame_seq"] + 1) & 0xFFFFFFFF
         total_samples += b["sample_count"]
         total_bytes += b["raw_len"]
         for ts_us, _vals in b["samples"]:
@@ -660,6 +666,12 @@ def _run_stream_one(
         "name": name,
         "layout": layout,
         "requested_rate_hz": rate_hz,
+        "transport": "wifi", "duration_s": duration_s,
+        "control": {
+            "start_subcmd": start_rsp["subcmd"], "start_status": start_rsp["status"], "start_sid": sid,
+            "stop_subcmd": tgt["subcmd"], "stop_status": tgt["status"], "stop_sid": tgt["session_id"],
+            "running": tgt["running"],
+        },
         "actual_timer_rate_hz": round(start_rsp["actual_rate_hz"], 2),
         "var_count": len(addrs),
         "record_bytes": start_rsp["record_bytes"],
@@ -668,6 +680,7 @@ def _run_stream_one(
         "synthetic": synthetic,
         "target": {
             "samples_captured": tgt["samples_captured"],
+            "start_ts_us": tgt["start_ts_us"], "last_ts_us": tgt["last_ts_us"],
             "samples_dropped_overrun": tgt["samples_dropped_overrun"],
             "batches_built": tgt["batches_built"],
             "batches_sent": tgt["batches_sent"],
@@ -680,6 +693,11 @@ def _run_stream_one(
         },
         "pc_e2e": {
             "rx_frames": len(batches),
+            "first_frame_seq": batches[0]["frame_seq"] if batches else None,
+            "last_frame_seq": batches[-1]["frame_seq"] if batches else None,
+            "first_sample_idx": batches[0]["first_sample_idx"] if batches else None,
+            "end_sample_idx": batches[-1]["first_sample_idx"] + batches[-1]["sample_count"] if batches else None,
+            "discontinuities": discontinuities,
             "rx_samples": total_samples,
             "rx_payload_bytes": total_bytes,
             "elapsed_s": round(span_s, 6),
@@ -694,7 +712,6 @@ def _run_stream_one(
             "dt_us_max": int(dts[-1]) if dts else 0,
         },
         "total_points_per_s": round(e2e_hz * len(addrs), 2),
-        "zero_loss": tgt["batches_dropped_tx"] == 0 and tgt["swd_errors"] == 0 and seq_gaps == 0,
     }
     if len(addrs) == 1 and baseline_pipe6_hz > 0:
         result["speedup_vs_polling_x"] = round(e2e_hz / baseline_pipe6_hz, 2)
@@ -824,36 +841,9 @@ def run_wifi_suite(cfg: dict) -> dict:
         # 2. Memory I/O (64 KiB SRAM W/R, 16x16 KiB integrity, Flash readback SHA-256)
         if "memory_io" in sections:
             dpidr = _swd_connect(client, swd_khz)
+            needs_resume = False
             try:
                 cpuid = _swd_read_word(client, CPUID_ADDR)
-                _swd_write_word(client, DHCSR_ADDR, DHCSR_DBGKEY_HALT)
-                halted = False
-                for _ in range(40):
-                    if _swd_read_word(client, DHCSR_ADDR) & DHCSR_S_HALT:
-                        halted = True
-                        break
-                    time.sleep(0.005)
-                words = _prng_words(scratch_size // 4, 0x13579BDF)
-                t0 = time.perf_counter_ns()
-                _mem_write_words(client, scratch_base, words)
-                wr_s = max(1e-9, (time.perf_counter_ns() - t0) / 1e9)
-                t1 = time.perf_counter_ns()
-                got = _mem_read_words(client, scratch_base, len(words))
-                rd_s = max(1e-9, (time.perf_counter_ns() - t1) / 1e9)
-                mismatches = sum(1 for a, b in zip(words, got) if a != b)
-
-                rw_rounds = 4 if quick else 16
-                chunk_bytes = 16384
-                chunk_words = chunk_bytes // 4
-                rw_errs = 0
-                t2 = time.perf_counter_ns()
-                for r in range(rw_rounds):
-                    pat = _prng_words(chunk_words, 0x2468ACE1 + r * 0x9E3779B9)
-                    _mem_write_words(client, scratch_base, pat)
-                    rg = _mem_read_words(client, scratch_base, chunk_words)
-                    rw_errs += sum(1 for a, b in zip(pat, rg) if a != b)
-                rw_s = max(1e-9, (time.perf_counter_ns() - t2) / 1e9)
-
                 if flash_size > 0:
                     fwords = (flash_size + 3) // 4
                     t3 = time.perf_counter_ns()
@@ -863,7 +853,7 @@ def run_wifi_suite(cfg: dict) -> dict:
                     actual_sha = hashlib.sha256(fraw_b).hexdigest().upper()
                     flash_res: dict = {
                         "base": f"0x{flash_base:08X}",
-                        "bytes": flash_size,
+                        "bytes": len(fraw_b),
                         "elapsed_s": round(fl_s, 4),
                         "KiB_per_s": round(flash_size / fl_s / 1024.0, 2),
                         "expected_sha256": flash_sha256,
@@ -873,7 +863,47 @@ def run_wifi_suite(cfg: dict) -> dict:
                 else:
                     flash_res = {"skipped": True}
 
+                if not flash_res.get("sha256_match") or flash_res["bytes"] != flash_size:
+                    report["memory_io"] = {"error": "Flash verification failed", "flash_readback": flash_res}
+                    return report
+
+                _swd_write_word(client, DHCSR_ADDR, DHCSR_DBGKEY_HALT)
+                halted = False
+                for _ in range(40):
+                    if _swd_read_word(client, DHCSR_ADDR) & DHCSR_S_HALT:
+                        halted = True
+                        break
+                    time.sleep(0.005)
+                if not halted:
+                    raise RuntimeError("Halt not confirmed, refusing SRAM writes")
+                needs_resume = True
+                words = _prng_words(scratch_size // 4, 0x13579BDF)
+                t0 = time.perf_counter_ns()
+                _mem_write_words(client, scratch_base, words)
+                wr_s = max(1e-9, (time.perf_counter_ns() - t0) / 1e9)
+                t1 = time.perf_counter_ns()
+                got = _mem_read_words(client, scratch_base, len(words))
+                rd_s = max(1e-9, (time.perf_counter_ns() - t1) / 1e9)
+                if len(got) != len(words):
+                    raise RuntimeError("Short SRAM readback")
+                mismatches = sum(1 for a, b in zip(words, got) if a != b)
+
+                rw_rounds = 4 if quick else 16
+                chunk_bytes = min(scratch_size, 16384)
+                chunk_words = chunk_bytes // 4
+                rw_errs = 0
+                t2 = time.perf_counter_ns()
+                for r in range(rw_rounds):
+                    pat = _prng_words(chunk_words, 0x2468ACE1 + r * 0x9E3779B9)
+                    _mem_write_words(client, scratch_base, pat)
+                    rg = _mem_read_words(client, scratch_base, chunk_words)
+                    if len(rg) != len(pat):
+                        raise RuntimeError("Short SRAM integrity readback")
+                    rw_errs += sum(1 for a, b in zip(pat, rg) if a != b)
+                rw_s = max(1e-9, (time.perf_counter_ns() - t2) / 1e9)
+
                 _swd_write_word(client, DHCSR_ADDR, DHCSR_DBGKEY_RUN)
+                needs_resume = False
                 try:
                     _swd_write_word(client, AIRCR_ADDR, AIRCR_VECTKEY_SYSRESETREQ)
                 except Exception:
@@ -908,8 +938,14 @@ def run_wifi_suite(cfg: dict) -> dict:
                     },
                     "flash_readback": flash_res,
                 }
+                if mismatches or rw_errs:
+                    return report
             finally:
-                _swd_disconnect(client)
+                try:
+                    if needs_resume:
+                        _swd_write_word(client, DHCSR_ADDR, DHCSR_DBGKEY_RUN)
+                finally:
+                    _swd_disconnect(client)
 
         # 3. Sampling matrix (polling baseline + 1/4/8/16/48 cont & scat + synthetic ceiling)
         if "sampling" in sections:
@@ -1015,6 +1051,8 @@ def run_wifi_suite(cfg: dict) -> dict:
             client.stream_q.clear()
             st_rsp = _parse_stream_start_rsp(client.stream_ctrl(bytes(req), STREAM_SUBCMD_START))
             sid = st_rsp["session_id"]
+            if not sid or st_rsp["status"] != STREAM_STATUS_OK:
+                raise RuntimeError("Unconfirmed Wi-Fi stream start")
             wr_ms: list[float] = []
             rd_ms: list[float] = []
             ok_cnt = 0
@@ -1041,6 +1079,8 @@ def run_wifi_suite(cfg: dict) -> dict:
                     time.sleep(0.01)
             finally:
                 tgt = _parse_stream_stats_rsp(client.stream_ctrl(bytes((STREAM_SUBCMD_STOP,)), STREAM_SUBCMD_STOP))
+                if tgt["status"] != STREAM_STATUS_OK or tgt["running"] or tgt["session_id"] != sid:
+                    raise RuntimeError("Unconfirmed Wi-Fi stream stop")
             while client.stream_q:
                 _f, p, ns = client.stream_q.popleft()
                 b = _parse_stream_batch(p, len(addrs), ns)
@@ -1106,6 +1146,8 @@ def run_wifi_suite(cfg: dict) -> dict:
             client.stream_q.clear()
             st_rsp = _parse_stream_start_rsp(client.stream_ctrl(bytes(req), STREAM_SUBCMD_START))
             sid = st_rsp["session_id"]
+            if not sid or st_rsp["status"] != STREAM_STATUS_OK:
+                raise RuntimeError("Unconfirmed Wi-Fi stream start")
             rec_ms: list[float] = []
             recovered = 0
             details: list[dict] = []
@@ -1169,6 +1211,8 @@ def run_wifi_suite(cfg: dict) -> dict:
                     time.sleep(0.25)
             finally:
                 tgt = _parse_stream_stats_rsp(client.stream_ctrl(bytes((STREAM_SUBCMD_STOP,)), STREAM_SUBCMD_STOP))
+                if tgt["status"] != STREAM_STATUS_OK or tgt["running"] or tgt["session_id"] != sid:
+                    raise RuntimeError("Unconfirmed Wi-Fi stream stop")
             rec_ms.sort()
             report["recovery"] = {
                 "trigger_mode": "nreset_pin" if has_nreset else "aircr_sysresetreq",
@@ -1203,6 +1247,10 @@ def run_wifi_suite(cfg: dict) -> dict:
     finally:
         client.close()
 
+    if __package__:
+        from .stream_checks import assess_router_report
+        return assess_router_report(report)
+    # SSH runs this file by itself. The controller grades its raw measurements.
     return report
 
 

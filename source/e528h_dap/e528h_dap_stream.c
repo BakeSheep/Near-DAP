@@ -138,7 +138,8 @@ static int stream_tx_task(void *arg)
                 uint8_t *payload = e528h_stream_slot_payload(slot);
                 if (transport.sink == E528H_STREAM_SINK_SLE) {
                     ok = e528h_dap_sle_send_stream(transport.generation, slot->seq, payload, slot->len,
-                                                   &g_stream_rt.stats.sle_credit_waits, &g_stream_rt.tx_q.abort);
+                                                   &g_stream_rt.stats.sle_credit_waits,
+                                                   &g_stream_rt.stats.sle_credit_wait_us, &g_stream_rt.tx_q.abort);
                 } else {
                     ok = e528h_dap_bin_send_stream(slot->seq, payload, slot->len, &g_stream_rt.tx_q.abort);
                 }

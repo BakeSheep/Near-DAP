@@ -6,6 +6,30 @@
 
 #include "transport/uart0_state.h"
 #include <string.h>
+#include "protocol/bin_frame.h"
+#include "stream/stream_types.h"
+
+void e528h_uart_stream_observe(e528h_uart_stream_evidence_t *st, uint16_t tag, const uint8_t *data, uint16_t len)
+{
+    if (len < E528H_STREAM_BATCH_HDR_SIZE || data[0] != E528H_STREAM_PROTO_VERSION) {
+        st->discontinuities++;
+        return;
+    }
+    uint32_t frame = e528h_get_u16_le(data + 4U) | ((uint32_t)e528h_get_u16_le(data + 6U) << 16U);
+    uint32_t first = e528h_get_u16_le(data + 8U) | ((uint32_t)e528h_get_u16_le(data + 10U) << 16U);
+    uint32_t count = e528h_get_u16_le(data + 20U);
+    if (count == 0U || data[22] == 0U || len != E528H_STREAM_BATCH_HDR_SIZE + count * data[22] ||
+        tag != (uint16_t)frame || (st->samples != 0U && (frame != st->last_frame + 1U || first != st->end_sample))) {
+        st->discontinuities++;
+    }
+    if (st->samples == 0U) {
+        st->first_frame = frame;
+        st->first_sample = first;
+    }
+    st->last_frame = frame;
+    st->end_sample = first + count;
+    st->samples += count;
+}
 
 void e528h_uart_tx_tracker_init(e528h_uart_tx_tracker_t *tracker)
 {

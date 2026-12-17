@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define E528H_UART0_HOST_STATS_PAYLOAD_SIZE 48U
+#define E528H_UART0_HOST_STATS_PAYLOAD_SIZE 76U
 #define E528H_UART0_RX_ERROR_FALLBACK_COUNT 4U
 #define E528H_UART0_RX_ERROR_QUIET_US 250000ULL
 
@@ -55,6 +55,7 @@ bool e528h_uart0_stream_drain(uint32_t timeout_us);
 void e528h_uart0_host_stream_set_session_id(uint16_t session_id);
 void e528h_uart0_host_stream_set_sink_only(bool sink_only);
 void e528h_uart0_host_stream_reset_stats(void);
+uint32_t e528h_uart0_host_stream_uart_tx_drops(void);
 uint16_t e528h_uart0_host_stream_build_stats(uint8_t out[E528H_UART0_HOST_STATS_PAYLOAD_SIZE]);
 
 #endif

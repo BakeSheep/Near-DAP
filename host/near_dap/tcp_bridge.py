@@ -44,7 +44,13 @@ _PACKET_COUNT = b"\x00\xfe"
 _SLE_PIPELINE_MIN_RSSI_DBM = -75
 
 
-def sle_pipeline_limit(backend: DapBackend) -> int:
+def sle_pipeline_limit(
+    backend: DapBackend,
+    *,
+    bypass_rssi_gate: bool = False,
+    max_window: Optional[int] = None,
+    status_out: Optional[dict] = None,
+) -> int:
     query = getattr(backend, "query_status", None)
     if not getattr(backend, "wireless", False) or not callable(query):
         return 1
@@ -56,14 +62,24 @@ def sle_pipeline_limit(backend: DapBackend) -> int:
         return 1
     if not status:
         return 1
+    if status_out is not None:
+        status_out.clear()
+        status_out.update(status)
     rssi = status.get("sle_rssi")
-    if isinstance(rssi, (int, float)) and rssi < 0 and rssi < _SLE_PIPELINE_MIN_RSSI_DBM:
+    if not bypass_rssi_gate and isinstance(rssi, (int, float)) and rssi < 0 and rssi < _SLE_PIPELINE_MIN_RSSI_DBM:
         return 1
-    if (status.get("host_ready") and status.get("pipelined") and status.get("tx_phy") == "4M"
-            and status.get("baudrate") == 2000000 and status.get("conn_interval") == 12
-            and status.get("packet_size") == 1024 and (status.get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE):
+    if (
+        status.get("host_ready")
+        and status.get("pipelined")
+        and status.get("tx_phy") == "4M"
+        and status.get("baudrate") == 2000000
+        and status.get("conn_interval") == 12
+        and status.get("packet_size") == 1024
+        and (status.get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE
+    ):
         # Three and four tied on the H750. Keep one more slot in reserve.
-        return min(3, backend.packet_count)
+        cap = 3 if max_window is None else max(1, min(3, int(max_window)))
+        return min(cap, backend.packet_count)
     return 1
 
 
@@ -92,10 +108,20 @@ class OpenOcdTcpBridge:
         backend: DapBackend,
         verbose: bool = False,
         max_packet_count: Optional[int] = None,
+        packet_count_trace: Optional[list[int]] = None,
+        *,
+        bypass_rssi_gate: bool = False,
+        negotiated_limit: Optional[int] = None,
+        connection_telemetry: Optional[list[dict]] = None,
     ) -> None:
         self.backend = backend
         self.verbose = verbose
         self._max_packet_count = None if max_packet_count is None else max(1, int(max_packet_count))
+        self._packet_count_trace = packet_count_trace
+        self._bypass_rssi_gate = bool(bypass_rssi_gate)
+        self._negotiated_limit = None if negotiated_limit is None else max(1, min(3, int(negotiated_limit)))
+        self._connection_telemetry = connection_telemetry
+        self.last_connection_telemetry: Optional[dict] = None
         self._state_cond = threading.Condition()
         self._client_state = "idle"  # "idle" | "active" | "closing"
         self._stop = threading.Event()
@@ -132,6 +158,22 @@ class OpenOcdTcpBridge:
         offer = None if self._max_packet_count is None else 1
         client_closed = threading.Event()
         target = DapSession(self.backend)
+        inflight_lock = threading.Lock()
+        inflight_count = 0
+        telemetry: dict = {
+            "offered_limit": 1,
+            "client_acked_dapp_v1": False,
+            "packet_count_replies": [],
+            "final_packet_count": self._max_packet_count or 1,
+            "peak_inflight": 0,
+            "requests_handled": 0,
+            "bypass_rssi_gate": self._bypass_rssi_gate,
+            "negotiated_limit_cap": self._negotiated_limit,
+            "status_snapshot": None,
+        }
+        self.last_connection_telemetry = telemetry
+        if self._connection_telemetry is not None:
+            self._connection_telemetry.append(telemetry)
 
         stream_cond = threading.Condition()
         stream_q: Deque[Tuple[int, bytes]] = collections.deque()
@@ -211,6 +253,7 @@ class OpenOcdTcpBridge:
                 stream_cond.notify_all()
 
         def writer_loop() -> None:
+            nonlocal inflight_count
             offered = 0
             cap = self._max_packet_count or 1
             while True:
@@ -219,23 +262,35 @@ class OpenOcdTcpBridge:
                     if item is None:
                         break
                     op, query = item
-                    rsp = op.result()
+                    try:
+                        rsp = op.result()
+                    finally:
+                        with inflight_lock:
+                            inflight_count = max(0, inflight_count - 1)
                     if client_closed.is_set():
                         continue
                     if query.startswith(_PACKET_SIZE):
                         offered = 0
                         if query == _PACKET_SIZE and offer and offer > 1 and rsp == b"\x00\x02\x00\x04":
                             offered = offer
+                            telemetry["offered_limit"] = offer
                             rsp += _PIPELINE_V1
+                        else:
+                            telemetry["offered_limit"] = 1
                     elif query.startswith(_PACKET_COUNT):
                         acknowledged = offered if query == _PACKET_COUNT + _PIPELINE_V1 else 0
                         offered = 0
                         if len(rsp) >= 3 and rsp[:2] == b"\x00\x01":
                             if acknowledged and rsp[2]:
                                 cap = min(acknowledged, rsp[2])
+                                telemetry["client_acked_dapp_v1"] = True
                             pkt_count_cap = max(1, min(cap, self.backend.packet_count))
                             if rsp[2] > pkt_count_cap:
                                 rsp = bytes([0x00, 0x01, pkt_count_cap]) + rsp[3:]
+                            telemetry["final_packet_count"] = rsp[2]
+                            telemetry["packet_count_replies"].append(rsp[2])
+                            if self._packet_count_trace is not None:
+                                self._packet_count_trace.append(rsp[2])
                     send_tcp_frame(TCP_RSP_TYPE, rsp)
                 except Exception as exc:
                     if self.verbose:
@@ -327,7 +382,9 @@ class OpenOcdTcpBridge:
                         if not drained and len(rsp) >= 2 and rsp[1] == STREAM_STATUS_OK:
                             rsp = rsp[:1] + bytes([STREAM_STATUS_STOP_TIMEOUT]) + rsp[2:]
                         send_tcp_frame(TCP_STREAM_CTRL_RSP_TYPE, rsp)
-                        if len(rsp) >= 2 and rsp[1] == STREAM_STATUS_OK:
+                        if (len(rsp) >= STREAM_STATS_RSP_SIZE and rsp[0] == subcmd
+                                and rsp[1] == STREAM_STATUS_OK and rsp[2] == 0 and stream_session_id
+                                and struct.unpack_from("<H", rsp, 4)[0] == stream_session_id):
                             stream_active = False
                             detach_stream_callback()
                     else:
@@ -345,7 +402,23 @@ class OpenOcdTcpBridge:
                 query = req if req[0] == 0 else b""
                 # Avoid PINGs for port probes and clients without discovery.
                 if query == _PACKET_SIZE and offer is None:
-                    offer = sle_pipeline_limit(self.backend)
+                    snap: dict = {}
+                    offer = sle_pipeline_limit(
+                        self.backend,
+                        bypass_rssi_gate=self._bypass_rssi_gate,
+                        max_window=self._negotiated_limit,
+                        status_out=snap,
+                    )
+                    if snap:
+                        telemetry["status_snapshot"] = {
+                            "conn_interval": snap.get("conn_interval"),
+                            "tx_phy": snap.get("tx_phy"),
+                            "mcs": snap.get("mcs"),
+                            "sle_rssi": snap.get("sle_rssi"),
+                            "baudrate": snap.get("baudrate"),
+                            "packet_size": snap.get("packet_size"),
+                            "rx_dma_active": bool((snap.get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE),
+                        }
                 if req == _PACKET_COUNT + _PIPELINE_V1:
                     req = _PACKET_COUNT
                 if req[:2] == b"\x00\x09":
@@ -353,6 +426,11 @@ class OpenOcdTcpBridge:
                 else:
                     op = target.submit(req)
                 if req[0] != 0x07:  # DAP_TransferAbort has no response.
+                    with inflight_lock:
+                        inflight_count += 1
+                        telemetry["requests_handled"] += 1
+                        if inflight_count > telemetry["peak_inflight"]:
+                            telemetry["peak_inflight"] = inflight_count
                     out_q.put((op, query))
         except (OSError, EOFError):
             pass

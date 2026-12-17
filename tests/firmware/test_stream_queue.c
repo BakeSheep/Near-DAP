@@ -29,6 +29,9 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     }
     TEST_CHECK(e528h_stream_tx_queue_depth(&q) == 15U);
     TEST_CHECK(e528h_stream_tx_queue_should_yield(&q));
+    /* P2.2: TX yield helper must NOT yield when sampler already slept on tick_sem recently. */
+    TEST_CHECK(!e528h_stream_should_tx_yield(&q, 50000U, 240000U));
+    TEST_CHECK(e528h_stream_should_tx_yield(&q, 240000U, 240000U));
     TEST_CHECK(st.batches_built == 15U && st.batches_dropped_ring == 0U);
 
     /* 16th commit drops on full ring and arms RING_DROP flag for next committed batch. */
@@ -69,17 +72,19 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     e528h_stream_tx_queue_finish_send(&q, 6U, tail_snapshot, 1U, true, false, &st);
     TEST_CHECK(q.tail == tail_snapshot && st.batches_sent == 4U);
 
-    /* Wire 64-byte STREAM_STATS layout preserves total dropped at offset 24 and 64-bit timestamps at 48/56. */
+    /* Wire 64-byte STREAM_STATS prefix + 24-byte STG1 segmented stage breakdown. */
     st.samples_captured = 100U;
     st.swd_read_cyc_min = 2400U;
     st.swd_read_cyc_max = 7200U;
     st.swd_read_cyc_sum = 480000ULL;
+    st.sle_credit_waits = 7U;
+    st.sle_credit_wait_us = 2850U;
     st.start_ts_us = 0x1122334455667788ULL;
     st.last_ts_us = 0x1122334455668899ULL;
 
     uint8_t rsp[DAP_PACKET_SIZE];
     uint16_t rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 2U, 0x0042U, 240U, &st, rsp);
-    TEST_CHECK(rsp_len == E528H_STREAM_STATS_RSP_SIZE);
+    TEST_CHECK(rsp_len == E528H_STREAM_STATS_EXT_RSP_SIZE);
     TEST_CHECK(rsp[0] == 0x03U && rsp[1] == 0U && rsp[2] == 1U && rsp[3] == 2U);
     TEST_CHECK(e528h_stream_rd_u16_le(rsp + 4U) == 0x0042U);
     TEST_CHECK(rsp[6] == 0xFFU);
@@ -90,10 +95,18 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 32U) == 10U); /* 2400 / 240 = 10 us */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 36U) == 30U); /* 7200 / 240 = 30 us */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 40U) == 20U); /* 480000 / 100 / 240 = 20 us */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 44U) == 7U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 48U) == 0x55667788U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 52U) == 0x11223344U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 56U) == 0x55668899U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 60U) == 0x11223344U);
+    /* Verify STG1 extension fields. */
+    TEST_CHECK(memcmp(rsp + 64U, "STG1", 4U) == 0);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 68U) == 1U);    /* batches_dropped_ring */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 72U) == 2U);    /* batches_dropped_tx */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 76U) == 3U);    /* batches_dropped_preempt */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 80U) == 2850U); /* sle_credit_wait_us */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 84U) == 4U);    /* sle_tx_submit_ok */
 }
 
 static uint32_t mock_target_read(uint32_t addr, uint8_t size, bool is_dp)
@@ -218,7 +231,7 @@ static void test_row300_samples_captured_32bit_wraparound(void)
     st.samples_captured = 0x100000000ULL;
     st.swd_read_cyc_sum = st.samples_captured * 4800ULL; /* 20 us avg */
     uint16_t rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 1U, 0x0010U, 240U, &st, rsp);
-    TEST_CHECK(rsp_len == E528H_STREAM_STATS_RSP_SIZE);
+    TEST_CHECK(rsp_len == E528H_STREAM_STATS_EXT_RSP_SIZE);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 8U) == 0U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 32U) == 10U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 36U) == 30U);
@@ -228,7 +241,7 @@ static void test_row300_samples_captured_32bit_wraparound(void)
     st.samples_captured = 0x100000001ULL;
     st.swd_read_cyc_sum = st.samples_captured * 4800ULL;
     rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 1U, 0x0010U, 240U, &st, rsp);
-    TEST_CHECK(rsp_len == E528H_STREAM_STATS_RSP_SIZE);
+    TEST_CHECK(rsp_len == E528H_STREAM_STATS_EXT_RSP_SIZE);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 8U) == 1U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 40U) == 20U);
 }

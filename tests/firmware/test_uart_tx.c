@@ -182,8 +182,29 @@ static void test_fw_m3_enter_reentry_guard(void)
     TEST_CHECK(pending_baud == 2000000U);
 }
 
+static void test_host_only_sample_evidence(void)
+{
+    e528h_uart_stream_evidence_t st = { 0 };
+    uint8_t frame[28] = { [0] = 1U, [4] = 0xffU, [5] = 0xffU, [8] = 8U, [20] = 1U, [22] = 4U };
+    e528h_uart_stream_observe(&st, 65535U, frame, sizeof(frame));
+    frame[4] = 0U;
+    frame[5] = 0U;
+    frame[6] = 1U;
+    frame[8] = 9U;
+    e528h_uart_stream_observe(&st, 0U, frame, sizeof(frame));
+    TEST_CHECK(st.first_frame == 65535U && st.last_frame == 65536U && st.discontinuities == 0U);
+    TEST_CHECK(st.first_sample == 8U && st.end_sample == 10U && st.samples == 2U);
+    e528h_uart_stream_observe(&st, 0U, frame, sizeof(frame));
+    e528h_uart_stream_observe(&st, 1U, frame, 4U);
+    frame[4] = 1U;
+    frame[8] = 11U;
+    e528h_uart_stream_observe(&st, 1U, frame, sizeof(frame));
+    TEST_CHECK(st.discontinuities == 3U);
+}
+
 int main(void)
 {
+    test_host_only_sample_evidence();
     test_fast_r4_uart_isolation();
     test_fw_h7_irq_tx_cookies_and_deadline();
     test_fw_m9_tx_ring_atomic_waiter();

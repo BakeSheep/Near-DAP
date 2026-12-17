@@ -5,6 +5,9 @@
  */
 
 #include "protocol/bin_frame.h"
+#ifdef E528H_RF_LAB
+#include "services/rf_lab.h"
+#endif
 #include <string.h>
 
 #if defined(__GNUC__) && !defined(NEAR_DAP_HOST_TEST)
@@ -95,6 +98,11 @@ BIN_SRAM_FUNC uint32_t e528h_bin_encode_stream_inplace(uint8_t *raw, uint16_t se
 
 bool e528h_bin_cmd_allows_nack(uint8_t type)
 {
+#ifdef E528H_RF_LAB
+    if (type == E528H_BIN_CMD_RF_POWER) {
+        return true;
+    }
+#endif
     return type >= E528H_BIN_CMD_PING && type <= E528H_BIN_CMD_REBOOT &&
            type != E528H_BIN_CMD_TRANSFER_ABORT && type != E528H_BIN_CMD_STREAM_DATA;
 }
@@ -417,6 +425,29 @@ void e528h_bin_pipeline_store_cache(e528h_bin_pipeline_t *pipe, uint8_t type, ui
     }
 }
 
+static inline uint32_t get_u32_le(const uint8_t *src)
+{
+    return (uint32_t)src[0] | ((uint32_t)src[1] << 8U) | ((uint32_t)src[2] << 16U) | ((uint32_t)src[3] << 24U);
+}
+
+static bool valid_aligned_mem_read(uint8_t size, uint32_t addr)
+{
+    if (size != 1U && size != 2U && size != 4U) {
+        return false;
+    }
+    if ((size == 2U && (addr & 1U) != 0U) || (size == 4U && (addr & 3U) != 0U)) {
+        return false;
+    }
+    return e528h_bin_sle_addr_is_safe_reread(addr);
+}
+
+bool e528h_bin_sle_addr_is_safe_reread(uint32_t addr)
+{
+    /* Cortex-M Code (0x00000000..0x1FFFFFFF) and SRAM (0x20000000..0x3FFFFFFF) are side-effect-free on re-read.
+     * Peripheral (0x40000000+), External device, and PPB/CoreSight MMIO may have read-clear or FIFO side effects. */
+    return addr < 0x40000000U;
+}
+
 bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint16_t len)
 {
     if (payload == NULL || len == 0U) {
@@ -424,14 +455,17 @@ bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint1
     }
     if (type == E528H_BIN_CMD_STREAM_CTRL_SLE) {
         uint8_t subcmd = payload[0];
-        if (subcmd == 0x02U || subcmd == 0x03U) { /* STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS */
+        if (subcmd == 0x03U) { /* STREAM_SUBCMD_STATS */
             return true;
         }
-        if (subcmd == 0x04U) { /* STREAM_SUBCMD_MEM_OP: op=0 READ only */
-            return len >= 2U && payload[1] == 0U;
+        if (subcmd == 0x04U) { /* STREAM_SUBCMD_MEM_OP: strictly aligned READ in safe memory */
+            if (len < 12U || payload[1] != 0U) {
+                return false;
+            }
+            return valid_aligned_mem_read(payload[2], get_u32_le(payload + 4U));
         }
-        if (subcmd == 0x05U) { /* STREAM_SUBCMD_MEM_OP_BATCH: only if no WRITE entry (op==1) */
-            if (len < 4U) {
+        if (subcmd == 0x05U) { /* STREAM_SUBCMD_MEM_OP_BATCH: strictly all-READ in safe memory */
+            if (len < 4U || payload[3] != 0U) {
                 return false;
             }
             uint8_t count = payload[1];
@@ -439,7 +473,8 @@ bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint1
                 return false;
             }
             for (uint8_t i = 0U; i < count; i++) {
-                if (payload[4U + (uint16_t)i * 10U] == 1U) {
+                const uint8_t *ep = payload + 4U + (size_t)i * 10U;
+                if (ep[0] != 0U || !valid_aligned_mem_read(ep[1], get_u32_le(ep + 2U))) {
                     return false;
                 }
             }
@@ -451,8 +486,6 @@ bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint1
         switch (payload[0]) {
             case 0x00U: /* ID_DAP_Info */
             case 0x01U: /* ID_DAP_HostStatus */
-            case 0x02U: /* ID_DAP_Connect */
-            case 0x03U: /* ID_DAP_Disconnect */
             case 0x04U: /* ID_DAP_TransferConfigure */
             case 0x11U: /* ID_DAP_SWJ_Clock */
             case 0x13U: /* ID_DAP_SWD_Configure */
@@ -464,27 +497,58 @@ bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint1
     return false;
 }
 
-void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us)
+uint64_t e528h_bin_sle_cmd_expire_us(uint8_t type, const uint8_t *payload, uint16_t len)
 {
-    if (pipe == NULL) {
-        return;
+    if (type == E528H_BIN_CMD_STREAM_CTRL_SLE && payload != NULL && len >= 1U && payload[0] == 0x02U) {
+        /* STREAM_SUBCMD_STOP covers Target 800 ms stop + 600 ms reply retry + 250 ms UART drain + margin. */
+        return E528H_BIN_STOP_INFLIGHT_EXPIRE_US;
     }
-    for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
-        uint64_t ttl = pipe->sle_inflight[i].idempotent ? E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US
-                                                        : E528H_BIN_INFLIGHT_EXPIRE_US;
-        if (pipe->sle_inflight[i].active && !pipe->sle_inflight[i].completing &&
-            now_us >= pipe->sle_inflight[i].sent_us && (now_us - pipe->sle_inflight[i].sent_us) > ttl) {
-            pipe->sle_inflight[i].active = false;
-        }
+    if (e528h_bin_sle_cmd_is_idempotent(type, payload, len)) {
+        return E528H_BIN_READ_INFLIGHT_EXPIRE_US;
     }
+    return E528H_BIN_INFLIGHT_EXPIRE_US;
 }
 
-bool e528h_bin_pipeline_sle_has_active(e528h_bin_pipeline_t *pipe, uint64_t now_us)
+uint32_t e528h_bin_pipeline_expire_sle_ex(e528h_bin_pipeline_t *pipe, uint64_t now_us, bool *expired_unknown_out)
+{
+    if (expired_unknown_out != NULL) {
+        *expired_unknown_out = false;
+    }
+    if (pipe == NULL) {
+        return 0U;
+    }
+    uint32_t expired = 0U;
+    for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
+        uint64_t ttl = pipe->sle_inflight[i].expire_us;
+        if (ttl == 0ULL) {
+            ttl = pipe->sle_inflight[i].idempotent ? E528H_BIN_READ_INFLIGHT_EXPIRE_US : E528H_BIN_INFLIGHT_EXPIRE_US;
+        }
+        if (pipe->sle_inflight[i].active && !pipe->sle_inflight[i].completing &&
+            now_us >= pipe->sle_inflight[i].sent_us && (now_us - pipe->sle_inflight[i].sent_us) > ttl) {
+            if (!pipe->sle_inflight[i].idempotent && expired_unknown_out != NULL) {
+                *expired_unknown_out = true;
+            }
+            pipe->sle_inflight[i].active = false;
+            expired++;
+        }
+    }
+    return expired;
+}
+
+void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us)
+{
+    (void)e528h_bin_pipeline_expire_sle_ex(pipe, now_us, NULL);
+}
+
+bool e528h_bin_pipeline_sle_has_active_ex(e528h_bin_pipeline_t *pipe, uint64_t now_us, bool *expired_unknown_out)
 {
     if (pipe == NULL) {
+        if (expired_unknown_out != NULL) {
+            *expired_unknown_out = false;
+        }
         return false;
     }
-    e528h_bin_pipeline_expire_sle(pipe, now_us);
+    (void)e528h_bin_pipeline_expire_sle_ex(pipe, now_us, expired_unknown_out);
     for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
         if (pipe->sle_inflight[i].active) {
             return true;
@@ -493,14 +557,65 @@ bool e528h_bin_pipeline_sle_has_active(e528h_bin_pipeline_t *pipe, uint64_t now_
     return false;
 }
 
-bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us)
+bool e528h_bin_pipeline_sle_has_active(e528h_bin_pipeline_t *pipe, uint64_t now_us)
+{
+    return e528h_bin_pipeline_sle_has_active_ex(pipe, now_us, NULL);
+}
+
+bool e528h_bin_pipeline_sle_is_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us,
+                                           bool *expired_unknown_out)
 {
     if (pipe == NULL) {
+        if (expired_unknown_out != NULL) {
+            *expired_unknown_out = false;
+        }
         return false;
     }
-    e528h_bin_pipeline_expire_sle(pipe, now_us);
+    (void)e528h_bin_pipeline_expire_sle_ex(pipe, now_us, expired_unknown_out);
     for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
         if (pipe->sle_inflight[i].active && pipe->sle_inflight[i].type == type && pipe->sle_inflight[i].seq == seq) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us)
+{
+    return e528h_bin_pipeline_sle_is_inflight_ex(pipe, type, seq, now_us, NULL);
+}
+
+bool e528h_bin_pipeline_sle_mark_inflight_meta(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
+                                               uint8_t subcmd, uint8_t stream_flags, uint16_t expected_sid,
+                                               bool pre_stream_dap_owned, uint32_t link_generation, uint64_t now_us,
+                                               uint64_t expire_us, bool idempotent, bool *expired_unknown_out)
+{
+    if (pipe == NULL) {
+        if (expired_unknown_out != NULL) {
+            *expired_unknown_out = false;
+        }
+        return false;
+    }
+    (void)e528h_bin_pipeline_expire_sle_ex(pipe, now_us, expired_unknown_out);
+    for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
+        if (!pipe->sle_inflight[i].active) {
+            pipe->sle_inflight[i] = (e528h_bin_sle_inflight_t){
+                .active = true,
+                .type = type,
+                .subcmd = subcmd,
+                .stream_flags = stream_flags,
+                .completing = false,
+                .idempotent = idempotent,
+                .pre_stream_dap_owned = pre_stream_dap_owned,
+                .seq = seq,
+                .expected_sid = expected_sid,
+                .tag = tag,
+                .link_generation = link_generation,
+                .sent_us = now_us,
+                .expire_us = expire_us != 0ULL
+                                 ? expire_us
+                                 : (idempotent ? E528H_BIN_READ_INFLIGHT_EXPIRE_US : E528H_BIN_INFLIGHT_EXPIRE_US),
+            };
             return true;
         }
     }
@@ -511,33 +626,143 @@ bool e528h_bin_pipeline_sle_mark_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t
                                              uint8_t subcmd, uint32_t link_generation, uint64_t now_us,
                                              bool idempotent)
 {
-    if (pipe == NULL) {
-        return false;
-    }
-    e528h_bin_pipeline_expire_sle(pipe, now_us);
-    for (uint8_t i = 0U; i < E528H_BIN_INFLIGHT_SLOTS; i++) {
-        if (!pipe->sle_inflight[i].active) {
-            pipe->sle_inflight[i] = (e528h_bin_sle_inflight_t){
-                .active = true,
-                .type = type,
-                .subcmd = subcmd,
-                .completing = false,
-                .idempotent = idempotent,
-                .seq = seq,
-                .tag = tag,
-                .link_generation = link_generation,
-                .sent_us = now_us,
-            };
-            return true;
-        }
-    }
-    return false;
+    uint64_t expire_us =
+        (type == E528H_BIN_CMD_STREAM_CTRL_SLE && subcmd == 0x02U)
+            ? E528H_BIN_STOP_INFLIGHT_EXPIRE_US
+            : (idempotent ? E528H_BIN_READ_INFLIGHT_EXPIRE_US : E528H_BIN_INFLIGHT_EXPIRE_US);
+    return e528h_bin_pipeline_sle_mark_inflight_meta(pipe, type, seq, tag, subcmd, 0U, 0U, false, link_generation,
+                                                     now_us, expire_us, idempotent, NULL);
 }
 
 bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
                                           uint8_t subcmd, uint32_t link_generation, uint64_t now_us)
 {
     return e528h_bin_pipeline_sle_mark_inflight_ex(pipe, type, seq, tag, subcmd, link_generation, now_us, false);
+}
+
+void e528h_bin_sle_session_reset(e528h_bin_sle_session_t *sess)
+{
+    if (sess != NULL) {
+        (void)memset(sess, 0, sizeof(*sess));
+    }
+}
+
+void e528h_bin_sle_session_note_dap_sent(e528h_bin_sle_session_t *sess, uint8_t dap_cmd)
+{
+    if (sess == NULL) {
+        return;
+    }
+    /* ID_DAP_Info (0x00) is read-only; ID_DAP_Disconnect (0x03) releases ownership on confirmed reply. */
+    if (dap_cmd != 0x00U && dap_cmd != 0x03U) {
+        sess->remote_dap_owned = true;
+    }
+}
+
+bool e528h_bin_sle_session_note_dap_reply(e528h_bin_sle_session_t *sess, uint8_t dap_cmd, const uint8_t *rsp,
+                                          uint16_t rsp_len, bool has_other_inflight)
+{
+    if (sess == NULL || dap_cmd != 0x03U) {
+        return false;
+    }
+    if (rsp == NULL || rsp_len < 2U || rsp[0] != 0x03U || rsp[1] != 0x00U) {
+        sess->remote_state_unknown = true;
+        return false;
+    }
+    if (sess->active_stream_sid == 0U && !has_other_inflight) {
+        sess->remote_dap_owned = false;
+        return true;
+    }
+    return false;
+}
+
+void e528h_bin_sle_session_note_start_reply(e528h_bin_sle_session_t *sess, uint32_t link_gen, uint8_t stream_flags,
+                                            bool pre_stream_dap_owned, const uint8_t *rsp, uint16_t rsp_len)
+{
+    if (sess == NULL) {
+        return;
+    }
+    bool ok = (rsp != NULL && rsp_len >= 10U && rsp[0] == 0x01U && rsp[1] == 0x00U);
+    uint16_t sid = ok ? e528h_get_u16_le(rsp + 8U) : 0U;
+    if (ok && sid != 0U) {
+        /* E528H_STREAM_FLAG_KEEP_CONNECTED = (1<<2), E528H_STREAM_FLAG_SYNTHETIC = (1<<3). */
+        bool port_acquired = (stream_flags & (1U << 3U)) == 0U;
+        bool keep_connected = (stream_flags & (1U << 2U)) != 0U;
+        sess->active_stream_sid = sid;
+        sess->active_stream_link_gen = link_gen;
+        sess->active_stream_port_acquired = port_acquired;
+        sess->active_stream_keep_connected = keep_connected;
+        sess->pre_stream_dap_owned = pre_stream_dap_owned;
+        if (port_acquired) {
+            sess->remote_dap_owned = true;
+        }
+        return;
+    }
+    if (sess->active_stream_sid == 0U) {
+        /* Failed START preserves pre-existing DAP ownership (aligned with arbiter.c FW-M21). */
+        sess->remote_dap_owned = pre_stream_dap_owned;
+    }
+}
+
+bool e528h_bin_sle_session_note_stop_reply(e528h_bin_sle_session_t *sess, uint32_t link_gen, uint16_t expected_sid,
+                                           const uint8_t *rsp, uint16_t rsp_len, bool uart_drained,
+                                           bool finished_ok)
+{
+    if (sess == NULL) {
+        return false;
+    }
+    bool valid_hdr = (finished_ok && uart_drained && rsp != NULL && rsp_len >= 6U && rsp[0] == 0x02U &&
+                      rsp[1] == 0x00U && rsp[2] == 0U);
+    if (!valid_hdr) {
+        sess->remote_state_unknown = true;
+        return false;
+    }
+    uint16_t rsp_sid = e528h_get_u16_le(rsp + 4U);
+    if (expected_sid == 0U) {
+        /* Duplicate or idle STOP must never clear independent DAP ownership. */
+        return true;
+    }
+    if (sess->active_stream_sid != expected_sid || sess->active_stream_link_gen != link_gen ||
+        rsp_sid != expected_sid) {
+        sess->remote_state_unknown = true;
+        return false;
+    }
+    sess->active_stream_sid = 0U;
+    sess->active_stream_link_gen = 0U;
+    if (!sess->active_stream_port_acquired) {
+        /* Synthetic stream never acquired or released the SWD port. */
+        sess->remote_dap_owned = sess->pre_stream_dap_owned;
+    } else if (sess->active_stream_keep_connected) {
+        /* KEEP_CONNECTED retains Target SWD ownership until explicit valid DAP_Disconnect. */
+        sess->remote_dap_owned = true;
+    } else {
+        /* AUTO_ATTACH non-KEEP_CONNECTED released Target SWD port on clean STOP. */
+        sess->remote_dap_owned = false;
+    }
+    sess->active_stream_port_acquired = false;
+    sess->active_stream_keep_connected = false;
+    sess->pre_stream_dap_owned = false;
+    return true;
+}
+
+void e528h_bin_sle_session_note_unknown(e528h_bin_sle_session_t *sess)
+{
+    if (sess != NULL) {
+        sess->remote_state_unknown = true;
+    }
+}
+
+void e528h_bin_sle_session_on_disconnect(e528h_bin_sle_session_t *sess)
+{
+    /* Target aborts stream and releases SWD automatically on SLE disconnect. */
+    e528h_bin_sle_session_reset(sess);
+}
+
+bool e528h_bin_sle_session_is_dirty(const e528h_bin_sle_session_t *sess, bool has_sle_inflight)
+{
+    if (sess == NULL) {
+        return has_sle_inflight;
+    }
+    return sess->remote_dap_owned || sess->remote_state_unknown || sess->active_stream_sid != 0U || has_sle_inflight;
 }
 
 e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag)

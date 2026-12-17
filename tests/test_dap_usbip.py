@@ -6,11 +6,13 @@
 
 from __future__ import annotations
 
+import collections
 import ctypes
 import io
 import json
 import os
 import pathlib
+import queue
 import socket
 import struct
 import sys
@@ -989,7 +991,7 @@ class TestNearDapUsbip(unittest.TestCase):
                         self.assertEqual(receive(first)[1][0], 0)
                         reply(first, near_dap.TCP_RSP_TYPE, b"\x00\x00")
                     self.assertEqual(receive(first), (near_dap.TCP_STREAM_CTRL_REQ_TYPE, b"\x01"))
-                    reply(first, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x01\x00")
+                    reply(first, near_dap.TCP_STREAM_CTRL_RSP_TYPE, start_rsp)
                     self.assertEqual(receive(first), (near_dap.TCP_STREAM_CTRL_REQ_TYPE, b"\x03"))
 
                     replacement, _ = listener.accept()
@@ -1002,7 +1004,7 @@ class TestNearDapUsbip(unittest.TestCase):
                             reply(first, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x03\x00")
                         except OSError:
                             pass
-                        reply(replacement, near_dap.TCP_STREAM_CTRL_RSP_TYPE, b"\x02\x00")
+                        reply(replacement, near_dap.TCP_STREAM_CTRL_RSP_TYPE, stop_rsp)
                         for _ in range(2):
                             self.assertEqual(receive(replacement)[1], b"\x06\x00\x01\x00\x02")
 
@@ -1014,12 +1016,14 @@ class TestNearDapUsbip(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
+        start_rsp = struct.pack("<B7xH22x", 1, 7)
+        stop_rsp = struct.pack("<B3xH58x", 2, 7)
         worker = threading.Thread(target=probe, daemon=True)
         worker.start()
         backend = near_dap.WifiTcpDapBackend("127.0.0.1", listener.getsockname()[1], pipeline_depth=2, timeout_s=0.75)
         try:
             self.assertEqual(backend.exchange(b"\x07"), b"")  # Legacy peer has no response-free abort support.
-            self.assertEqual(backend.stream_ctrl_raw(b"\x01"), b"\x01\x00")
+            self.assertEqual(backend.stream_ctrl_raw(b"\x01"), start_rsp)
             old_socket = backend._sock
             with self.assertRaises(TimeoutError):
                 backend.stream_ctrl_raw(b"\x03", timeout_s=0.05)
@@ -1038,7 +1042,7 @@ class TestNearDapUsbip(unittest.TestCase):
             backend._drop_socket(old_socket, "late cleanup of previous socket")
             send_stop_reply.set()
             stop_thread.join(timeout=2)
-            self.assertEqual(stopped, [b"\x02\x00"])
+            self.assertEqual(stopped, [stop_rsp])
             self.assertFalse(backend._stream_active)
 
             missing = [backend.submit_async(b"\x06\x00\x01\x00\x02") for _ in range(2)]
@@ -3204,7 +3208,8 @@ class TestNearDapUsbip(unittest.TestCase):
                      conn_interval=12, packet_size=1024, features=dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE)
         backend.last_status = dict(ready, host_ready=False, conn_interval=0)
         backend.query_status = Mock(return_value=ready)
-        bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, backend)
+        packet_counts = []
+        bridge = near_dap.OpenOcdTcpBridge("127.0.0.1", 0, backend, packet_count_trace=packet_counts)
         thread = threading.Thread(target=bridge.serve_forever, daemon=True)
         thread.start()
 
@@ -3224,6 +3229,7 @@ class TestNearDapUsbip(unittest.TestCase):
                     self.assertEqual(exchange(c, b"\x00\xfeDAPP\x01"), bytes((0, 1, limit)))
                     exchange(c, b"\x00\xff")
             self.assertEqual(backend.query_status.call_count, 3)
+            self.assertEqual(packet_counts, [1, 3, 3, 1, 1, 1, 1, 1, 1])
             backend.last_status = ready
             stale = [None, TimeoutError(), dict(ready, features=0), dict(ready, tx_phy="1M"),
                      dict(ready, conn_interval=32)]
@@ -3281,34 +3287,89 @@ class TestNearDapUsbip(unittest.TestCase):
                 t_tcp.join(timeout=2.0)
 
     def test_stream_ctrl_exchange_timeout_crc_err_seq_recovery(self) -> None:
-        # Bug SLE-3: after a timeout, if Host expired the old seq and NACKs with CRC_ERR,
-        # idempotent STOP/STATS must allocate a fresh seq to recover, while normal CRC_ERR
-        # and non-idempotent START keep reusing the original seq.
+        # P1.3: after a timeout, if Host expired the old seq and NACKs with CRC_ERR,
+        # strictly side-effect-free STATS and safe-address (<0x40000000) aligned READ ops
+        # allocate a fresh seq, while STOP reconciles via STATS + SID before any fresh-seq retry,
+        # and START / WRITE / EXPECT / peripheral / unaligned reads never blindly re-sequence.
         def make_stub() -> near_dap.SerialDapBackend:
             b = object.__new__(near_dap.SerialDapBackend)
             b._binary_mode = True
             b.wireless = True
             b._next_seq = 10
             b._pending_lock = threading.Lock()
+            b._stream_ctrl_lock = threading.Lock()
+            b._packet_size = 512
+            b._stream_active = True
+            b._active_stream_sid = 7
+            b._stream_stop_pending_verify = False
+            b.last_stream_stop_reconciled = False
             return b
 
-        b_stop = make_stub()
-        seen_stop_seqs: list[int] = []
+        # 1) Classification matrix matches C firmware e528h_bin_sle_cmd_is_idempotent()
+        cls = near_dap.SerialDapBackend
+        self.assertTrue(cls._is_idempotent_stream_ctrl(bytes([near_dap.STREAM_SUBCMD_STATS])))
+        self.assertFalse(cls._is_idempotent_stream_ctrl(bytes([near_dap.STREAM_SUBCMD_STOP])))
+        self.assertFalse(cls._is_idempotent_stream_ctrl(bytes([near_dap.STREAM_SUBCMD_START, 0])))
+        self.assertTrue(
+            cls._is_idempotent_stream_ctrl(
+                near_dap.encode_stream_mem_op_req(0x20000000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+            )
+        )
+        self.assertTrue(
+            cls._is_idempotent_stream_ctrl(
+                near_dap.encode_stream_mem_op_req(0x08000000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+            )
+        )
+        # Peripheral / MMIO (>= 0x40000000), unaligned, short payload, WRITE, and EXPECT are rejected
+        self.assertFalse(
+            cls._is_idempotent_stream_ctrl(
+                near_dap.encode_stream_mem_op_req(0x40000000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+            )
+        )
+        self.assertFalse(
+            cls._is_idempotent_stream_ctrl(
+                near_dap.encode_stream_mem_op_req(0x40010000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+            )
+        )
+        self.assertFalse(
+            cls._is_idempotent_stream_ctrl(
+                near_dap.encode_stream_mem_op_req(0x20000000, op=near_dap.STREAM_MEM_OP_WRITE, size=4)
+            )
+        )
+        self.assertFalse(cls._is_idempotent_stream_ctrl(bytes([near_dap.STREAM_SUBCMD_MEM_OP, near_dap.STREAM_MEM_OP_READ])))
+        unaligned_read = struct.pack("<BBBBII", near_dap.STREAM_SUBCMD_MEM_OP, near_dap.STREAM_MEM_OP_READ, 4, 0, 0x20000002, 0)
+        self.assertFalse(cls._is_idempotent_stream_ctrl(unaligned_read))
+        batch_ok = struct.pack("<BBBB", dap_constants.STREAM_SUBCMD_MEM_OP_BATCH, 1, 0, 0) + struct.pack(
+            "<BBII", near_dap.STREAM_MEM_OP_READ, 4, 0x20000000, 0
+        )
+        batch_expect = struct.pack("<BBBB", dap_constants.STREAM_SUBCMD_MEM_OP_BATCH, 1, 0, 0) + struct.pack(
+            "<BBII", 2, 4, 0x20000000, 0x1234
+        )
+        batch_periph = struct.pack("<BBBB", dap_constants.STREAM_SUBCMD_MEM_OP_BATCH, 1, 0, 0) + struct.pack(
+            "<BBII", near_dap.STREAM_MEM_OP_READ, 4, 0x40011000, 0
+        )
+        self.assertTrue(cls._is_idempotent_stream_ctrl(batch_ok))
+        self.assertFalse(cls._is_idempotent_stream_ctrl(batch_expect))
+        self.assertFalse(cls._is_idempotent_stream_ctrl(batch_periph))
 
-        def fake_stop_cmd(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
-            seen_stop_seqs.append(seq)
-            if len(seen_stop_seqs) == 1:
+        # 2) STATS re-sequences after timeout + CRC_ERR
+        b_stats = make_stub()
+        seen_stats_seqs: list[int] = []
+
+        def fake_stats_cmd(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_stats_seqs.append(seq)
+            if len(seen_stats_seqs) == 1:
                 return None  # Timed out waiting for SLE reply
-            if len(seen_stop_seqs) == 2:
+            if len(seen_stats_seqs) == 2:
                 return (near_dap.BIN_STATUS_CRC_ERR, b"")  # Host expired old seq
             return (near_dap.BIN_STATUS_OK, bytes([payload[0], near_dap.STREAM_STATUS_OK]))
 
-        b_stop._bin_command_active = fake_stop_cmd
-        rsp = b_stop._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_STOP]), retries=3)
-        self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_STOP, near_dap.STREAM_STATUS_OK]))
-        self.assertEqual(seen_stop_seqs, [10, 10, 11])
+        b_stats._bin_command_active = fake_stats_cmd
+        rsp = b_stats._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_STATS]), retries=3)
+        self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_STATS, near_dap.STREAM_STATUS_OK]))
+        self.assertEqual(seen_stats_seqs, [10, 10, 11])
 
-        # Normal CRC_ERR without prior timeout keeps the same seq
+        # 3) Normal CRC_ERR without prior timeout keeps the same seq (even for STOP)
         b_crc = make_stub()
         seen_crc_seqs: list[int] = []
 
@@ -3323,7 +3384,72 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_STOP, near_dap.STREAM_STATUS_OK]))
         self.assertEqual(seen_crc_seqs, [10, 10])
 
-        # Non-idempotent START must NOT allocate a new seq after timeout+CRC_ERR
+        # 4) stream_stop() reconciles via STATS after timeout+CRC_ERR:
+        # 4a) Target already stopped (running=0, same SID) -> no blind fresh-seq STOP issued
+        b_rec_done = make_stub()
+        rec_done_log: list[tuple[int, int]] = []
+
+        def fake_rec_done(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            rec_done_log.append((payload[0], seq))
+            if payload[0] == near_dap.STREAM_SUBCMD_STOP:
+                return None if len(rec_done_log) == 1 else (near_dap.BIN_STATUS_CRC_ERR, b"")
+            return (near_dap.BIN_STATUS_OK, struct.pack("<BBBBH58x", near_dap.STREAM_SUBCMD_STATS, 0, 0, 1, 7))
+
+        b_rec_done._bin_command_active = fake_rec_done
+        st_done = b_rec_done.stream_stop()
+        self.assertFalse(st_done["running"])
+        self.assertTrue(st_done.get("reconciled_via_stats"))
+        self.assertFalse(b_rec_done._stream_active)
+        self.assertEqual(rec_done_log, [(near_dap.STREAM_SUBCMD_STOP, 10), (near_dap.STREAM_SUBCMD_STOP, 10), (near_dap.STREAM_SUBCMD_STATS, 11)])
+
+        # 4b) Target still running same SID -> STATS verifies SID, then issues 1 bounded fresh-seq STOP
+        b_rec_run = make_stub()
+        rec_run_log: list[tuple[int, int]] = []
+
+        def fake_rec_run(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            rec_run_log.append((payload[0], seq))
+            if payload[0] == near_dap.STREAM_SUBCMD_STOP and seq == 10:
+                return None if len(rec_run_log) == 1 else (near_dap.BIN_STATUS_CRC_ERR, b"")
+            if payload[0] == near_dap.STREAM_SUBCMD_STATS:
+                return (near_dap.BIN_STATUS_OK, struct.pack("<BBBBH58x", near_dap.STREAM_SUBCMD_STATS, 0, 1, 1, 7))
+            return (near_dap.BIN_STATUS_OK, struct.pack("<BBBBH58x", near_dap.STREAM_SUBCMD_STOP, 0, 0, 1, 7))
+
+        b_rec_run._bin_command_active = fake_rec_run
+        st_run = b_rec_run.stream_stop()
+        self.assertEqual(st_run["subcmd"], near_dap.STREAM_SUBCMD_STOP)
+        self.assertFalse(st_run["running"])
+        self.assertFalse(b_rec_run._stream_active)
+        self.assertEqual(
+            rec_run_log,
+            [
+                (near_dap.STREAM_SUBCMD_STOP, 10),
+                (near_dap.STREAM_SUBCMD_STOP, 10),
+                (near_dap.STREAM_SUBCMD_STATS, 11),
+                (near_dap.STREAM_SUBCMD_STOP, 12),
+            ],
+        )
+
+        # 4c) Target running a DIFFERENT SID -> never issues blind STOP, keeps _stream_active=True
+        b_rec_other = make_stub()
+        rec_other_log: list[tuple[int, int]] = []
+
+        def fake_rec_other(_cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            rec_other_log.append((payload[0], seq))
+            if payload[0] == near_dap.STREAM_SUBCMD_STOP:
+                return None if len(rec_other_log) == 1 else (near_dap.BIN_STATUS_CRC_ERR, b"")
+            return (near_dap.BIN_STATUS_OK, struct.pack("<BBBBH58x", near_dap.STREAM_SUBCMD_STATS, 0, 1, 1, 99))
+
+        b_rec_other._bin_command_active = fake_rec_other
+        with self.assertRaises(TimeoutError):
+            b_rec_other.stream_stop()
+        self.assertTrue(b_rec_other._stream_active)
+        self.assertTrue(b_rec_other._stream_stop_pending_verify)
+        self.assertEqual(
+            rec_other_log,
+            [(near_dap.STREAM_SUBCMD_STOP, 10), (near_dap.STREAM_SUBCMD_STOP, 10), (near_dap.STREAM_SUBCMD_STATS, 11)],
+        )
+
+        # 5) Non-idempotent START must NOT allocate a new seq after timeout+CRC_ERR
         b_start = make_stub()
         seen_start_seqs: list[int] = []
 
@@ -3336,7 +3462,7 @@ class TestNearDapUsbip(unittest.TestCase):
             b_start._stream_ctrl_exchange(bytes([near_dap.STREAM_SUBCMD_START, 0]), retries=3)
         self.assertEqual(seen_start_seqs, [10, 10, 10])
 
-        # Idempotent read-only MEM_OP gets an extra resync shot even when CRC_ERR lands on the final retry.
+        # 6) Safe-address read-only MEM_OP gets an extra resync shot even when CRC_ERR lands on the final retry.
         b_mem = make_stub()
         seen_mem_seqs: list[int] = []
         mem_read_req = near_dap.encode_stream_mem_op_req(0x20000000, op=near_dap.STREAM_MEM_OP_READ, size=4)
@@ -3354,7 +3480,41 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertEqual(rsp, bytes([near_dap.STREAM_SUBCMD_MEM_OP, near_dap.STREAM_STATUS_OK]))
         self.assertEqual(seen_mem_seqs, [10, 10, 10, 11])
 
-        # Weak-signal RSSI (< -75 dBm) gates off SLE TCP pipelining.
+        # 7) Peripheral-address MEM_OP read must NOT allocate a fresh seq after timeout+CRC_ERR
+        b_periph = make_stub()
+        seen_periph_seqs: list[int] = []
+        periph_req = near_dap.encode_stream_mem_op_req(0x40010000, op=near_dap.STREAM_MEM_OP_READ, size=4)
+
+        def fake_periph_cmd(_cmd: int, _payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+            seen_periph_seqs.append(seq)
+            return None if len(seen_periph_seqs) == 1 else (near_dap.BIN_STATUS_CRC_ERR, b"")
+
+        b_periph._bin_command_active = fake_periph_cmd
+        with self.assertRaises(TimeoutError):
+            b_periph._stream_ctrl_exchange(periph_req, retries=3)
+        self.assertEqual(seen_periph_seqs, [10, 10, 10])
+
+        # 8) Synthesized DAP_Disconnect (03 00) on link failure is NEVER marked confirmed
+        b_disc = make_stub()
+        b_disc._resolve_stop = threading.Event()
+        b_disc._retry_tail = None
+        b_disc._pending = {}
+        b_disc._submit_lock = threading.Lock()
+        b_disc.verbose = False
+        b_disc.last_disconnect_confirmed = None
+        b_disc.last_disconnect_synthetic = False
+        op_fail = near_dap.backends._BinaryPipelinedOp(near_dap.BIN_CMD_DAP_SLE, 20, bytes([0x03]))
+        op_fail.deliver(near_dap.BIN_STATUS_SLE_LINK, b"")
+        self.assertEqual(b_disc._await_binary_op(op_fail), bytes([0x03, 0x00]))
+        self.assertTrue(b_disc.last_disconnect_synthetic)
+        self.assertFalse(b_disc.last_disconnect_confirmed)
+        op_ok = near_dap.backends._BinaryPipelinedOp(near_dap.BIN_CMD_DAP_SLE, 21, bytes([0x03]))
+        op_ok.deliver(near_dap.BIN_STATUS_OK, bytes([0x03, 0x00]))
+        self.assertEqual(b_disc._await_binary_op(op_ok), bytes([0x03, 0x00]))
+        self.assertFalse(b_disc.last_disconnect_synthetic)
+        self.assertTrue(b_disc.last_disconnect_confirmed)
+
+        # 9) Weak-signal RSSI (< -75 dBm) gates off SLE TCP pipelining.
         from near_dap.tcp_bridge import sle_pipeline_limit
 
         weak_backend = near_dap.MockDapBackend("NEARDAP-WEAK", packet_size=1024, packet_count=6)
@@ -3369,6 +3529,96 @@ class TestNearDapUsbip(unittest.TestCase):
             conn_interval=12, packet_size=1024, features=dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE, sle_rssi=-60,
         ))
         self.assertEqual(sle_pipeline_limit(weak_backend), 3)
+
+    def test_p1_normal_paths_30_rounds_and_exit_ack(self) -> None:
+        # P1.1/P1.3 acceptance: 30 rounds across normal STOP->EXIT, KEEP_CONNECTED->Disconnect,
+        # synthetic stream, duplicate STOP, and immediate re-START with zero timeouts and clean EXIT_BIN ack.
+        var = near_dap.StreamVar(0x20000000, 4)
+
+        class LoopDevice:
+            def __init__(self) -> None:
+                self.running = False
+                self.sid = 0
+                self.exit_timeouts: list[float] = []
+
+            def handle(self, cmd: int, payload: bytes, timeout_s: float = 1.5, seq: int = 0):
+                if cmd == near_dap.BIN_CMD_EXIT_BIN:
+                    self.exit_timeouts.append(timeout_s)
+                    return (near_dap.BIN_STATUS_OK, b"")
+                if cmd == near_dap.BIN_CMD_STREAM_CTRL_SLE:
+                    sub = payload[0]
+                    if sub == near_dap.STREAM_SUBCMD_START:
+                        self.running = True
+                        self.sid = (self.sid + 1) & 0xFFFF or 1
+                        rsp = struct.pack(
+                            "<BBBBHHHHIIIII",
+                            sub, 0, 2, 1, 10, 50, self.sid, 0,
+                            0x6BA02477, 40_000_000, 40_000, 1_000_000, 0x23000052,
+                        )
+                        return (near_dap.BIN_STATUS_OK, rsp)
+                    if sub == near_dap.STREAM_SUBCMD_STOP:
+                        self.running = False
+                        rsp = struct.pack("<BBBBH58x", sub, 0, 0, 1, self.sid)
+                        return (near_dap.BIN_STATUS_OK, rsp)
+                    if sub == near_dap.STREAM_SUBCMD_STATS:
+                        rsp = struct.pack("<BBBBH58x", sub, 0, 1 if self.running else 0, 1, self.sid)
+                        return (near_dap.BIN_STATUS_OK, rsp)
+                return (near_dap.BIN_STATUS_OK, bytes([payload[0], 0]))
+
+        dev = LoopDevice()
+        for idx in range(30):
+            b = object.__new__(near_dap.SerialDapBackend)
+            b._binary_mode = True
+            b.wireless = True
+            b._next_seq = 1
+            b._pending_lock = threading.Lock()
+            b._pending = {}
+            b._submit_lock = threading.Lock()
+            b._retry_window = threading.Condition(b._submit_lock)
+            b._retry_tail = None
+            b._resolve_stop = threading.Event()
+            b._resolve_q = queue.Queue()
+            b._resolve_thread = None
+            b._tx_thread = None
+            b._rx_thread = None
+            b._tx_stop = threading.Event()
+            b._tx_cond = threading.Condition()
+            b._tx_queue = collections.deque()
+            b._rx_stop = threading.Event()
+            b._serial = Mock()
+            b._stream_cond = threading.Condition()
+            b._stream_queue = collections.deque()
+            b._stream_ctrl_lock = threading.Lock()
+            b._packet_size = 512
+            b._stream_active = False
+            b._active_stream_sid = None
+            b._stream_stop_pending_verify = False
+            b.last_stream_stop_reconciled = False
+            b.last_exit_ack = None
+            b.last_exit_status = None
+            b._bin_command_active = dev.handle
+
+            flags = dap_constants.STREAM_FLAG_SYNTHETIC if (idx % 3 == 0) else (
+                dap_constants.STREAM_FLAG_KEEP_CONNECTED if (idx % 3 == 1) else dap_constants.STREAM_FLAG_AUTO_ATTACH
+            )
+            st1 = b.stream_start([var], 1000, flags=flags)
+            self.assertEqual(st1["status"], near_dap.STREAM_STATUS_OK)
+            stop1 = b.stream_stop()
+            self.assertFalse(stop1["running"])
+            self.assertEqual(stop1["session_id"], st1["session_id"])
+            # Duplicate STOP and immediate re-START both stay clean
+            stop_dup = b.stream_stop()
+            self.assertFalse(stop_dup["running"])
+            st2 = b.stream_start([var], 1000, flags=flags)
+            self.assertNotEqual(st2["session_id"], st1["session_id"])
+            stop2 = b.stream_stop()
+            self.assertFalse(stop2["running"])
+            self.assertFalse(b._stream_active)
+            b.close()
+            self.assertTrue(b.last_exit_ack)
+            self.assertEqual(b.last_exit_status, near_dap.BIN_STATUS_OK)
+        self.assertEqual(len(dev.exit_timeouts), 30)
+        self.assertTrue(all(t >= 0.70 for t in dev.exit_timeouts))
 
 
 if __name__ == "__main__":

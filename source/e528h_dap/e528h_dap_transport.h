@@ -199,9 +199,17 @@ uint16_t e528h_dap_sle_stream_limit(uint32_t generation);
 bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size);
 bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], uint16_t *rsp_len, uint32_t timeout_ms);
 bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
-                               uint32_t *credit_waits_out, const volatile bool *abort_flag);
+                               uint32_t *credit_waits_out, uint32_t *credit_wait_us_out,
+                               const volatile bool *abort_flag);
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots);
 void e528h_dap_sle_set_stream_interval_boost(bool active);
+void e528h_dap_sle_set_stream_interval_boost_for(bool active, uint32_t link_gen, uint32_t stream_token);
+void e528h_dap_sle_ensure_param_settled(bool force_restore_now);
+bool e528h_dap_sle_set_rate_policy(uint8_t mode, uint8_t fixed_tier);
+bool e528h_dap_sle_set_flash_freeze(bool frozen);
+void e528h_dap_sle_set_active_stream_sid(uint16_t sid, uint32_t link_gen);
+void e528h_dap_sle_on_stream_stop_confirmed(uint32_t link_gen);
+void e528h_dap_sle_ensure_rate_recovered(void);
 bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist);
 bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist);
 bool e528h_dap_sle_unpair_all(void);

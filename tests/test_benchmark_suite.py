@@ -634,7 +634,10 @@ class BenchmarkSuiteOfflineTests(unittest.TestCase):
             self.assertEqual(mock._nreset_pulses, 2)
 
             burn = run_burnin_bench(mock, self.profile, mode="wired", swd_khz=8000, duration_s=0.15)
-            self.assertTrue(burn["zero_loss"])
+            # This fixture delivers every frame, but runs below the requested 5000 Hz.
+            self.assertTrue(burn["delivery_ok"])
+            self.assertFalse(burn["timing_ok"])
+            self.assertFalse(burn["zero_loss"])
             self.assertGreater(burn["pc_e2e"]["rx_samples"], 0)
         finally:
             mock.close()
@@ -685,7 +688,10 @@ class BenchmarkSuiteOfflineTests(unittest.TestCase):
             self.assertGreater(len(res["sampling"]["cases"]), 8)
             self.assertEqual(res["inline_mem_op"]["verify_ok"], 6)
             self.assertEqual(res["recovery"]["recovered"], 2)
-            self.assertTrue(res["burnin_45s"]["zero_loss"])
+            # This fixture delivers every frame, but runs below the requested 6500 Hz.
+            self.assertTrue(res["burnin_45s"]["delivery_ok"])
+            self.assertFalse(res["burnin_45s"]["timing_ok"])
+            self.assertFalse(res["burnin_45s"]["zero_loss"])
         finally:
             bridge.stop()
             t.join(timeout=2.0)
@@ -777,6 +783,9 @@ class BenchmarkSuiteOfflineTests(unittest.TestCase):
             backend_factory=_make_mock,
         )
 
+        self.assertNotIn("failure", sle_mode)
+        self.assertNotIn("failure", wired_mode)
+        self.assertEqual(sle_mode["inline_mem_op"]["verify_ok"], 15)
         step1 = {"target": self.profile.to_metadata(), "modes": {"sle": sle_mode}}
         step2 = {
             "target": self.profile.to_metadata(),

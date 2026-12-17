@@ -230,6 +230,93 @@ static void test_ctrl_reply_credit_priority_and_weak_rssi_restore_gate(void)
     TEST_CHECK(e528h_sle_intv_should_restore(0, 0x0CU, 0x20U));
     TEST_CHECK(e528h_sle_intv_should_restore((int8_t)E528H_SLE_RSSI_UNKNOWN, 0x0CU, 0x20U));
     TEST_CHECK(!e528h_sle_intv_should_restore(-35, 0x20U, 0x20U));
+
+    /* Unified stream TX gate reserves credits 1 and 2 for pending control replies, never blocking STOP drain. */
+    TEST_CHECK(e528h_sle_stream_tx_gate(0U, 0U) == E528H_SLE_STREAM_TX_WAIT_CREDIT);
+    TEST_CHECK(e528h_sle_stream_tx_gate(0U, 1U) == E528H_SLE_STREAM_TX_OK);
+    TEST_CHECK(e528h_sle_stream_tx_gate(1U, 0U) == E528H_SLE_STREAM_TX_YIELD_CTRL);
+    TEST_CHECK(e528h_sle_stream_tx_gate(1U, 1U) == E528H_SLE_STREAM_TX_YIELD_CTRL);
+    TEST_CHECK(e528h_sle_stream_tx_gate(1U, 2U) == E528H_SLE_STREAM_TX_YIELD_CTRL);
+    TEST_CHECK(e528h_sle_stream_tx_gate(1U, 3U) == E528H_SLE_STREAM_TX_OK);
+}
+
+static void test_p1_2_param_ctrl_serialization_and_faults(void)
+{
+    e528h_sle_param_ctrl_t ctrl;
+    bool stable = false;
+    e528h_sle_param_ctrl_reset(&ctrl, 1U, 0U, 0x0CU);
+
+    /* 1. Request 0x20, inject wrong-slot 0x0C OK first -> must stay inflight; then 0x20 OK -> confirmed! */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 1U, 0U, 0x20U, E528H_SLE_PARAM_REASON_USER, 0U, 1000ULL,
+                                             500000ULL, &stable));
+    TEST_CHECK(!stable && ctrl.inflight && ctrl.inflight_target == 0x20U);
+    /* Single-in-flight guard blocks overlapping requests. */
+    TEST_CHECK(!e528h_sle_param_begin_request(&ctrl, 1U, 0U, 0x0CU, E528H_SLE_PARAM_REASON_STREAM_RESTORE, 0U,
+                                              2000ULL, 500000ULL, &stable));
+    TEST_CHECK(e528h_sle_param_on_event(&ctrl, 1U, 0U, true, 0U, true, 0x0CU));
+    TEST_CHECK(ctrl.inflight && ctrl.current_intv == 0x0CU && !ctrl.boost_active);
+    /* Empty/invalid param callback also cannot confirm. */
+    TEST_CHECK(e528h_sle_param_on_event(&ctrl, 1U, 0U, true, 0U, false, 0U));
+    TEST_CHECK(ctrl.inflight);
+    /* Matching 0x20 confirms cleanly. */
+    TEST_CHECK(e528h_sle_param_on_event(&ctrl, 1U, 0U, true, 0U, true, 0x20U));
+    TEST_CHECK(!ctrl.inflight && !ctrl.last_failed && ctrl.current_confirmed && ctrl.current_intv == 0x20U);
+
+    /* 2. Already stable at 0x20 -> skips air update. */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 1U, 0U, 0x20U, E528H_SLE_PARAM_REASON_USER, 0U, 3000ULL,
+                                             500000ULL, &stable));
+    TEST_CHECK(stable && !ctrl.inflight);
+
+    /* 3. Request boost to 0x20 from 0x0C: only wrong-slot 0x0C arrives -> timeout -> boost_active stays false! */
+    e528h_sle_param_ctrl_reset(&ctrl, 2U, 0U, 0x0CU);
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 2U, 0U, 0x20U, E528H_SLE_PARAM_REASON_STREAM_BOOST, 42U, 10000ULL,
+                                             250000ULL, &stable));
+    TEST_CHECK(e528h_sle_param_on_event(&ctrl, 2U, 0U, true, 0U, true, 0x0CU));
+    TEST_CHECK(ctrl.inflight && !ctrl.boost_active);
+    TEST_CHECK(e528h_sle_param_poll_timeout(&ctrl, 260000ULL));
+    TEST_CHECK(!ctrl.inflight && ctrl.last_failed && !ctrl.boost_active && ctrl.current_intv == 0x0CU);
+
+    /* 4. Submit failure (SDK busy) clears inflight and never sets boost_active=true. */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 2U, 0U, 0x20U, E528H_SLE_PARAM_REASON_STREAM_BOOST, 43U, 300000ULL,
+                                             250000ULL, &stable));
+    e528h_sle_param_submit_failed(&ctrl, 2U, 0U, 0x80000001U);
+    TEST_CHECK(!ctrl.inflight && ctrl.last_failed && !ctrl.boost_active);
+
+    /* 5. Back-to-back STOP -> immediate START cancels deferred restore and reuses stable 0x20! */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 2U, 0U, 0x20U, E528H_SLE_PARAM_REASON_STREAM_BOOST, 44U, 400000ULL,
+                                             250000ULL, &stable));
+    TEST_CHECK(e528h_sle_param_on_event(&ctrl, 2U, 0U, true, 0U, true, 0x20U));
+    TEST_CHECK(ctrl.boost_active && ctrl.pre_stream_intv == 0x0CU);
+    TEST_CHECK(e528h_sle_param_schedule_restore(&ctrl, 2U, 0U, 44U, -35, 0x20U, 500000ULL,
+                                                E528H_SLE_PARAM_RESTORE_DEFER_US));
+    TEST_CHECK(!ctrl.boost_active && ctrl.pending_restore && ctrl.pending_restore_target == 0x0CU);
+    /* Next START arrives 10 ms later (before defer expires): cancels pending restore and stays at 0x20! */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 2U, 0U, 0x20U, E528H_SLE_PARAM_REASON_STREAM_BOOST, 45U, 510000ULL,
+                                             250000ULL, &stable));
+    TEST_CHECK(stable && !ctrl.inflight && ctrl.boost_active && !ctrl.pending_restore &&
+               ctrl.pre_stream_intv == 0x0CU);
+
+    /* 6. STOP followed by idle past defer -> take_pending yields STREAM_RESTORE to 0x0C. */
+    TEST_CHECK(e528h_sle_param_schedule_restore(&ctrl, 2U, 0U, 45U, -35, 0x20U, 600000ULL,
+                                                E528H_SLE_PARAM_RESTORE_DEFER_US));
+    uint16_t pend_target = 0U;
+    e528h_sle_param_reason_t pend_reason = E528H_SLE_PARAM_REASON_NONE;
+    uint32_t pend_tok = 0U;
+    TEST_CHECK(!e528h_sle_param_take_pending(&ctrl, 700000ULL, false, &pend_target, &pend_reason, &pend_tok));
+    TEST_CHECK(e528h_sle_param_take_pending(&ctrl, 750000ULL, false, &pend_target, &pend_reason, &pend_tok));
+    TEST_CHECK(pend_target == 0x0CU && pend_reason == E528H_SLE_PARAM_REASON_STREAM_RESTORE && pend_tok == 45U);
+
+    /* 7. Stale epoch callback (conn_id reused on new epoch) is rejected. */
+    TEST_CHECK(!e528h_sle_param_on_event(&ctrl, 1U, 0U, true, 0U, true, 0x10U));
+    TEST_CHECK(ctrl.current_intv == 0x20U);
+
+    /* 8. Weak RSSI (< -75 dBm) skips restoring 0x0C without losing saved user_intv / pre_stream_intv. */
+    TEST_CHECK(e528h_sle_param_begin_request(&ctrl, 2U, 0U, 0x20U, E528H_SLE_PARAM_REASON_STREAM_BOOST, 46U, 800000ULL,
+                                             250000ULL, &stable));
+    TEST_CHECK(!e528h_sle_param_schedule_restore(&ctrl, 2U, 0U, 46U, -85, 0x20U, 900000ULL,
+                                                 E528H_SLE_PARAM_RESTORE_DEFER_US));
+    TEST_CHECK(!ctrl.boost_active && !ctrl.pending_restore && ctrl.user_intv == 0x0CU &&
+               ctrl.pre_stream_intv == 0x0CU);
 }
 
 int main(void)
@@ -241,6 +328,7 @@ int main(void)
     test_fw_m18_unknown_rssi_filtering();
     test_fw_m19_interval_boost_lifecycle();
     test_ctrl_reply_credit_priority_and_weak_rssi_restore_gate();
+    test_p1_2_param_ctrl_serialization_and_faults();
     (void)printf("test_sle_state: PASS\n");
     return 0;
 }

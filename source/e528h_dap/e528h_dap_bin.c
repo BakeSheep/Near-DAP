@@ -9,6 +9,9 @@
 #include "e528h_dap_transport.h"
 #include "protocol/bin_frame.h"
 #include "services/identify.h"
+#ifdef E528H_RF_LAB
+#include "services/rf_lab.h"
+#endif
 #include "transport/uart0.h"
 #include "transport/uart0_state.h"
 #include "DAP.h"
@@ -31,6 +34,8 @@
 #define BIN_HOST_CTRL_GET_STATS 0U
 #define BIN_HOST_CTRL_SET_SINK_ONLY 1U
 #define BIN_HOST_CTRL_RESET_STATS 2U
+#define BIN_HOST_CTRL_SET_RATE_POLICY 3U
+#define BIN_HOST_CTRL_SET_FLASH_FREEZE 4U
 
 #define BIN_RX_DMA_POLL_MIN_US 150U
 #define BIN_RX_DMA_POLL_ACTIVE_US 200U
@@ -75,8 +80,9 @@ static volatile bool g_bin_wired_used;
 static bool g_bin_wired_session_paused;
 static uint8_t g_session_nonce[BIN_SESSION_NONCE_SIZE];
 static bool g_session_nonce_valid;
-static volatile bool g_sle_session_used;
+static e528h_bin_sle_session_t g_sle_session;
 static volatile uint16_t g_sle_stream_session_id;
+static uint32_t g_sle_stream_token;
 static volatile uint64_t g_sle_stream_keepalive_us;
 static volatile uint64_t g_sle_stream_pending_keepalive_us;
 static uint32_t g_sle_dap_sequence;
@@ -138,10 +144,15 @@ static bool handle_sle_duplicate(uint8_t type, uint16_t seq)
 {
     uint8_t status;
     uint16_t len;
+    bool expired_unknown = false;
     /* A completion cannot move from in-flight to cached between these two checks. */
     (void)osal_mutex_lock(&g_bin_state_mutex);
     bool hit = e528h_bin_pipeline_lookup_cache(&g_pipeline, type, seq, &status, &len, g_cached_rsp_copy);
-    bool active = !hit && e528h_bin_pipeline_sle_is_inflight(&g_pipeline, type, seq, uapi_tcxo_get_us());
+    bool active = !hit && e528h_bin_pipeline_sle_is_inflight_ex(&g_pipeline, type, seq, uapi_tcxo_get_us(),
+                                                               &expired_unknown);
+    if (expired_unknown) {
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
+    }
     osal_mutex_unlock(&g_bin_state_mutex);
     if (hit) {
         e528h_uart0_send_frame(type, status, seq, g_cached_rsp_copy, len);
@@ -151,8 +162,12 @@ static bool handle_sle_duplicate(uint8_t type, uint16_t seq)
 
 static bool has_active_sle_inflight(void)
 {
+    bool expired_unknown = false;
     (void)osal_mutex_lock(&g_bin_state_mutex);
-    bool active = e528h_bin_pipeline_sle_has_active(&g_pipeline, uapi_tcxo_get_us());
+    bool active = e528h_bin_pipeline_sle_has_active_ex(&g_pipeline, uapi_tcxo_get_us(), &expired_unknown);
+    if (expired_unknown) {
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
+    }
     osal_mutex_unlock(&g_bin_state_mutex);
     return active;
 }
@@ -186,13 +201,24 @@ static uint32_t next_sle_dap_tag(bool native)
     return kind | (++g_sle_dap_sequence & SLE_TAG_DAP_SEQUENCE_MASK);
 }
 
-static bool mark_sle_inflight(uint8_t type, uint16_t seq, uint32_t tag, uint8_t subcmd, bool idempotent)
+static bool mark_sle_inflight(uint8_t type, uint16_t seq, uint32_t tag, uint8_t subcmd, uint8_t stream_flags,
+                              uint16_t expected_sid, uint64_t expire_us, bool idempotent, uint32_t *link_gen_out)
 {
     uint64_t now = uapi_tcxo_get_us();
     uint32_t gen = e528h_dap_sle_link_generation();
+    bool expired_unknown = false;
     (void)osal_mutex_lock(&g_bin_state_mutex);
-    bool added = e528h_bin_pipeline_sle_mark_inflight_ex(&g_pipeline, type, seq, tag, subcmd, gen, now, idempotent);
+    bool pre_dap_owned = g_sle_session.remote_dap_owned;
+    bool added = e528h_bin_pipeline_sle_mark_inflight_meta(
+        &g_pipeline, type, seq, tag, subcmd, stream_flags, expected_sid, pre_dap_owned, gen, now, expire_us,
+        idempotent, &expired_unknown);
+    if (expired_unknown) {
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
+    }
     osal_mutex_unlock(&g_bin_state_mutex);
+    if (link_gen_out != NULL) {
+        *link_gen_out = gen;
+    }
     return added;
 }
 
@@ -224,8 +250,13 @@ static bool check_and_nack_data_seq(uint8_t type, uint16_t seq, bool send_expect
 static bool check_and_nack_stream_ctrl_seq(uint8_t type, uint16_t seq)
 {
     uint64_t now = uapi_tcxo_get_us();
+    bool expired_unknown = false;
     (void)osal_mutex_lock(&g_bin_state_mutex);
-    bool any_inflight = (g_wired_pending != 0U) || e528h_bin_pipeline_sle_has_active(&g_pipeline, now);
+    bool any_inflight = (g_wired_pending != 0U) ||
+                        e528h_bin_pipeline_sle_has_active_ex(&g_pipeline, now, &expired_unknown);
+    if (expired_unknown) {
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
+    }
     e528h_bin_seq_result_t res = e528h_bin_pipeline_check_ctrl_seq(&g_pipeline, seq, true, any_inflight);
     osal_mutex_unlock(&g_bin_state_mutex);
     if (res != E528H_BIN_SEQ_OK) {
@@ -238,8 +269,13 @@ static bool check_and_nack_stream_ctrl_seq(uint8_t type, uint16_t seq)
 static bool accept_ctrl_seq(uint8_t type, uint16_t seq)
 {
     uint64_t now = uapi_tcxo_get_us();
+    bool expired_unknown = false;
     (void)osal_mutex_lock(&g_bin_state_mutex);
-    bool any_inflight = (g_wired_pending != 0U) || e528h_bin_pipeline_sle_has_active(&g_pipeline, now);
+    bool any_inflight = (g_wired_pending != 0U) ||
+                        e528h_bin_pipeline_sle_has_active_ex(&g_pipeline, now, &expired_unknown);
+    if (expired_unknown) {
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
+    }
     e528h_bin_seq_result_t res = e528h_bin_pipeline_accept_ctrl_seq(&g_pipeline, type, seq, any_inflight);
     osal_mutex_unlock(&g_bin_state_mutex);
     if (res != E528H_BIN_SEQ_OK) {
@@ -402,8 +438,11 @@ void e528h_dap_bin_sle_disconnected(void)
     if (had_stream) {
         g_sle_stream_session_id = 0U;
     }
+    e528h_bin_sle_session_on_disconnect(&g_sle_session);
+    g_sle_stream_token = 0U;
     osal_irq_restore(irq);
     /* Wake TX / space waiters outside irq_lock (FW-H1). */
+    e528h_dap_sle_set_flash_freeze(false);
     if (had_stream) {
         e528h_uart0_stream_abort();
     }
@@ -419,9 +458,11 @@ static void switch_uart0_to_binary(uint32_t baudrate)
 
     unsigned int irq = osal_irq_lock();
     g_sle_stream_session_id = 0U;
+    g_sle_stream_token = 0U;
     g_sle_stream_keepalive_us = 0ULL;
     g_sle_stream_pending_keepalive_us = 0ULL;
     g_bin_wired_used = false;
+    e528h_bin_sle_session_reset(&g_sle_session);
     osal_irq_restore(irq);
     reset_pipeline_state();
 
@@ -546,19 +587,27 @@ static bool retire_bin_session(void)
     }
 
     bool sle_inflight = has_active_sle_inflight();
+    (void)osal_mutex_lock(&g_bin_state_mutex);
     unsigned int irq = osal_irq_lock();
-    bool sle_dirty = g_sle_session_used || g_sle_stream_session_id != 0U || sle_inflight;
+    bool sle_dirty = e528h_bin_sle_session_is_dirty(&g_sle_session, sle_inflight) || g_sle_stream_session_id != 0U;
+    uint32_t active_link_gen = g_sle_session.active_stream_link_gen;
+    uint32_t active_stream_token = g_sle_stream_token;
     g_sle_stream_session_id = 0U;
+    g_sle_stream_token = 0U;
     g_sle_stream_keepalive_us = 0ULL;
     g_sle_stream_pending_keepalive_us = 0ULL;
     g_bin_wired_used = false;
-    g_sle_session_used = false;
+    e528h_bin_sle_session_reset(&g_sle_session);
     osal_irq_restore(irq);
+    osal_mutex_unlock(&g_bin_state_mutex);
     e528h_uart0_host_stream_set_sink_only(false);
+    e528h_dap_sle_set_flash_freeze(false);
     e528h_uart0_stream_abort();
-    e528h_dap_sle_set_stream_interval_boost(false);
     if (sle_dirty) {
+        e528h_dap_sle_set_stream_interval_boost_for(false, active_link_gen, active_stream_token);
         e528h_dap_sle_restart_host_link();
+    } else {
+        e528h_dap_sle_set_stream_interval_boost_for(false, e528h_dap_sle_link_generation(), active_stream_token);
     }
     reset_pipeline_state();
     return e528h_uart0_stream_drain(BIN_TX_DRAIN_TIMEOUT_US);
@@ -586,15 +635,24 @@ static int bin_sle_reply_task(void *arg)
         bool control = false;
         bool stream_started = false;
         bool stream_start_failed = false;
-        bool stream_stopped = false;
+        bool stream_stop_reply = false;
+        bool stream_stop_hdr_ok = false;
         uint8_t op_type = 0U;
+        uint8_t op_subcmd = 0U;
+        uint8_t op_stream_flags = 0U;
         uint16_t op_seq = 0U;
+        uint16_t op_expected_sid = 0U;
+        bool op_pre_dap_owned = false;
         uint32_t wired_gen = 0U;
         uint32_t link_gen = 0U;
-        bool disconnected_dap = false;
+        uint32_t stop_stream_token = 0U;
+        bool expired_unknown = false;
 
         (void)osal_mutex_lock(&g_bin_state_mutex);
-        e528h_bin_pipeline_expire_sle(&g_pipeline, uapi_tcxo_get_us());
+        (void)e528h_bin_pipeline_expire_sle_ex(&g_pipeline, uapi_tcxo_get_us(), &expired_unknown);
+        if (expired_unknown) {
+            e528h_bin_sle_session_note_unknown(&g_sle_session);
+        }
         e528h_bin_sle_inflight_t *op = e528h_bin_pipeline_sle_find_by_tag(&g_pipeline, seq32);
         if (e528h_uart0_is_active() && !g_wired_retiring && op != NULL &&
             g_pipeline.wired_generation == g_wired_generation && op->link_generation == e528h_dap_sle_link_generation()) {
@@ -602,34 +660,50 @@ static int bin_sle_reply_task(void *arg)
             if (!control || (rsp_len >= 2U && g_async_rsp[0] == op->subcmd)) {
                 valid_reply = true;
                 op_type = op->type;
+                op_subcmd = op->subcmd;
+                op_stream_flags = op->stream_flags;
                 op_seq = op->seq;
+                op_expected_sid = op->expected_sid;
+                op_pre_dap_owned = op->pre_stream_dap_owned;
                 wired_gen = g_pipeline.wired_generation;
                 link_gen = op->link_generation;
+                stop_stream_token = g_sle_stream_token;
                 op->completing = true;
-                if (control && g_async_rsp[1] == STREAM_STATUS_OK) {
-                    if (g_async_rsp[0] == STREAM_SUBCMD_START && rsp_len >= 10U) {
+                if (control && op_subcmd == STREAM_SUBCMD_START) {
+                    if (g_async_rsp[1] == STREAM_STATUS_OK && rsp_len >= 10U) {
                         uint16_t sid = e528h_get_u16_le(g_async_rsp + 8U);
+                        if (sid != 0U) {
+                            unsigned int irq = osal_irq_lock();
+                            g_sle_stream_session_id = sid;
+                            g_sle_stream_token = seq32;
+                            g_sle_stream_keepalive_us = g_sle_stream_pending_keepalive_us;
+                            osal_irq_restore(irq);
+                            e528h_uart0_host_stream_set_session_id(sid);
+                            e528h_dap_sle_set_active_stream_sid(sid, link_gen);
+                            stream_started = true;
+                        } else {
+                            stream_start_failed = true;
+                        }
+                    } else if (g_sle_stream_session_id == 0U) {
                         unsigned int irq = osal_irq_lock();
-                        g_sle_stream_session_id = sid;
-                        g_sle_stream_keepalive_us = g_sle_stream_pending_keepalive_us;
+                        g_sle_stream_pending_keepalive_us = 0ULL;
                         osal_irq_restore(irq);
-                        e528h_uart0_host_stream_set_session_id(sid);
-                        stream_started = true;
-                    } else if (g_async_rsp[0] == STREAM_SUBCMD_STOP) {
+                        stream_start_failed = true;
+                    }
+                } else if (control && op_subcmd == STREAM_SUBCMD_STOP) {
+                    stream_stop_reply = true;
+                    uint16_t rsp_sid = (rsp_len >= 6U) ? e528h_get_u16_le(g_async_rsp + 4U) : 0U;
+                    stream_stop_hdr_ok = (rsp_len >= 6U && g_async_rsp[1] == STREAM_STATUS_OK && g_async_rsp[2] == 0U &&
+                                          (op_expected_sid == 0U || rsp_sid == op_expected_sid));
+                    if (stream_stop_hdr_ok && op_expected_sid != 0U) {
+                        /* Stop accepting further stream data into UART0 while draining already-queued frames. */
                         unsigned int irq = osal_irq_lock();
                         g_sle_stream_session_id = 0U;
                         g_sle_stream_keepalive_us = 0ULL;
                         g_sle_stream_pending_keepalive_us = 0ULL;
                         osal_irq_restore(irq);
-                        stream_stopped = true;
                     }
-                } else if (control && g_async_rsp[0] == STREAM_SUBCMD_START && g_sle_stream_session_id == 0U) {
-                    unsigned int irq = osal_irq_lock();
-                    g_sle_stream_pending_keepalive_us = 0ULL;
-                    osal_irq_restore(irq);
-                    stream_start_failed = true;
                 }
-                disconnected_dap = !control && op->subcmd == ID_DAP_Disconnect;
             }
         }
         /* Release g_bin_state_mutex BEFORE blocking stream drain or UART TX (FW-H4). */
@@ -638,6 +712,7 @@ static int bin_sle_reply_task(void *arg)
         if (!valid_reply) {
             continue;
         }
+        bool uart_drained = true;
         if (stream_started) {
             e528h_dap_led_clear_error();
             e528h_dap_led_note_stream(E528H_STREAM_SINK_SLE);
@@ -645,30 +720,45 @@ static int bin_sle_reply_task(void *arg)
             if (g_async_rsp[1] == STREAM_STATUS_SWD_FAIL || g_async_rsp[1] == STREAM_STATUS_TIMER_FAIL) {
                 e528h_dap_led_note_error();
             }
-            e528h_dap_sle_set_stream_interval_boost(false);
-        } else if (stream_stopped) {
+            e528h_dap_sle_set_stream_interval_boost_for(false, link_gen, seq32);
+        } else if (stream_stop_reply && stream_stop_hdr_ok) {
             e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
-            if (!e528h_uart0_stream_drain(BIN_STREAM_DRAIN_TIMEOUT_US)) {
+            uart_drained = e528h_uart0_stream_drain(BIN_STREAM_DRAIN_TIMEOUT_US);
+            if (!uart_drained) {
                 g_async_rsp[1] = STREAM_STATUS_STOP_TIMEOUT;
             }
         }
         bool still_valid = false;
+        bool stop_committed_clean = false;
         (void)osal_mutex_lock(&g_bin_state_mutex);
         if (e528h_uart0_is_active() && !g_wired_retiring && wired_gen == g_wired_generation) {
             still_valid = e528h_bin_pipeline_sle_finish(&g_pipeline, seq32, wired_gen,
                                                         e528h_dap_sle_link_generation(), g_async_rsp, rsp_len);
-            if (still_valid && disconnected_dap && g_sle_stream_session_id == 0U &&
-                !e528h_bin_pipeline_sle_has_active(&g_pipeline, uapi_tcxo_get_us())) {
-                g_sle_session_used = false;
+            if (still_valid) {
+                if (control && op_subcmd == STREAM_SUBCMD_START) {
+                    e528h_bin_sle_session_note_start_reply(&g_sle_session, link_gen, op_stream_flags,
+                                                           op_pre_dap_owned, g_async_rsp, rsp_len);
+                } else if (stream_stop_reply) {
+                    stop_committed_clean = e528h_bin_sle_session_note_stop_reply(
+                        &g_sle_session, link_gen, op_expected_sid, g_async_rsp, rsp_len, uart_drained, true);
+                    if (stop_committed_clean && op_expected_sid != 0U) {
+                        g_sle_stream_token = 0U;
+                    }
+                } else if (!control && op_subcmd == ID_DAP_Disconnect) {
+                    bool other_inflight = e528h_bin_pipeline_sle_has_active(&g_pipeline, uapi_tcxo_get_us());
+                    (void)e528h_bin_sle_session_note_dap_reply(&g_sle_session, op_subcmd, g_async_rsp, rsp_len,
+                                                               other_inflight);
+                }
             }
         }
         osal_mutex_unlock(&g_bin_state_mutex);
         if (still_valid) {
             e528h_uart0_send_sle_reply(wired_gen, link_gen, op_type, op_seq, g_async_rsp, rsp_len);
-        }
-        if (stream_stopped) {
-            /* Trigger async interval restore AFTER STOP reply is enqueued to PC. */
-            e528h_dap_sle_set_stream_interval_boost(false);
+            if (stream_stop_reply && stop_committed_clean && op_expected_sid != 0U) {
+                /* Schedule deferred interval restore & rate recovery AFTER a confirmed clean STOP reply. */
+                e528h_dap_sle_on_stream_stop_confirmed(link_gen);
+                e528h_dap_sle_set_stream_interval_boost_for(false, link_gen, stop_stream_token);
+            }
         }
     }
     return 0;
@@ -831,7 +921,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (g_wired_pending == 0U && is_fast_inline_wired_dap(payload[0])) {
                 if (payload[0] != ID_DAP_Info) {
                     g_bin_wired_used = true;
-                    if (!g_sle_session_used && !g_bin_wired_session_paused) {
+                    if (!e528h_bin_sle_session_is_dirty(&g_sle_session, false) && !g_bin_wired_session_paused) {
                         g_bin_wired_session_paused = true;
                         e528h_dap_sle_set_wired_session_busy(true);
                     }
@@ -845,7 +935,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (queue_wired_command(seq, payload, len, native)) {
                 if (payload[0] != ID_DAP_Info) {
                     g_bin_wired_used = true;
-                    if (!g_sle_session_used && !g_bin_wired_session_paused) {
+                    if (!e528h_bin_sle_session_is_dirty(&g_sle_session, false) && !g_bin_wired_session_paused) {
                         g_bin_wired_session_paused = true;
                         e528h_dap_sle_set_wired_session_busy(true);
                     }
@@ -867,9 +957,15 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             if (!check_and_nack_data_seq(type, seq, true)) {
                 return BIN_ACTION_CONTINUE;
             }
+            if (payload[0] != ID_DAP_Info && payload[0] != ID_DAP_Disconnect) {
+                /* Wait for any pending interval restore and post-STOP rate recovery before interactive DAP. */
+                e528h_dap_sle_ensure_param_settled(true);
+                e528h_dap_sle_ensure_rate_recovered();
+            }
             uint32_t tag = next_sle_dap_tag(native);
             bool idempotent = e528h_bin_sle_cmd_is_idempotent(type, payload, len);
-            if (!mark_sle_inflight(type, seq, tag, payload[0], idempotent)) {
+            uint64_t expire_us = e528h_bin_sle_cmd_expire_us(type, payload, len);
+            if (!mark_sle_inflight(type, seq, tag, payload[0], 0U, 0U, expire_us, idempotent, NULL)) {
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
@@ -879,7 +975,9 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_SLE_LINK, seq, NULL, 0U);
             } else if (payload[0] != ID_DAP_Info && payload[0] != ID_DAP_Disconnect) {
                 e528h_dap_led_note_command(E528H_STREAM_SINK_SLE, payload[0]);
-                g_sle_session_used = true;
+                (void)osal_mutex_lock(&g_bin_state_mutex);
+                e528h_bin_sle_session_note_dap_sent(&g_sle_session, payload[0]);
+                osal_mutex_unlock(&g_bin_state_mutex);
                 if (g_bin_wired_session_paused) {
                     g_bin_wired_session_paused = false;
                     e528h_dap_sle_set_wired_session_busy(false);
@@ -994,6 +1092,10 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             }
             const uint8_t *fwd_payload = payload;
             bool pre_boosted = false;
+            uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
+            uint32_t boost_link_gen = e528h_dap_sle_link_generation();
+            uint8_t stream_flags = (payload[0] == STREAM_SUBCMD_START && len >= 3U) ? payload[2] : 0U;
+            uint16_t expected_sid = (payload[0] == STREAM_SUBCMD_STOP) ? g_sle_stream_session_id : 0U;
             if (payload[0] == STREAM_SUBCMD_START && g_sle_stream_session_id == 0U) {
                 if (e528h_dap_stream_session_active(wired_session) || !e528h_uart0_stream_tx_idle()) {
                     advance_seq_locked_wrapper(seq);
@@ -1020,14 +1122,15 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 g_sle_stream_pending_keepalive_us = ka_us;
                 osal_irq_restore(irq);
                 /* Boost SLE interval to 4.00 ms BEFORE Target begins high-rate sampling. */
-                e528h_dap_sle_set_stream_interval_boost(true);
+                e528h_dap_sle_set_stream_interval_boost_for(true, boost_link_gen, tag);
                 pre_boosted = true;
             }
-            uint32_t tag = SLE_TAG_STREAM_CTRL | (uint32_t)++g_sle_ctrl_sequence;
             bool idempotent = e528h_bin_sle_cmd_is_idempotent(type, payload, len);
-            if (!mark_sle_inflight(type, seq, tag, payload[0], idempotent)) {
+            uint64_t expire_us = e528h_bin_sle_cmd_expire_us(type, payload, len);
+            if (!mark_sle_inflight(type, seq, tag, payload[0], stream_flags, expected_sid, expire_us, idempotent,
+                                   &boost_link_gen)) {
                 if (pre_boosted) {
-                    e528h_dap_sle_set_stream_interval_boost(false);
+                    e528h_dap_sle_set_stream_interval_boost_for(false, boost_link_gen, tag);
                 }
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_CRC_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
@@ -1039,11 +1142,10 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 g_sle_stream_pending_keepalive_us = 0ULL;
                 osal_irq_restore(irq);
                 if (pre_boosted) {
-                    e528h_dap_sle_set_stream_interval_boost(false);
+                    e528h_dap_sle_set_stream_interval_boost_for(false, boost_link_gen, tag);
                 }
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_SLE_LINK, seq, NULL, 0U);
             } else if (payload[0] == STREAM_SUBCMD_START) {
-                g_sle_session_used = true;
                 if (g_bin_wired_session_paused) {
                     g_bin_wired_session_paused = false;
                     e528h_dap_sle_set_wired_session_busy(false);
@@ -1071,7 +1173,7 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 return BIN_ACTION_CONTINUE;
             }
             g_bin_wired_used = true;
-            if (!g_sle_session_used && !g_bin_wired_session_paused) {
+            if (!e528h_bin_sle_session_is_dirty(&g_sle_session, false) && !g_bin_wired_session_paused) {
                 g_bin_wired_session_paused = true;
                 e528h_dap_sle_set_wired_session_busy(true);
             }
@@ -1094,9 +1196,12 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 return BIN_ACTION_CONTINUE;
             }
             uint8_t op = (len >= 1U) ? payload[0] : BIN_HOST_CTRL_GET_STATS;
-            if ((op == BIN_HOST_CTRL_SET_SINK_ONLY && len < 2U) ||
-                (op != BIN_HOST_CTRL_SET_SINK_ONLY && op != BIN_HOST_CTRL_RESET_STATS &&
-                 op != BIN_HOST_CTRL_GET_STATS)) {
+            bool valid_op = (op == BIN_HOST_CTRL_GET_STATS) ||
+                            (op == BIN_HOST_CTRL_RESET_STATS) ||
+                            (op == BIN_HOST_CTRL_SET_SINK_ONLY && len >= 2U) ||
+                            (op == BIN_HOST_CTRL_SET_RATE_POLICY && len >= 3U && payload[1] <= 1U && payload[2] <= 3U) ||
+                            (op == BIN_HOST_CTRL_SET_FLASH_FREEZE && len >= 2U);
+            if (!valid_op) {
                 e528h_uart0_send_frame(type, E528H_BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
                 return BIN_ACTION_CONTINUE;
             }
@@ -1107,6 +1212,10 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
                 e528h_uart0_host_stream_set_sink_only(payload[1] != 0U);
             } else if (op == BIN_HOST_CTRL_RESET_STATS) {
                 e528h_uart0_host_stream_reset_stats();
+            } else if (op == BIN_HOST_CTRL_SET_RATE_POLICY) {
+                (void)e528h_dap_sle_set_rate_policy(payload[1], payload[2]);
+            } else if (op == BIN_HOST_CTRL_SET_FLASH_FREEZE) {
+                (void)e528h_dap_sle_set_flash_freeze(payload[1] != 0U);
             }
             uint8_t host_stats[E528H_UART0_HOST_STATS_PAYLOAD_SIZE];
             uint16_t st_len = e528h_uart0_host_stream_build_stats(host_stats);
@@ -1153,6 +1262,21 @@ static bin_dispatch_action_t dispatch_bin_frame(uint8_t type, uint16_t seq, uint
             e528h_uart0_send_frame(type, E528H_BIN_STATUS_OK, seq, scan_rsp, rsp_len);
             return BIN_ACTION_CONTINUE;
         }
+#ifdef E528H_RF_LAB
+        case E528H_BIN_CMD_RF_POWER: {
+            /* Power changes are confined to AT before a session. BIN only reads the level. */
+            if (!accept_ctrl_seq(type, seq)) {
+                return BIN_ACTION_CONTINUE;
+            }
+            uint8_t info[E528H_PWR_REPLY_SIZE];
+            if (len == 0U && e528h_rf_lab_power(NULL, 0U, info)) {
+                e528h_uart0_send_frame(type, E528H_BIN_STATUS_OK, seq, info, sizeof(info));
+            } else {
+                e528h_uart0_send_frame(type, E528H_BIN_STATUS_PARAM_ERR, seq, NULL, 0U);
+            }
+            return BIN_ACTION_CONTINUE;
+        }
+#endif
         case E528H_BIN_CMD_IDENTIFY: {
             uint8_t c_status = E528H_BIN_STATUS_OK;
             uint16_t c_len = 0U;
@@ -1226,13 +1350,19 @@ static void check_sle_stream_keepalive(void)
     uint64_t last_rx = e528h_uart0_last_rx_us();
     uint64_t now = uapi_tcxo_get_us();
     if (now >= last_rx && (now - last_rx) >= ka_us) {
+        (void)osal_mutex_lock(&g_bin_state_mutex);
         irq = osal_irq_lock();
         g_sle_stream_session_id = 0U;
+        uint32_t tok = g_sle_stream_token;
+        uint32_t lgen = g_sle_session.active_stream_link_gen;
+        g_sle_stream_token = 0U;
         g_sle_stream_keepalive_us = 0ULL;
         g_sle_stream_pending_keepalive_us = 0ULL;
+        e528h_bin_sle_session_note_unknown(&g_sle_session);
         osal_irq_restore(irq);
+        osal_mutex_unlock(&g_bin_state_mutex);
         e528h_uart0_stream_abort();
-        e528h_dap_sle_set_stream_interval_boost(false);
+        e528h_dap_sle_set_stream_interval_boost_for(false, lgen, tok);
         e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
         /* Retry SLE stream stop and escalate to link restart if stop fails while still linked (FW-M5). */
         const uint8_t stop_cmd[] = { STREAM_SUBCMD_STOP };

@@ -27,9 +27,9 @@ import tempfile
 import time
 from typing import Any, Optional, Sequence
 
-from .backends import SerialDapBackend
+from .backends import SerialDapBackend, WifiTcpDapBackend
 from .constants import DEFAULT_HIGH_BAUD, DEFAULT_SLE_INTERVAL, DEFAULT_WIRED_HIGH_BAUD
-from .elf_symbols import TargetProfile, resolve_target_profile
+from .elf_symbols import TargetProfile, resolve_target_profile, validate_ram_write, validate_scratch_ram
 from .openocd_bench import (
     find_openocd,
     open_ssh_tunnel,
@@ -37,8 +37,11 @@ from .openocd_bench import (
     run_wifi_openocd_flash_matrix,
 )
 from .serial_win32 import Win32SerialPort
+from .stream_checks import assess_router_report, assess_stream
 from .swd_bench import (
     query_backend_env,
+    readback_matches,
+    run_flash_readback,
     run_burnin_bench,
     run_inline_mem_op_bench,
     run_link_and_clock_bench,
@@ -47,8 +50,8 @@ from .swd_bench import (
     run_sampling_matrix,
 )
 
-SCHEMA_VERSION = 1
-ALL_SECTIONS = ("link", "memory_io", "flash", "sampling", "inline_mem_op", "recovery", "burnin_45s", "emberprobe")
+SCHEMA_VERSION = 2
+ALL_SECTIONS = ("flash_readback", "link", "memory_io", "flash", "sampling", "inline_mem_op", "recovery", "burnin_45s", "emberprobe")
 ROUTER_SECTIONS = ("link", "memory_io", "sampling", "inline_mem_op", "recovery", "burnin_45s")
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -67,8 +70,10 @@ def _now_iso() -> str:
 
 def _parse_section_filter(only: Optional[str], skip: Optional[str]) -> set[str]:
     selected = set(ALL_SECTIONS)
-    if only:
+    if only is not None:
         req = {tok.strip() for tok in only.split(",") if tok.strip()}
+        if not req:
+            raise ValueError("Empty --only section list")
         unknown = req - set(ALL_SECTIONS) - {"wired", "wifi"}
         if unknown:
             raise ValueError(f"Unknown --only section(s): {', '.join(sorted(unknown))}")
@@ -77,25 +82,20 @@ def _parse_section_filter(only: Optional[str], skip: Optional[str]) -> set[str]:
             selected = sub
     if skip:
         rem = {tok.strip() for tok in skip.split(",") if tok.strip()}
+        unknown = rem - set(ALL_SECTIONS) - {"wired", "wifi"}
+        if unknown:
+            raise ValueError(f"Unknown --skip section(s): {', '.join(sorted(unknown))}")
         selected -= rem
     return selected
 
 
 def _discover_emberprobe_dir(explicit: Optional[str]) -> Optional[pathlib.Path]:
-    candidates: list[pathlib.Path] = []
-    if explicit:
-        candidates.append(pathlib.Path(explicit))
-    else:
-        parent = _REPO_ROOT.parent.parent
-        candidates.extend(
-            [
-                parent / "EmberProbe" / ".emberprobe" / "worktrees" / "near-dap-streaming",
-                parent / "EmberProbe",
-            ]
-        )
-    for cand in candidates:
-        if (cand / "src" / "nearDapSession.js").is_file() and (cand / "src" / "nearDapFlash.js").is_file():
-            return cand.resolve()
+    raw = explicit or os.environ.get("EMBERPROBE_DIR")
+    if not raw:
+        return None
+    cand = pathlib.Path(raw)
+    if (cand / "src" / "nearDapSession.js").is_file() and (cand / "src" / "nearDapFlash.js").is_file():
+        return cand.resolve()
     return None
 
 
@@ -112,8 +112,16 @@ def _run_emberprobe_bench(
     peer: Optional[str] = None,
     wifi_host: Optional[str] = None,
     wifi_port: int = 4441,
-    skip_flash: bool = False,
+    skip_flash: bool = True,
+    preflight: Optional[dict] = None,
 ) -> dict:
+    verified = preflight or {}
+    attempts = verified.get("attempts") or []
+    if not skip_flash and openocd_bin and not (
+        verified.get("verified") is True and attempts and len(attempts) == verified.get("required")
+        and all(readback_matches(a, profile) for a in attempts)
+    ):
+        return {"error": "EmberProbe Flash blocked without verified readbacks"}
     node_bin = shutil.which("node") or shutil.which("node.exe")
     if not node_bin:
         return {"skipped": True, "reason": "node not found in PATH"}
@@ -130,9 +138,12 @@ def _run_emberprobe_bench(
         "quick": quick,
         "elf_path": profile.elf_path,
         "flash_size": profile.flash_size,
-        "openocd_bin": openocd_bin or "",
+        "openocd_bin": "" if skip_flash else (openocd_bin or ""),
+        "elf_sha256": profile.elf_sha256,
         "target_cfg": target_cfg,
         "skip_flash": skip_flash,
+        "readback_sha256": attempts[0]["actual_sha256"] if attempts and not skip_flash else None,
+        "flash_sha256": profile.flash_sha256,
         "single_var_addr": profile.single_var_addr,
         "cont_48_addrs": list(profile.cont_48_addrs),
         "scattered_48_addrs": list(profile.scattered_48_addrs),
@@ -458,12 +469,81 @@ def run_router_wifi_worker(
     stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
     if proc.returncode != 0:
         raise RuntimeError(f"Router {runtime} worker failed (rc={proc.returncode}): {stderr_text or stdout_text[-300:]}")
-    return json.loads(stdout_text)
+    return assess_router_report(json.loads(stdout_text))
 
 
 # ---------------------------------------------------------------------------
 # Serial mode (SLE / Wired) execution
 # ---------------------------------------------------------------------------
+def _block_writes(report: dict, reason: str) -> dict:
+    report["failure"] = reason
+    report.setdefault("flash", {"skipped": True, "reason": reason})
+    report.setdefault("emberprobe", {"skipped": True, "reason": reason})
+    report["finished_at"] = _now_iso()
+    return report
+
+
+def _preflight(backend, report: dict, profile: TargetProfile, sections: set[str], *, evidence_dir,
+               readback_pipeline: int, readback_block_bytes: int, readback_repeat: int) -> bool:
+    """A filtered run cannot opt out of the prerequisite for writes."""
+    if not sections.intersection({"flash_readback", "flash", "memory_io", "inline_mem_op", "recovery"}):
+        return True
+    attempts: list[dict] = []
+    summary = {"attempts": attempts, "required": readback_repeat, "verified": False}
+    report["flash_readback"] = summary
+    try:
+        if readback_repeat < 1:
+            raise ValueError("Readback requires at least one attempt")
+        for _ in range(readback_repeat):
+            reading = run_flash_readback(
+                backend, profile, swd_khz=report["swd_khz"], pipeline=readback_pipeline,
+                block_bytes=readback_block_bytes, evidence_dir=evidence_dir,
+            )
+            attempts.append(reading)
+            if not readback_matches(reading, profile):
+                raise RuntimeError(f"Flash readback {reading.get('status', 'unverified')}: "
+                                   f"{reading.get('error') or reading.get('first_difference') or 'invalid evidence'}")
+            if reading.get("pipeline_limit") != readback_pipeline:
+                raise RuntimeError("Requested readback pipeline unavailable")
+        summary["verified"] = True
+        if "memory_io" in sections:
+            validate_scratch_ram(profile, profile.scratch_ram_size, 16384)
+        if "inline_mem_op" in sections:
+            validate_ram_write(profile, profile.inline_write_addr, 4)
+        return True
+    except Exception as exc:
+        _block_writes(report, str(exc))
+        return False
+
+
+def _memory_ok(mem: dict, profile: TargetProfile, rounds: int) -> bool:
+    flash = mem.get("flash_readback") or {}
+    return (not mem.get("error") and mem.get("halted_for_sram") is True
+            and mem.get("sram_write_64k", {}).get("bytes") == profile.scratch_ram_size
+            and mem.get("sram_read_64k", {}).get("bytes") == profile.scratch_ram_size
+            and mem.get("rw_integrity", {}).get("rounds") == rounds
+            and mem.get("rw_integrity", {}).get("chunk_bytes") == 16384
+            and mem.get("sram_write_64k", {}).get("verify_errors") == 0
+            and mem.get("sram_read_64k", {}).get("verify_errors") == 0
+            and mem.get("rw_integrity", {}).get("word_errors") == 0
+            and flash.get("sha256_match") is True and flash.get("bytes") == profile.flash_size
+            and flash.get("actual_sha256") == flash.get("expected_sha256") == profile.flash_sha256)
+
+
+def _flash_failed(flash: dict) -> bool:
+    return not flash.get("skipped") and (not flash.get("cases") or any(
+        case.get("ok") is not True or "segments_error" in case for case in flash["cases"]
+    ))
+
+
+def _readback_options(args: argparse.Namespace, mode: str) -> dict:
+    return {
+        "evidence_dir": pathlib.Path(args.out_dir) / "evidence" / mode,
+        "readback_pipeline": args.readback_pipeline, "readback_block_bytes": args.readback_block_bytes,
+        "readback_repeat": args.readback_repeat,
+    }
+
+
 def run_serial_mode_suite(
     *,
     mode: str,
@@ -478,6 +558,10 @@ def run_serial_mode_suite(
     target_cfg: str,
     emberprobe_dir: Optional[pathlib.Path],
     backend_factory=None,
+    evidence_dir: Optional[pathlib.Path] = None,
+    readback_pipeline: int = 1,
+    readback_block_bytes: int = 512,
+    readback_repeat: int = 3,
 ) -> dict:
     """Execute the unified benchmark suite for SLE or Wired mode."""
     wireless = mode == "sle"
@@ -511,9 +595,16 @@ def run_serial_mode_suite(
         "quick": quick,
     }
 
-    backend = create_backend()
+    try:
+        backend = create_backend()
+    except Exception as exc:
+        return _block_writes(report, f"Backend open failed: {exc}")
     try:
         report["env"] = query_backend_env(backend, mode=mode)
+        if not _preflight(backend, report, profile, sections, evidence_dir=evidence_dir,
+                          readback_pipeline=readback_pipeline, readback_block_bytes=readback_block_bytes,
+                          readback_repeat=readback_repeat):
+            return report
 
         if "link" in sections:
             _log(f"[{mode}] running link RTT (w=1/6) & SWD clock sweep...")
@@ -537,9 +628,12 @@ def run_serial_mode_suite(
                     swd_khz=swd_khz,
                     sram_bytes=profile.scratch_ram_size,
                     rw_rounds=rw_rounds,
+                    flash_readback=report["flash_readback"]["attempts"][0],
                 )
             except Exception as exc:
                 report["memory_io"] = {"error": str(exc)}
+            if not _memory_ok(report["memory_io"], profile, rw_rounds):
+                return _block_writes(report, "SRAM or Flash integrity check failed")
 
         if "flash" in sections:
             if openocd_bin:
@@ -555,6 +649,8 @@ def run_serial_mode_suite(
                     )
                 except Exception as exc:
                     report["flash"] = {"error": str(exc)}
+                if _flash_failed(report["flash"]):
+                    return _block_writes(report, "OpenOCD programming, verification or configuration failed")
             else:
                 report["flash"] = {"skipped": True, "reason": "openocd not found"}
 
@@ -609,9 +705,19 @@ def run_serial_mode_suite(
                     duration_s=burnin_dur,
                 )
             except Exception as exc:
-                report["burnin_45s"] = {"error": str(exc)}
+                stage = "start" if str(exc).startswith("START") else "stop" if str(exc).startswith("STOP") else "capture"
+                report["burnin_45s"] = assess_stream({"error": str(exc), "error_stage": stage, "duration_s": burnin_dur})
+    except Exception as exc:
+        return _block_writes(report, str(exc))
     finally:
-        backend.close()
+        try:
+            backend.close()
+        except Exception as exc:
+            report["close_error"] = str(exc)
+            if not report.get("failure"):
+                _block_writes(report, f"Backend close failed: {exc}")
+    if report.get("failure"):
+        return report
 
     # Run optional EmberProbe end-to-end after releasing the serial port
     if "emberprobe" in sections and emberprobe_dir is not None:
@@ -627,9 +733,17 @@ def run_serial_mode_suite(
             target_cfg=target_cfg,
             port=port,
             peer=peer if wireless else None,
+            skip_flash="flash" not in sections,
+            preflight=report.get("flash_readback"),
         )
+        if ("flash" in sections and openocd_bin and not report["emberprobe"].get("skipped")
+                and (report["emberprobe"].get("flash") or {}).get("ok") is not True):
+            return _block_writes(report, "EmberProbe Flash failed")
     elif "emberprobe" in sections:
-        report["emberprobe"] = {"skipped": True, "reason": "EmberProbe near-dap-streaming worktree not found"}
+        report["emberprobe"] = {
+            "skipped": True,
+            "reason": "EmberProbe directory not configured (pass --emberprobe-dir or set EMBERPROBE_DIR)",
+        }
 
     report["finished_at"] = _now_iso()
     return report
@@ -647,7 +761,10 @@ def merge_step_reports(step1: Optional[dict], step2: Optional[dict]) -> dict:
         if "sle" in step1.get("modes", {}):
             modes["sle"] = step1["modes"]["sle"]
     if step2:
-        target_meta = step2.get("target", target_meta)
+        other = step2.get("target", target_meta)
+        if target_meta.get("elf_sha256") and target_meta["elf_sha256"] != other.get("elf_sha256"):
+            raise ValueError("Refusing to combine reports for different ELF files")
+        target_meta = other
         for m in ("wired", "wifi"):
             if m in step2.get("modes", {}):
                 modes[m] = step2["modes"][m]
@@ -667,25 +784,47 @@ def _fmt(val: Any, suffix: str = "") -> str:
     return f"{val}{suffix}"
 
 
-def _find_case(mode_data: dict, name: str) -> Optional[dict]:
-    for c in mode_data.get("sampling", {}).get("cases", []):
-        if c.get("name") == name:
-            return c
-    return None
-
-
-def _best_case_by_var_layout(mode_data: dict, var_count: int, layout: str) -> Optional[dict]:
-    cands = [
-        c
-        for c in mode_data.get("sampling", {}).get("cases", [])
-        if c.get("var_count") == var_count and c.get("layout") == layout and "pc_e2e" in c
-    ]
-    if not cands:
+def _stream_verdict(row: dict) -> Optional[bool]:
+    # A legacy zero_loss flag alone cannot certify delivery or timing.
+    fields = ("control_ok", "valid_result", "delivery_ok", "timing_ok")
+    if "valid_result" not in row:
         return None
-    return max(cands, key=lambda c: float(c["pc_e2e"].get("effective_sample_rate_hz", 0.0)))
+    return all(row.get(k) is True for k in fields) and row.get("zero_loss") is True
 
 
-def render_markdown_report(combined: dict) -> str:
+def _counts(rows: list[dict]) -> dict:
+    counts = {"case_count": len(rows)}
+    if all("valid_result" in row for row in rows):
+        counts["valid_count"] = sum(row["valid_result"] is True for row in rows)
+        if all("zero_loss" in row for row in rows):
+            counts["zero_loss_count"] = sum(_stream_verdict(row) is True for row in rows)
+    return counts
+
+
+def _detail(*items) -> str:
+    return " · ".join(str(i) for i in items if i).replace("|", r"\|").replace("\n", " ")
+
+
+def _display_evidence_path(raw_path: Any, report_dir: Optional[pathlib.Path] = None) -> str:
+    if not raw_path:
+        return "—"
+    p = pathlib.Path(str(raw_path))
+    if report_dir is not None:
+        try:
+            return p.resolve().relative_to(report_dir.resolve()).as_posix()
+        except ValueError:
+            pass
+    parts = p.parts
+    for marker in ("evidence", "readback"):
+        if marker in parts:
+            idx = len(parts) - 1 - parts[::-1].index(marker)
+            return pathlib.PurePosixPath(*parts[idx:]).as_posix()
+    if p.is_absolute():
+        return pathlib.PurePosixPath(*parts[-2:]).as_posix() if len(parts) >= 2 else p.name
+    return p.as_posix()
+
+
+def render_markdown_report(combined: dict, *, report_dir: Optional[pathlib.Path] = None) -> str:
     """Render a clean unified 3-mode Markdown report for review and video data fill-in."""
     modes = combined.get("modes", {})
     mode_order = [m for m in ("wired", "sle", "wifi") if m in modes]
@@ -729,7 +868,29 @@ def render_markdown_report(combined: dict) -> str:
     _row("64 KiB SRAM 写入吞吐 / 差错", lambda d: _fmt(d.get("memory_io", {}).get("sram_write_64k", {}).get("KiB_per_s"), " KiB/s") + " / " + _fmt(d.get("memory_io", {}).get("sram_write_64k", {}).get("verify_errors")))
     _row("64 KiB SRAM 读取吞吐 / 差错", lambda d: _fmt(d.get("memory_io", {}).get("sram_read_64k", {}).get("KiB_per_s"), " KiB/s") + " / " + _fmt(d.get("memory_io", {}).get("sram_read_64k", {}).get("verify_errors")))
     _row("16×16 KiB 连续读写差错 / 综合吞吐", lambda d: _fmt(d.get("memory_io", {}).get("rw_integrity", {}).get("word_errors")) + " 错 / " + _fmt(d.get("memory_io", {}).get("rw_integrity", {}).get("combined_KiB_per_s"), " KiB/s"))
-    _row("Flash 镜像读回速度 / SHA-256", lambda d: _fmt(d.get("memory_io", {}).get("flash_readback", {}).get("KiB_per_s"), " KiB/s") + " / " + _fmt(d.get("memory_io", {}).get("flash_readback", {}).get("sha256_match")))
+    lines.append("")
+    for m in mode_order:
+        data = modes[m]
+        pre = data.get("flash_readback", {})
+        attempts = pre.get("attempts", [])
+        legacy = data.get("memory_io", {}).get("flash_readback", {})
+        failure = data.get("failure") or data.get("memory_io", {}).get("error")
+        if failure or legacy.get("sha256_match") is False:
+            lines.append(f"- **{mode_labels[m]} 不参与排名**　{failure or '历史 Flash 摘要不匹配'}")
+        if pre:
+            n = sum(a.get("status") == "match" for a in attempts)
+            lines.append(f"- {mode_labels[m]} 读回 {n}/{pre.get('required')}　{_fmt(pre.get('verified'))}")
+        elif legacy:
+            lines.append(f"- {mode_labels[m]} 旧版 SHA-256 {_fmt(legacy.get('sha256_match'))}，缺少独立取证")
+        for i, a in enumerate(attempts, 1):
+            diff = a.get("first_difference", {})
+            lines.append(
+                f"  - #{i} {a.get('status')}　{a.get('actual_bytes')}/{a.get('bytes')} B　"
+                f"深度 {a.get('requested_pipeline')}，峰值 {a.get('peak_pending')}，原子命令 {a.get('atomic')}　"
+                f"{_fmt(a.get('KiB_per_s'), ' KiB/s')}　首差 {_fmt(diff.get('address'))}　"
+                f"实读 `{a.get('actual_sha256') or '—'}`　期望 `{a.get('expected_sha256')}`　"
+                f"`{_display_evidence_path(a.get('manifest'), report_dir)}` {_detail(a.get('error'))}"
+            )
     lines.append("")
 
     # 3. OpenOCD Flash
@@ -743,7 +904,15 @@ def render_markdown_report(combined: dict) -> str:
         for c in fl.get("cases", []):
             segs = c.get("segments")
             seg_str = f"{segs['init_reset_s']} / {segs['erase_s']} / {segs['write_s']} / {segs['verify_s']}" if segs else "—"
-            note = tunnel_note or (f"SLE {c['sle_interval_ms']} ms" if "sle_interval_ms" in c else "")
+            slots = (f"请求 / 实际 {c['requested_slots']} / {_fmt(c.get('actual_slots'))} slots"
+                     if "requested_slots" in c else "")
+            window = f"PacketCount {c['packet_count_replies']}" if c.get("packet_count_replies") else ""
+            segmented = ""
+            if segs or "segments_ok" in c:
+                segmented = f"分段为另一次烧录 {_fmt(c.get('segments_ok'))}"
+                if c.get("segments_packet_count_replies"):
+                    segmented += f" PacketCount {c['segments_packet_count_replies']}"
+            note = _detail(tunnel_note, slots, window, c.get("error"), segmented, c.get("segments_error"))
             lines.append(
                 f"| {mode_labels[m]} | {c.get('label', c.get('swd_khz'))} | {_fmt(c.get('ok'))} | "
                 f"{_fmt(c.get('total_s'))} | {_fmt(c.get('effective_KiB_per_s'))} | {seg_str} | {note} |"
@@ -752,52 +921,51 @@ def render_markdown_report(combined: dict) -> str:
 
     # 4. SWD Real-Time Sampling Matrix
     lines.extend(["## 4. SWD 实时采样性能（轮询基线 vs 1~48 路板载自主流）", "", hdr, sep])
-    _row("传统轮询基线 (pipe6 单 u32)", lambda d: _fmt(max(d.get("sampling", {}).get("baseline_polling", {}).get("pipe6_tar_drw", {}).get("rate_hz", 0), d.get("sampling", {}).get("baseline_polling", {}).get("pipe6_drw_only", {}).get("rate_hz", 0)), " Hz"))
-    for label, vcnt, layout in (
-        ("1 路峰值 (Hz / 提速倍数)", 1, "single"),
-        ("4 路连续 (每路 Hz / 净 KiB/s)", 4, "continuous"),
-        ("4 路离散 (每路 Hz / 净 KiB/s)", 4, "scattered"),
-        ("8 路连续 (每路 Hz / 净 KiB/s)", 8, "continuous"),
-        ("8 路离散 (每路 Hz / 净 KiB/s)", 8, "scattered"),
-        ("16 路连续 (每路 Hz / 总点 kS/s)", 16, "continuous"),
-        ("16 路离散 (每路 Hz / 总点 kS/s)", 16, "scattered"),
-        ("48 路连续 (每路 Hz / 总点 kS/s)", 48, "continuous"),
-        ("48 路离散 (每路 Hz / 总点 kS/s)", 48, "scattered"),
-    ):
+    def _polling(d):
+        base = d.get("sampling", {}).get("baseline_polling", {})
+        rates = [base.get(k, {}).get("rate_hz") for k in ("pipe6_tar_drw", "pipe6_drw_only")]
+        return _fmt(max((v for v in rates if v is not None), default=None), " Hz")
 
-        def _cell(d, vc=vcnt, lay=layout):
-            c = _best_case_by_var_layout(d, vc, lay)
-            if not c:
-                return "—"
-            hz = c["pc_e2e"]["effective_sample_rate_hz"]
-            if vc == 1:
-                sp = c.get("speedup_vs_polling_x")
-                return f"{hz:,.1f} Hz" + (f" ({sp}×)" if sp else "")
-            if vc in (4, 8):
-                return f"{hz:,.1f} Hz / {c['pc_e2e']['payload_KiB_per_s']} KiB/s"
-            return f"{hz:,.1f} Hz / {c['total_points_per_s'] / 1000.0:.2f} kS/s"
-
-        _row(label, _cell)
-
-    def _synth_cell(d):
-        parts = []
-        for c in d.get("sampling", {}).get("cases", []):
-            if str(c.get("layout", "")).startswith("synthetic"):
-                if "host_sle" in c and c.get("host_sink_only"):
-                    parts.append(f"空口 {c['host_sle'].get('sle_rx_KiB_per_s')} KiB/s")
-                elif "pc_e2e" in c:
-                    parts.append(f"E2E {c['pc_e2e'].get('payload_KiB_per_s')} KiB/s")
-        return " · ".join(parts) if parts else "—"
-
-    _row("纯链路合成极限 (synthetic)", _synth_cell)
-    lines.append("")
+    _row("传统轮询基线 (pipe6 单 u32)", _polling)
+    lines.extend(["", "各用例分别列出。烤机单列，不计入采样分母。缺失证据用 — 或未知表示。", ""])
+    for m in mode_order:
+        sampling = modes[m].get("sampling", {})
+        rows = sampling.get("cases", [])
+        counts = _counts(rows)
+        burnin = modes[m].get("burnin_45s")
+        if sampling.get("error"):
+            lines.append(f"- {mode_labels[m]} 采样失败　{sampling['error']}")
+        if not rows and not burnin:
+            continue
+        lines.extend([
+            f"### {mode_labels[m]}　有效 {counts.get('valid_count', '未知')}/{len(rows)}　"
+            f"无损 {counts.get('zero_loss_count', '未知')}/{len(rows)}", "",
+            "| 用例 | 请求 / 定时器 / Target / PC (Hz) | 接收 KiB/s | 超期 | 控制 | 有效 | 交付 | 定时 | 无损 | 阶段或原因 |",
+            "| --- | --- | ---: | ---: | --- | --- | --- | --- | --- | --- |",
+        ])
+        for row in rows + ([burnin] if burnin else []):
+            tgt = row.get("target", {})
+            pc = row.get("pc_e2e", {})
+            rate = (row.get("host_sle", {}).get("sle_rx_KiB_per_s") if row.get("host_sink_only")
+                    else pc.get("payload_KiB_per_s"))
+            rates = " / ".join(_fmt(h) for h in (row.get("requested_rate_hz"), row.get("actual_timer_rate_hz"),
+                                                tgt.get("effective_sample_rate_hz"), pc.get("effective_sample_rate_hz")))
+            reasons = _detail(row.get("error_stage"), row.get("error"), *row.get("delivery_failures", []),
+                              *row.get("timing_failures", []))
+            verdict = _stream_verdict(row)
+            lines.append(
+                f"| {row.get('name', 'burnin_45s')} | {rates} | {_fmt(rate)} | {_fmt(tgt.get('samples_dropped_overrun'))} | "
+                f"{_fmt(row.get('control_ok'))} | {_fmt(row.get('valid_result'))} | {_fmt(row.get('delivery_ok'))} | "
+                f"{_fmt(row.get('timing_ok'))} | {_fmt(verdict) if verdict is not None else '未知'} | {reasons} |"
+            )
+        lines.append("")
 
     # 5. Inline MEM_OP, Reset Recovery & 45s Burn-in
     lines.extend(["## 5. 在线改参不停流、目标复位自恢复与 45 s 高负载烤机", "", hdr, sep])
     _row("在线写参 MEM_OP 写 / 读 P50", lambda d: _fmt(d.get("inline_mem_op", {}).get("write_p50_ms"), " ms") + " / " + _fmt(d.get("inline_mem_op", {}).get("read_p50_ms"), " ms"))
     _row("在线写参一致率 / 期间丢帧", lambda d: f"{d.get('inline_mem_op', {}).get('verify_ok', '—')}/{d.get('inline_mem_op', {}).get('iterations', '—')} · gaps={d.get('inline_mem_op', {}).get('stream_seq_gaps', '—')}")
     _row("目标复位自恢复 (成功 / 均耗时)", lambda d: f"{d.get('recovery', {}).get('recovered', '—')}/{d.get('recovery', {}).get('cycles', '—')} · {_fmt(d.get('recovery', {}).get('avg_recovery_ms'), ' ms')}")
-    _row("长时烤机数据量 / 零丢包", lambda d: _fmt(d.get("burnin_45s", {}).get("payload_MiB"), " MiB") + " / " + _fmt(d.get("burnin_45s", {}).get("zero_loss")))
+    _row("长时烤机数据量 / 零丢包", lambda d: _fmt(d.get("burnin_45s", {}).get("payload_MiB"), " MiB") + " / " + _fmt(_stream_verdict(d.get("burnin_45s", {}))))
     if "wifi" in modes and "wifi_lifecycle" in modes["wifi"]:
         wl = modes["wifi"]["wifi_lifecycle"]
         lines.append("")
@@ -808,25 +976,31 @@ def render_markdown_report(combined: dict) -> str:
     lines.append("")
 
     # 6. EmberProbe E2E (if present)
-    ep_modes = [m for m in mode_order if isinstance(modes[m].get("emberprobe"), dict) and modes[m]["emberprobe"].get("sampling_unlimited")]
-    if ep_modes:
-        lines.extend(["## 6. EmberProbe 端到端实测（Unlimited 采样与烧录）", "", "| 模式 | 场景 | 计划频率 (Hz) | 实测频率 (Hz) | 总点率 (kS/s) | CRC错 / 缺口 |", "| --- | --- | ---: | ---: | ---: | --- |"])
-        for m in ep_modes:
-            ep = modes[m]["emberprobe"]
-            for c in ep.get("sampling_unlimited", []):
-                if "error" in c:
-                    lines.append(f"| {mode_labels[m]} | {c.get('name')} | — | ERR | — | {c['error']} |")
-                else:
-                    lines.append(
-                        f"| {mode_labels[m]} | {c.get('name')} | {c.get('planned_target_hz')} | "
-                        f"{c.get('measured_hz')} | {round(c.get('total_points_per_s', 0) / 1000.0, 2)} | "
-                        f"{c.get('crc_errors', 0)} / {c.get('seq_gaps', 0)} |"
-                    )
-            fl = ep.get("flash")
-            if isinstance(fl, dict) and fl.get("total_s") is not None:
-                lines.append(
-                    f"| {mode_labels[m]} | EmberProbe Flash | — | {fl['total_s']} s | {fl.get('effective_KiB_per_s', 0)} KiB/s | {_fmt(fl.get('ok'))} |"
-                )
+    for m in mode_order:
+        ep = modes[m].get("emberprobe", {})
+        if not ep or ep.get("skipped"):
+            continue
+        rows = ep.get("sampling_unlimited", [])
+        lines.extend([
+            f"## EmberProbe {mode_labels[m]}　有效 {_counts(rows).get('valid_count', '未知')}/{len(rows)}", "",
+            "| 用例 | 计划 / 实测 Hz | 窗口回调 / 样本 | CRC 错 / 缺口事件 | 控制 | 有效 | 阶段或错误 |",
+            "| --- | --- | --- | --- | --- | --- | --- |",
+        ])
+        for c in rows:
+            lines.append(
+                f"| {c.get('name')} | {_fmt(c.get('planned_target_hz'))} / {_fmt(c.get('measured_hz'))} | "
+                f"{_fmt(c.get('callback_count'))} / {_fmt(c.get('rx_samples'))} | "
+                f"{_fmt(c.get('crc_errors'))} / {_fmt(c.get('seq_gaps'))} | "
+                f"{_fmt(c.get('control_ok'))} | {_fmt(c.get('valid_result'))} | "
+                f"{_detail(c.get('error_stage'), c.get('error'), c.get('close_error'))} |"
+            )
+        lines.append("")
+        if ep.get("error"):
+            lines.append(f"- {ep['error']}")
+        fl = ep.get("flash")
+        if fl:
+            lines.append(f"- EmberProbe Flash　{_fmt(fl.get('ok'))}　{_fmt(fl.get('total_s'), ' s')}　"
+                         f"{_fmt(fl.get('effective_KiB_per_s'), ' KiB/s')}　{_detail(fl.get('error'))}")
         lines.append("")
 
     return "\n".join(lines) + "\n"
@@ -834,10 +1008,15 @@ def render_markdown_report(combined: dict) -> str:
 
 def _write_outputs(out_dir: pathlib.Path, stem: str, data: dict) -> tuple[pathlib.Path, pathlib.Path]:
     out_dir.mkdir(parents=True, exist_ok=True)
+    for mode in data.get("modes", {}).values():
+        for key, field in (("sampling", "cases"), ("emberprobe", "sampling_unlimited")):
+            section = mode.get(key, {})
+            if field in section and all("valid_result" in row for row in section[field]):
+                section.update(_counts(section[field]))
     json_path = out_dir / f"{stem}.json"
     md_path = out_dir / f"{stem}.md"
     json_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    md_path.write_text(render_markdown_report(data), encoding="utf-8")
+    md_path.write_text(render_markdown_report(data, report_dir=out_dir), encoding="utf-8")
     return json_path, md_path
 
 
@@ -859,8 +1038,8 @@ def cmd_step1_sle(args: argparse.Namespace) -> int:
     sections = _parse_section_filter(args.only, args.skip)
     if args.skip_emberprobe:
         sections.discard("emberprobe")
-    openocd_bin = find_openocd(args.openocd)
-    ep_dir = None if args.skip_emberprobe else _discover_emberprobe_dir(args.emberprobe_dir)
+    openocd_bin = find_openocd(args.openocd) if "flash" in sections else None
+    ep_dir = _discover_emberprobe_dir(args.emberprobe_dir) if "emberprobe" in sections else None
     _log(f"Step 1 (SLE) target={profile.elf_name} ({profile.flash_size} B), single={profile.single_var_name}@0x{profile.single_var_addr:08X}")
 
     sle_data = run_serial_mode_suite(
@@ -875,6 +1054,7 @@ def cmd_step1_sle(args: argparse.Namespace) -> int:
         openocd_bin=openocd_bin,
         target_cfg=args.target_cfg,
         emberprobe_dir=ep_dir,
+        **_readback_options(args, "sle"),
     )
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -884,9 +1064,11 @@ def cmd_step1_sle(args: argparse.Namespace) -> int:
         "modes": {"sle": sle_data},
     }
     out_dir = pathlib.Path(args.out_dir)
+    if sections == {"flash_readback"}:
+        out_dir /= "readback"
     jpath, mpath = _write_outputs(out_dir, "step1-sle", payload)
     _log(f"Step 1 complete -> {jpath} & {mpath}")
-    return 0
+    return int(bool(sle_data.get("failure")))
 
 
 def cmd_step2_single(args: argparse.Namespace) -> int:
@@ -895,10 +1077,13 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
     if args.skip_emberprobe:
         sections.discard("emberprobe")
     only_tokens = {tok.strip() for tok in (args.only or "").split(",") if tok.strip()}
-    run_wired = "wifi" not in only_tokens or "wired" in only_tokens
-    run_wifi = "wired" not in only_tokens or "wifi" in only_tokens
-    openocd_bin = find_openocd(args.openocd)
-    ep_dir = None if args.skip_emberprobe else _discover_emberprobe_dir(args.emberprobe_dir)
+    skipped = {tok.strip() for tok in (args.skip or "").split(",")}
+    run_wired = ("wifi" not in only_tokens or "wired" in only_tokens) and "wired" not in skipped
+    run_wifi = ("wired" not in only_tokens or "wifi" in only_tokens) and "wifi" not in skipped
+    if not run_wired and not run_wifi:
+        raise ValueError("No single-board mode selected")
+    openocd_bin = find_openocd(args.openocd) if "flash" in sections else None
+    ep_dir = _discover_emberprobe_dir(args.emberprobe_dir) if "emberprobe" in sections else None
 
     if run_wired and not args.port:
         raise ValueError("--port is required when running the wired phase")
@@ -922,7 +1107,11 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
             openocd_bin=openocd_bin,
             target_cfg=args.target_cfg,
             emberprobe_dir=ep_dir,
+            **_readback_options(args, "wired"),
         )
+        if modes_out["wired"].get("failure") and run_wifi:
+            modes_out["wifi"] = {"skipped": True, "reason": "Wired phase failed"}
+            run_wifi = False
 
     # Phase 2B: Wi-Fi (Board <-> Router scope via SSH on router_host)
     if run_wifi:
@@ -930,6 +1119,7 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
             raise ValueError("--router-host is required when running the Wi-Fi benchmark phase (or pass --skip wifi)")
         provisioned_here = False
         wifi_lifecycle: dict = {}
+        wifi_report = {"mode": "wifi", "swd_khz": args.swd_khz}
         probe_ip = args.wifi_probe_ip
         probe_port = args.wifi_probe_port
         try:
@@ -980,6 +1170,14 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                 raise RuntimeError("Router has neither python3 >= 3.8 nor lua + nixio available over SSH")
             _log(f"[wifi] running board<->router worker via {chosen_rt} on {args.router_host}...")
 
+            if sections.intersection({"flash_readback", "flash", "memory_io", "inline_mem_op", "recovery"}):
+                with open_ssh_tunnel(args.router_host, args.router_user, probe_ip, probe_port, ssh_port=args.ssh_port) as (fh, fp):
+                    backend = WifiTcpDapBackend(fh, fp, pipeline_depth=args.readback_pipeline)
+                    try:
+                        if not _preflight(backend, wifi_report, profile, sections, **_readback_options(args, "wifi")):
+                            raise RuntimeError(wifi_report["failure"])
+                    finally:
+                        backend.close()
             router_sec = [s for s in ROUTER_SECTIONS if s in sections]
             worker_cfg = {
                 "probe_ip": probe_ip,
@@ -998,13 +1196,16 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                 "flash_size": profile.flash_size,
                 "flash_sha256": profile.flash_sha256,
             }
-            wifi_report = run_router_wifi_worker(
+            worker_report = run_router_wifi_worker(
                 router_host=args.router_host,
                 router_user=args.router_user,
                 ssh_port=args.ssh_port,
                 runtime=chosen_rt,
                 worker_cfg=worker_cfg,
-            )
+            ) if router_sec else {}
+            wifi_report.update(worker_report)
+            if "memory_io" in sections and not _memory_ok(wifi_report.get("memory_io", {}), profile, 4 if args.quick else 16):
+                raise RuntimeError("Router SRAM or Flash integrity check failed")
             wifi_report["router_runtime_probe"] = rt_info
             if wifi_lifecycle:
                 wifi_report["wifi_lifecycle"] = wifi_lifecycle
@@ -1027,6 +1228,8 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                     target_cfg=args.target_cfg,
                     quick=args.quick,
                 )
+                if _flash_failed(wifi_report["flash"]):
+                    raise RuntimeError("Wi-Fi OpenOCD programming or verification failed")
 
             if "emberprobe" in sections and ep_dir is not None:
                 _log("[wifi] running EmberProbe end-to-end Wi-Fi benchmark via SSH tunnel...")
@@ -1041,21 +1244,33 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                         target_cfg=args.target_cfg,
                         wifi_host=fh,
                         wifi_port=fp,
+                        skip_flash="flash" not in sections,
+                        preflight=wifi_report.get("flash_readback"),
                     )
                     ep_res["via_ssh_tunnel"] = True
                     wifi_report["emberprobe"] = ep_res
 
+                    if ("flash" in sections and openocd_bin and not ep_res.get("skipped")
+                            and (ep_res.get("flash") or {}).get("ok") is not True):
+                        raise RuntimeError("EmberProbe Flash failed")
             modes_out["wifi"] = wifi_report
+        except Exception as exc:
+            modes_out["wifi"] = _block_writes(wifi_report, str(exc))
         finally:
             if provisioned_here and not args.keep_wifi:
                 _log(f"[wifi] stopping temporary RAM-only Wi-Fi mode on {args.port}...")
                 stop_wifi_via_serial(args.port)
 
     out_dir = pathlib.Path(args.out_dir)
+    diagnostic = sections == {"flash_readback"}
+    if diagnostic:
+        out_dir /= "readback"
+    failed = any(m.get("failure") for m in modes_out.values())
     step2_existing = out_dir / "step2-single.json"
-    if (not run_wired or not run_wifi) and step2_existing.is_file():
+    if not diagnostic and not failed and (not run_wired or not run_wifi) and step2_existing.is_file():
         try:
-            prev_modes = json.loads(step2_existing.read_text(encoding="utf-8")).get("modes", {})
+            previous = json.loads(step2_existing.read_text(encoding="utf-8"))
+            prev_modes = (previous.get("modes", {}) if previous.get("target", {}).get("elf_sha256") == profile.elf_sha256 else {})
             for keep_mode in ("wired", "wifi"):
                 if keep_mode not in modes_out and isinstance(prev_modes.get(keep_mode), dict):
                     modes_out[keep_mode] = prev_modes[keep_mode]
@@ -1074,12 +1289,15 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
 
     # Auto-merge with Step 1 if present in the same output directory
     step1_path = out_dir / "step1-sle.json"
-    if step1_path.is_file():
+    if not diagnostic and not failed and step1_path.is_file():
         step1_data = json.loads(step1_path.read_text(encoding="utf-8"))
+        if step1_data.get("target", {}).get("elf_sha256") != profile.elf_sha256:
+            _log("Skipping auto-merge: Step 1 used a different ELF")
+            return 0
         merged = merge_step_reports(step1_data, payload)
         cj, cm = _write_outputs(out_dir, "combined-report", merged)
         _log(f"Auto-merged 3-mode report -> {cj} & {cm}")
-    return 0
+    return int(failed)
 
 
 def cmd_merge(args: argparse.Namespace) -> int:
@@ -1100,11 +1318,14 @@ def _add_common_args(p: argparse.ArgumentParser, *, port_required: bool = True) 
     p.add_argument("--swd-khz", type=int, default=8000, help="Primary SWD clock in kHz (default: 8000)")
     p.add_argument("--target-cfg", default="target/stm32h7x.cfg", help="OpenOCD target cfg (default: target/stm32h7x.cfg)")
     p.add_argument("--openocd", default=None, help="Explicit OpenOCD executable path (auto-detected from PATH if omitted)")
-    p.add_argument("--emberprobe-dir", default=None, help="Path to EmberProbe near-dap-streaming worktree")
+    p.add_argument("--emberprobe-dir", default=None, help="Path to EmberProbe repository directory (or set EMBERPROBE_DIR)")
     p.add_argument("--skip-emberprobe", action="store_true", help="Skip optional EmberProbe end-to-end tests")
     p.add_argument("--has-nreset", action="store_true", help="Use IO13 hardware nRESET pin instead of AIRCR SYSRESETREQ")
     p.add_argument("--quick", action="store_true", help="Short smoke-test durations (1.5s streams, 3x reset, 10s burn-in)")
-    p.add_argument("--only", default=None, help="Comma-separated sections to run (link,memory_io,flash,sampling,inline_mem_op,recovery,burnin_45s,emberprobe,wired,wifi)")
+    p.add_argument("--readback-pipeline", type=int, choices=range(1, 7), default=1, help="SWD commands in flight during Flash reads")
+    p.add_argument("--readback-block-bytes", type=int, default=512, help="Maximum read block size, multiple of 4")
+    p.add_argument("--readback-repeat", type=int, default=3, help="Consecutive matching readbacks required (default 3)")
+    p.add_argument("--only", default=None, help="Comma-separated sections to run (flash_readback,link,memory_io,flash,sampling,inline_mem_op,recovery,burnin_45s,emberprobe,wired,wifi)")
     p.add_argument("--skip", default=None, help="Comma-separated sections to skip")
     p.add_argument("--single-var-addr", type=lambda v: int(v, 0), default=None, help="Override 1-var live address")
     p.add_argument("--cont-base-addr", type=lambda v: int(v, 0), default=None, help="Override 48-var continuous base address")

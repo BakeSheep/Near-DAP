@@ -132,6 +132,19 @@ bool e528h_sle_stream_should_yield_for_ctrl(uint32_t ctrl_reply_pending, uint8_t
     return ctrl_reply_pending > 0U && credits_avail <= 2U;
 }
 
+e528h_sle_stream_tx_gate_t e528h_sle_stream_tx_gate(uint32_t ctrl_reply_pending, uint8_t credits_avail)
+{
+    /* Unified single-point arbitration before every stream submit, including immediately after
+     * credit recovery from 0 -> 1 or 2 while a control/DAP reply is ready to send. */
+    if (e528h_sle_stream_should_yield_for_ctrl(ctrl_reply_pending, credits_avail)) {
+        return E528H_SLE_STREAM_TX_YIELD_CTRL;
+    }
+    if (credits_avail == 0U) {
+        return E528H_SLE_STREAM_TX_WAIT_CREDIT;
+    }
+    return E528H_SLE_STREAM_TX_OK;
+}
+
 bool e528h_sle_ctrl_reply_should_retry(bool connected, bool switching, uint64_t now_us, uint64_t deadline_us)
 {
     return connected && !switching && now_us < deadline_us;
@@ -389,4 +402,240 @@ void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_int
         st->pre_stream_interval = default_intv;
         st->target_interval = 0U;
     }
+}
+
+void e528h_sle_param_ctrl_reset(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                uint16_t default_intv)
+{
+    if (ctrl == NULL) {
+        return;
+    }
+    (void)memset(ctrl, 0, sizeof(*ctrl));
+    ctrl->conn_epoch = epoch;
+    ctrl->conn_id = conn_id;
+    ctrl->default_intv = default_intv;
+    ctrl->current_intv = default_intv;
+    ctrl->user_intv = default_intv;
+    ctrl->pre_stream_intv = default_intv;
+}
+
+bool e528h_sle_param_begin_request(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                   uint16_t target_slots, e528h_sle_param_reason_t reason, uint32_t stream_token,
+                                   uint64_t now_us, uint64_t timeout_us, bool *already_stable_out)
+{
+    if (already_stable_out != NULL) {
+        *already_stable_out = false;
+    }
+    if (ctrl == NULL || ctrl->conn_epoch != epoch || ctrl->conn_id != conn_id || target_slots < 2U) {
+        return false;
+    }
+    if (reason == E528H_SLE_PARAM_REASON_USER) {
+        /* Explicit user SET_INTV supersedes any queued STOP restore or reapply. */
+        ctrl->pending_restore = false;
+        ctrl->pending_reapply = false;
+        ctrl->user_intv = target_slots;
+        ctrl->pre_stream_intv = target_slots;
+    } else if (reason == E528H_SLE_PARAM_REASON_STREAM_BOOST) {
+        /* A new STREAM_START cancels any unstarted deferred STOP restore and preserves user_intv. */
+        ctrl->pending_restore = false;
+        ctrl->pending_reapply = false;
+        ctrl->pre_stream_intv = (ctrl->user_intv >= 2U) ? ctrl->user_intv : ctrl->default_intv;
+        ctrl->boost_target_intv = target_slots;
+    }
+    if (ctrl->inflight) {
+        return false;
+    }
+    if (ctrl->current_confirmed && ctrl->current_intv == target_slots) {
+        ctrl->reapply_count = 0U;
+        ctrl->last_failed = false;
+        ctrl->last_status = 0U;
+        if (reason == E528H_SLE_PARAM_REASON_STREAM_BOOST) {
+            ctrl->boost_active = true;
+            ctrl->boost_target_intv = target_slots;
+        } else if (reason == E528H_SLE_PARAM_REASON_USER || reason == E528H_SLE_PARAM_REASON_STREAM_RESTORE) {
+            ctrl->boost_active = false;
+            ctrl->boost_target_intv = 0U;
+        }
+        if (already_stable_out != NULL) {
+            *already_stable_out = true;
+        }
+        return true;
+    }
+    ctrl->inflight = true;
+    ctrl->inflight_target = target_slots;
+    ctrl->inflight_reason = (uint8_t)reason;
+    ctrl->inflight_stream_token = stream_token;
+    ctrl->inflight_deadline_us = now_us + timeout_us;
+    ctrl->last_failed = false;
+    ctrl->last_status = 0U;
+    return true;
+}
+
+void e528h_sle_param_submit_failed(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id, uint32_t status)
+{
+    if (ctrl == NULL || ctrl->conn_epoch != epoch || ctrl->conn_id != conn_id || !ctrl->inflight) {
+        return;
+    }
+    ctrl->inflight = false;
+    ctrl->inflight_target = 0U;
+    ctrl->inflight_reason = (uint8_t)E528H_SLE_PARAM_REASON_NONE;
+    ctrl->inflight_deadline_us = 0ULL;
+    ctrl->last_failed = true;
+    ctrl->last_status = status;
+}
+
+bool e528h_sle_param_on_event(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id, bool status_ok,
+                              uint32_t status, bool param_valid, uint16_t actual_intv)
+{
+    if (ctrl == NULL || ctrl->conn_epoch != epoch || ctrl->conn_id != conn_id) {
+        return false;
+    }
+    ctrl->event_seq++;
+    if (!status_ok) {
+        if (ctrl->inflight) {
+            ctrl->inflight = false;
+            ctrl->inflight_target = 0U;
+            ctrl->inflight_reason = (uint8_t)E528H_SLE_PARAM_REASON_NONE;
+            ctrl->inflight_deadline_us = 0ULL;
+            ctrl->last_failed = true;
+            ctrl->last_status = status;
+        }
+        return true;
+    }
+    if (!param_valid || actual_intv < 2U) {
+        /* Empty or invalid parameter callback must never confirm an in-flight update. */
+        return true;
+    }
+    ctrl->current_intv = actual_intv;
+    ctrl->current_confirmed = true;
+
+    if (ctrl->inflight) {
+        if (actual_intv == ctrl->inflight_target) {
+            uint8_t reason = ctrl->inflight_reason;
+            ctrl->inflight = false;
+            ctrl->inflight_target = 0U;
+            ctrl->inflight_reason = (uint8_t)E528H_SLE_PARAM_REASON_NONE;
+            ctrl->inflight_deadline_us = 0ULL;
+            ctrl->reapply_count = 0U;
+            ctrl->last_failed = false;
+            ctrl->last_status = 0U;
+            if (reason == (uint8_t)E528H_SLE_PARAM_REASON_STREAM_BOOST ||
+                reason == (uint8_t)E528H_SLE_PARAM_REASON_REAPPLY) {
+                ctrl->boost_active = true;
+            } else if (reason == (uint8_t)E528H_SLE_PARAM_REASON_USER ||
+                       reason == (uint8_t)E528H_SLE_PARAM_REASON_STREAM_RESTORE) {
+                ctrl->boost_active = false;
+                ctrl->boost_target_intv = 0U;
+            }
+        }
+        /* Wrong slot count (e.g. Target's 0x0C callback while Host requested 0x20):
+         * keep inflight=true and keep waiting for the matching callback or deadline. */
+        return true;
+    }
+
+    if (ctrl->boost_active && ctrl->boost_target_intv >= 2U && actual_intv < ctrl->boost_target_intv &&
+        ctrl->reapply_count < E528H_SLE_INTV_BOOST_MAX_REAPPLY) {
+        ctrl->reapply_count++;
+        ctrl->pending_reapply = true;
+        ctrl->pending_reapply_target = ctrl->boost_target_intv;
+    } else if (ctrl->boost_active && actual_intv >= ctrl->boost_target_intv) {
+        ctrl->reapply_count = 0U;
+        ctrl->pending_reapply = false;
+    }
+    return true;
+}
+
+bool e528h_sle_param_poll_timeout(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us)
+{
+    if (ctrl == NULL || !ctrl->inflight || ctrl->inflight_deadline_us == 0ULL ||
+        now_us < ctrl->inflight_deadline_us) {
+        return false;
+    }
+    ctrl->inflight = false;
+    ctrl->inflight_target = 0U;
+    ctrl->inflight_reason = (uint8_t)E528H_SLE_PARAM_REASON_NONE;
+    ctrl->inflight_deadline_us = 0ULL;
+    ctrl->last_failed = true;
+    ctrl->last_status = 0xFFFFFFFFU;
+    return true;
+}
+
+bool e528h_sle_param_schedule_restore(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                      uint32_t stream_token, int8_t link_rssi, uint16_t boost_intv, uint64_t now_us,
+                                      uint64_t defer_us)
+{
+    if (ctrl == NULL || ctrl->conn_epoch != epoch || ctrl->conn_id != conn_id) {
+        return false;
+    }
+    bool matches_inflight_boost = ctrl->inflight &&
+                                  ctrl->inflight_reason == (uint8_t)E528H_SLE_PARAM_REASON_STREAM_BOOST &&
+                                  (stream_token == 0U || ctrl->inflight_stream_token == stream_token);
+    if (!ctrl->boost_active && !matches_inflight_boost) {
+        return false;
+    }
+    uint16_t target = (ctrl->pre_stream_intv >= 2U) ? ctrl->pre_stream_intv
+                                                    : ((ctrl->user_intv >= 2U) ? ctrl->user_intv : ctrl->default_intv);
+    ctrl->boost_active = false;
+    ctrl->boost_target_intv = 0U;
+    ctrl->pending_reapply = false;
+    if (!e528h_sle_intv_should_restore(link_rssi, target, boost_intv)) {
+        /* Preserve user_intv and pre_stream_intv even when weak RSSI defers restoring 1.50 ms. */
+        ctrl->pending_restore = false;
+        return false;
+    }
+    if (ctrl->current_confirmed && ctrl->current_intv == target && !ctrl->inflight) {
+        ctrl->pending_restore = false;
+        return false;
+    }
+    ctrl->pending_restore = true;
+    ctrl->pending_restore_target = target;
+    ctrl->pending_restore_token = stream_token;
+    ctrl->pending_restore_ready_us = now_us + defer_us;
+    return true;
+}
+
+bool e528h_sle_param_take_pending(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us, bool force_restore_now,
+                                  uint16_t *target_out, e528h_sle_param_reason_t *reason_out, uint32_t *token_out)
+{
+    if (target_out != NULL) {
+        *target_out = 0U;
+    }
+    if (reason_out != NULL) {
+        *reason_out = E528H_SLE_PARAM_REASON_NONE;
+    }
+    if (token_out != NULL) {
+        *token_out = 0U;
+    }
+    if (ctrl == NULL || ctrl->inflight) {
+        return false;
+    }
+    if (ctrl->pending_reapply && ctrl->pending_reapply_target >= 2U) {
+        uint16_t t = ctrl->pending_reapply_target;
+        ctrl->pending_reapply = false;
+        if (target_out != NULL) {
+            *target_out = t;
+        }
+        if (reason_out != NULL) {
+            *reason_out = E528H_SLE_PARAM_REASON_REAPPLY;
+        }
+        return true;
+    }
+    if (ctrl->pending_restore && ctrl->pending_restore_target >= 2U &&
+        (force_restore_now || now_us >= ctrl->pending_restore_ready_us)) {
+        uint16_t t = ctrl->pending_restore_target;
+        uint32_t tok = ctrl->pending_restore_token;
+        ctrl->pending_restore = false;
+        ctrl->pending_restore_target = 0U;
+        if (target_out != NULL) {
+            *target_out = t;
+        }
+        if (reason_out != NULL) {
+            *reason_out = E528H_SLE_PARAM_REASON_STREAM_RESTORE;
+        }
+        if (token_out != NULL) {
+            *token_out = tok;
+        }
+        return true;
+    }
+    return false;
 }

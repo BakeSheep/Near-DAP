@@ -49,7 +49,9 @@
 #define E528H_BIN_CACHE_SLOTS 8U
 #define E528H_BIN_INFLIGHT_SLOTS 8U
 #define E528H_BIN_INFLIGHT_EXPIRE_US 3500000ULL
-#define E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US 1200000ULL
+#define E528H_BIN_STOP_INFLIGHT_EXPIRE_US 2200000ULL
+#define E528H_BIN_READ_INFLIGHT_EXPIRE_US 2000000ULL
+#define E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US E528H_BIN_READ_INFLIGHT_EXPIRE_US
 
 typedef enum {
     E528H_BIN_PARSE_MAGIC_0 = 0,
@@ -110,13 +112,27 @@ typedef struct {
     bool active;
     uint8_t type;
     uint8_t subcmd;
+    uint8_t stream_flags;
     bool completing;
     bool idempotent;
+    bool pre_stream_dap_owned;
     uint16_t seq;
+    uint16_t expected_sid;
     uint32_t tag;
     uint32_t link_generation;
     uint64_t sent_us;
+    uint64_t expire_us;
 } e528h_bin_sle_inflight_t;
+
+typedef struct {
+    bool remote_dap_owned;
+    bool remote_state_unknown;
+    uint16_t active_stream_sid;
+    uint32_t active_stream_link_gen;
+    bool active_stream_port_acquired;
+    bool active_stream_keep_connected;
+    bool pre_stream_dap_owned;
+} e528h_bin_sle_session_t;
 
 typedef struct {
     bool active;
@@ -193,19 +209,42 @@ bool e528h_bin_pipeline_lookup_cache(const e528h_bin_pipeline_t *pipe, uint8_t t
 void e528h_bin_pipeline_store_cache(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint8_t status,
                                     const uint8_t *data, uint16_t len);
 
+bool e528h_bin_sle_addr_is_safe_reread(uint32_t addr);
 bool e528h_bin_sle_cmd_is_idempotent(uint8_t type, const uint8_t *payload, uint16_t len);
+uint64_t e528h_bin_sle_cmd_expire_us(uint8_t type, const uint8_t *payload, uint16_t len);
+uint32_t e528h_bin_pipeline_expire_sle_ex(e528h_bin_pipeline_t *pipe, uint64_t now_us, bool *expired_unknown_out);
 void e528h_bin_pipeline_expire_sle(e528h_bin_pipeline_t *pipe, uint64_t now_us);
 bool e528h_bin_pipeline_sle_has_active(e528h_bin_pipeline_t *pipe, uint64_t now_us);
+bool e528h_bin_pipeline_sle_has_active_ex(e528h_bin_pipeline_t *pipe, uint64_t now_us, bool *expired_unknown_out);
 bool e528h_bin_pipeline_sle_is_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us);
+bool e528h_bin_pipeline_sle_is_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint64_t now_us,
+                                           bool *expired_unknown_out);
 bool e528h_bin_pipeline_sle_mark_inflight(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
                                           uint8_t subcmd, uint32_t link_generation, uint64_t now_us);
 bool e528h_bin_pipeline_sle_mark_inflight_ex(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
                                              uint8_t subcmd, uint32_t link_generation, uint64_t now_us,
                                              bool idempotent);
+bool e528h_bin_pipeline_sle_mark_inflight_meta(e528h_bin_pipeline_t *pipe, uint8_t type, uint16_t seq, uint32_t tag,
+                                               uint8_t subcmd, uint8_t stream_flags, uint16_t expected_sid,
+                                               bool pre_stream_dap_owned, uint32_t link_generation, uint64_t now_us,
+                                               uint64_t expire_us, bool idempotent, bool *expired_unknown_out);
 e528h_bin_sle_inflight_t *e528h_bin_pipeline_sle_find_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag);
 bool e528h_bin_pipeline_sle_finish(e528h_bin_pipeline_t *pipe, uint32_t tag, uint32_t wired_generation,
                                     uint32_t link_generation, const uint8_t *data, uint16_t len);
 void e528h_bin_pipeline_sle_clear_by_tag(e528h_bin_pipeline_t *pipe, uint32_t tag);
+
+void e528h_bin_sle_session_reset(e528h_bin_sle_session_t *sess);
+void e528h_bin_sle_session_note_dap_sent(e528h_bin_sle_session_t *sess, uint8_t dap_cmd);
+bool e528h_bin_sle_session_note_dap_reply(e528h_bin_sle_session_t *sess, uint8_t dap_cmd, const uint8_t *rsp,
+                                          uint16_t rsp_len, bool has_other_inflight);
+void e528h_bin_sle_session_note_start_reply(e528h_bin_sle_session_t *sess, uint32_t link_gen, uint8_t stream_flags,
+                                            bool pre_stream_dap_owned, const uint8_t *rsp, uint16_t rsp_len);
+bool e528h_bin_sle_session_note_stop_reply(e528h_bin_sle_session_t *sess, uint32_t link_gen, uint16_t expected_sid,
+                                           const uint8_t *rsp, uint16_t rsp_len, bool uart_drained,
+                                           bool finished_ok);
+void e528h_bin_sle_session_note_unknown(e528h_bin_sle_session_t *sess);
+void e528h_bin_sle_session_on_disconnect(e528h_bin_sle_session_t *sess);
+bool e528h_bin_sle_session_is_dirty(const e528h_bin_sle_session_t *sess, bool has_sle_inflight);
 
 bool e528h_bin_pipeline_wired_is_inflight(const e528h_bin_pipeline_t *pipe, uint16_t seq);
 bool e528h_bin_pipeline_wired_mark_inflight(e528h_bin_pipeline_t *pipe, uint16_t seq);

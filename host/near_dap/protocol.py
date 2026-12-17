@@ -561,7 +561,7 @@ def parse_stream_target_stats(payload: bytes) -> dict:
         start_ts_us,
         last_ts_us,
     ) = _STREAM_STATS_RSP.unpack_from(payload, 0)
-    return {
+    stats = {
         "subcmd": subcmd,
         "status": status,
         "running": bool(running),
@@ -582,6 +582,14 @@ def parse_stream_target_stats(payload: bytes) -> dict:
         "start_ts_us": start_ts_us,
         "last_ts_us": last_ts_us,
     }
+    if len(payload) >= STREAM_STATS_RSP_SIZE + 24 and payload[64:68] == b"STG1":
+        drop_ring, drop_tx_submit, drop_preempt, credit_wait_us, tx_submit_ok = struct.unpack_from("<5I", payload, 68)
+        stats["batches_dropped_ring"] = drop_ring
+        stats["batches_dropped_tx_submit"] = drop_tx_submit
+        stats["batches_dropped_preempt"] = drop_preempt
+        stats["sle_credit_wait_us"] = credit_wait_us
+        stats["sle_tx_submit_ok"] = tx_submit_ok
+    return stats
 
 
 def parse_stream_host_stats(payload: bytes) -> dict:
@@ -597,7 +605,7 @@ def parse_stream_host_stats(payload: bytes) -> dict:
         uart_tx_frames,
         uart_tx_drops,
         sle_rx_last_frame_len,
-        _reserved2,
+        sle_rx_sid_rejected,
         sle_rx_first_us,
         sle_rx_last_us,
     ) = _STREAM_HOST_STATS.unpack_from(payload, 0)
@@ -606,7 +614,7 @@ def parse_stream_host_stats(payload: bytes) -> dict:
     sle_kib_s = 0.0
     if elapsed_us > 0 and sle_rx_frames > 1:
         sle_kib_s = (sle_rx_bytes / (elapsed_us / 1e6)) / 1024.0
-    return {
+    stats = {
         "sink_only": bool(sink_only),
         "ring_used": ring_used,
         "session_id": session_id,
@@ -616,11 +624,16 @@ def parse_stream_host_stats(payload: bytes) -> dict:
         "uart_tx_frames": uart_tx_frames,
         "uart_tx_drops": uart_tx_drops,
         "sle_rx_last_frame_len": sle_rx_last_frame_len,
+        "sle_rx_sid_rejected": sle_rx_sid_rejected,
         "sle_rx_first_us": sle_rx_first_us,
         "sle_rx_last_us": sle_rx_last_us,
         "sle_rx_elapsed_us": elapsed_us,
         "sle_rx_KiB_per_s": round(sle_kib_s, 2),
     }
+    if sink_only and payload[48:52] == b"IDX1" and len(payload) >= 76:
+        keys = ("first_frame_seq", "last_frame_seq", "first_sample_idx", "end_sample_idx", "rx_samples", "discontinuities")
+        stats.update(zip(keys, struct.unpack_from("<6I", payload, 52)))
+    return stats
 
 
 def parse_stream_batch(

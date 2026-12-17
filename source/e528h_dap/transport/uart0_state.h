@@ -12,6 +12,18 @@
 #include <stdint.h>
 #include <string.h>
 
+/* Optional Host-only receive evidence. The SLE tag carries just the low 16 bits. */
+typedef struct {
+    uint32_t first_frame;
+    uint32_t last_frame;
+    uint32_t first_sample;
+    uint32_t end_sample;
+    uint32_t samples;
+    uint32_t discontinuities;
+} e528h_uart_stream_evidence_t;
+
+void e528h_uart_stream_observe(e528h_uart_stream_evidence_t *st, uint16_t tag, const uint8_t *data, uint16_t len);
+
 typedef enum {
     E528H_UART_RX_MODE_OFF = 0,
     E528H_UART_RX_MODE_DMA = 1,

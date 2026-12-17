@@ -112,6 +112,13 @@ near_dap_add_fw_test(test_bin_frame
     "${NEAR_DAP_FW_DIR}/transport/uart0_state.c"
 )
 
+near_dap_add_fw_test(test_rf_lab
+    "${CMAKE_CURRENT_LIST_DIR}/test_rf_lab.c"
+    "${NEAR_DAP_FW_DIR}/services/rf_lab.c"
+    "${NEAR_DAP_FW_DIR}/protocol/bin_frame.c"
+)
+target_compile_definitions(test_rf_lab PRIVATE E528H_RF_LAB=1)
+
 near_dap_add_fw_test(test_arbiter
     "${CMAKE_CURRENT_LIST_DIR}/test_arbiter.c"
     "${NEAR_DAP_FW_DIR}/core/arbiter.c"

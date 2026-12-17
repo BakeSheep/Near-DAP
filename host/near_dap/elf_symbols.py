@@ -254,6 +254,25 @@ def _allocate_scratch_ram(
     return 0x24060000, 0x2407FFF0
 
 
+def validate_scratch_ram(profile: TargetProfile, *sizes: int) -> None:
+    """Reject unaligned, non-RAM or ELF-occupied scratch ranges before any write."""
+    if not sizes or any(n <= 0 or n % 4 or n > profile.scratch_ram_size for n in sizes):
+        raise ValueError("Invalid SRAM test size or alignment")
+    validate_ram_write(profile, profile.scratch_ram_base, max(sizes))
+
+
+def validate_ram_write(profile: TargetProfile, start: int, size: int) -> None:
+    if start % 4 or size <= 0 or size % 4:
+        raise ValueError("Invalid SRAM write size or alignment")
+    end = start + size
+    banks = ((DTCM_START, DTCM_END), (AXI_SRAM_START, AXI_SRAM_END), (D2_SRAM_START, D2_SRAM_END))
+    if not any(lo <= start < end <= hi for lo, hi in banks):
+        raise ValueError("Scratch range is outside target SRAM")
+    *_, allocated = parse_elf32(profile.elf_path)
+    if any(start < hi and end > lo for lo, hi in allocated):
+        raise ValueError("Scratch range overlaps allocated ELF memory")
+
+
 def resolve_target_profile(
     elf_path: str | pathlib.Path,
     *,

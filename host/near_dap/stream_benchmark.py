@@ -28,6 +28,7 @@ from .constants import (
     STREAM_FLAG_SYNTHETIC,
 )
 from .protocol import StreamBatch, StreamVar
+from .stream_checks import assess_stream, stream_control
 
 
 def parse_var_spec(spec: str) -> list[StreamVar]:
@@ -156,58 +157,69 @@ def run_stream_case(
         flags |= STREAM_FLAG_SYNTHETIC
 
     is_serial_backend = isinstance(backend, SerialDapBackend)
-    if backend.wireless:
-        backend.stream_host_ctrl(BIN_HOST_CTRL_SET_SINK_ONLY, sink_only=host_sink_only)
-        backend.stream_host_ctrl(BIN_HOST_CTRL_RESET_STATS)
-    elif is_serial_backend:
-        backend.stream_host_ctrl(BIN_HOST_CTRL_RESET_STATS)
+    if host_sink_only and not backend.wireless:
+        raise ValueError("Host-only collection requires SLE")
+    with ExitStack() as cleanup:
+        if backend.wireless:
+            if host_sink_only:
+                cleanup.callback(backend.stream_host_ctrl, BIN_HOST_CTRL_SET_SINK_ONLY, sink_only=False)
+            backend.stream_host_ctrl(BIN_HOST_CTRL_SET_SINK_ONLY, sink_only=host_sink_only)
+            backend.stream_host_ctrl(BIN_HOST_CTRL_RESET_STATS)
+        elif is_serial_backend:
+            backend.stream_host_ctrl(BIN_HOST_CTRL_RESET_STATS)
 
-    pc_start_ns = time.perf_counter_ns()
-    start_rsp = backend.stream_start(
-        variables,
-        sample_rate_hz,
-        swd_clock_hz=swd_khz * 1000,
-        flags=flags,
-        max_batch_bytes=max_batch_bytes,
-        max_flush_ms=max_flush_ms,
-    )
-    session_id = start_rsp["session_id"]
+        pc_start_ns = time.perf_counter_ns()
+        try:
+            start_rsp = backend.stream_start(
+                variables,
+                sample_rate_hz,
+                swd_clock_hz=swd_khz * 1000,
+                flags=flags,
+                max_batch_bytes=max_batch_bytes,
+                max_flush_ms=max_flush_ms,
+            )
+        except Exception as exc:
+            raise RuntimeError(f"START failed: {exc}") from exc
+        session_id = start_rsp["session_id"]
 
-    batches: list[StreamBatch] = []
-    deadline = time.monotonic() + duration_s
+        batches: list[StreamBatch] = []
+        deadline = time.monotonic() + duration_s
 
-    try:
-        if host_sink_only:
-            time.sleep(duration_s)
-        else:
-            while time.monotonic() < deadline:
-                remaining = max(0.01, min(0.1, deadline - time.monotonic()))
-                batch = backend.read_stream_batch(timeout_s=remaining)
+        try:
+            if host_sink_only:
+                time.sleep(duration_s)
+            else:
+                while time.monotonic() < deadline:
+                    remaining = max(0.01, min(0.1, deadline - time.monotonic()))
+                    batch = backend.read_stream_batch(timeout_s=remaining)
+                    if batch is None:
+                        continue
+                    if batch.session_id != session_id:
+                        continue
+                    batches.append(batch)
+        finally:
+            try:
+                target_stats = backend.stream_stop()
+            except Exception as exc:
+                raise RuntimeError(f"STOP failed for SID {session_id}: {exc}") from exc
+
+        if not host_sink_only:
+            drain_deadline = time.monotonic() + 0.25
+            while time.monotonic() < drain_deadline:
+                batch = backend.read_stream_batch(timeout_s=0.05)
                 if batch is None:
-                    continue
+                    break
                 if batch.session_id != session_id:
                     continue
                 batches.append(batch)
-    finally:
-        target_stats = backend.stream_stop()
 
-    if not host_sink_only:
-        drain_deadline = time.monotonic() + 0.25
-        while time.monotonic() < drain_deadline:
-            batch = backend.read_stream_batch(timeout_s=0.05)
-            if batch is None:
-                break
-            if batch.session_id != session_id:
-                continue
-            batches.append(batch)
-
-    host_stats = backend.stream_host_ctrl(BIN_HOST_CTRL_GET_STATS) if is_serial_backend else None
-    if backend.wireless and host_sink_only:
-        backend.stream_host_ctrl(BIN_HOST_CTRL_SET_SINK_ONLY, sink_only=False)
-
+        host_stats = backend.stream_host_ctrl(BIN_HOST_CTRL_GET_STATS) if is_serial_backend or backend.wireless else None
     pc_rx_stats = backend.stream_rx_stats
     result: dict = {
         "name": name,
+        "transport": "sle" if backend.wireless else ("wired" if is_serial_backend else "tcp"),
+        "control": stream_control(start_rsp, target_stats),
+        "duration_s": duration_s,
         "requested_rate_hz": sample_rate_hz,
         "actual_timer_rate_hz": round(start_rsp["actual_rate_hz"], 2),
         "timer_clock_hz": start_rsp["timer_clock_hz"],
@@ -220,18 +232,7 @@ def run_stream_case(
         "synthetic": synthetic,
         "host_sink_only": host_sink_only,
         "dpidr": f"0x{start_rsp['dpidr']:08X}" if start_rsp["dpidr"] else None,
-        "target": {
-            "samples_captured": target_stats["samples_captured"],
-            "samples_dropped_overrun": target_stats["samples_dropped_overrun"],
-            "batches_built": target_stats["batches_built"],
-            "batches_sent": target_stats["batches_sent"],
-            "batches_dropped_tx": target_stats["batches_dropped_tx"],
-            "swd_errors": target_stats["swd_errors"],
-            "swd_read_us_min": target_stats["swd_read_us_min"],
-            "swd_read_us_avg": target_stats["swd_read_us_avg"],
-            "swd_read_us_max": target_stats["swd_read_us_max"],
-            "sle_credit_waits": target_stats["sle_credit_waits"],
-        },
+        "target": dict(target_stats),
     }
 
     tgt_span_us = max(0, target_stats["last_ts_us"] - target_stats["start_ts_us"])
@@ -241,29 +242,15 @@ def run_stream_case(
         )
 
     if host_stats is not None:
-        if backend.wireless:
-            result["host_sle"] = {
-                "sle_rx_frames": host_stats["sle_rx_frames"],
-                "sle_rx_bytes": host_stats["sle_rx_bytes"],
-                "sle_rx_seq_gaps": host_stats["sle_rx_seq_gaps"],
-                "uart_tx_frames": host_stats["uart_tx_frames"],
-                "uart_tx_drops": host_stats["uart_tx_drops"],
-                "sle_rx_elapsed_us": host_stats["sle_rx_elapsed_us"],
-                "sle_rx_KiB_per_s": host_stats["sle_rx_KiB_per_s"],
-            }
-        else:
-            result["wired_uart"] = {
-                "ring_used": host_stats["ring_used"],
-                "uart_tx_frames": host_stats["uart_tx_frames"],
-                "uart_tx_drops": host_stats["uart_tx_drops"],
-            }
+        result["host_sle" if backend.wireless else "wired_uart"] = host_stats
 
     if not host_sink_only:
         pc_samples = 0
         pc_payload_bytes = 0
         pc_wire_bytes = 0
         frame_gaps = 0
-        expected_seq: Optional[int] = None
+        expected_seq = 0
+        discontinuities = 0
         dts: list[int] = []
         prev_ts: Optional[int] = None
 
@@ -274,9 +261,12 @@ def run_stream_case(
 
         wire_overhead = 8 if isinstance(backend, WifiTcpDapBackend) else (BIN_HEADER_SIZE + BIN_CRC_SIZE)
         for b in batches:
-            if expected_seq is not None and b.frame_seq != expected_seq:
-                frame_gaps += max(0, b.frame_seq - expected_seq)
-            expected_seq = b.frame_seq + 1
+            if b.frame_seq != expected_seq or b.first_sample_idx != pc_samples or b.sample_count <= 0:
+                discontinuities += 1
+            gap = (b.frame_seq - expected_seq) & 0xFFFFFFFF
+            if gap < 0x80000000:
+                frame_gaps += gap
+            expected_seq = (b.frame_seq + 1) & 0xFFFFFFFF
             pc_samples += b.sample_count
             pc_payload_bytes += b.raw_len
             pc_wire_bytes += b.raw_len + wire_overhead
@@ -309,8 +299,13 @@ def run_stream_case(
             "elapsed_s": round(span_s, 6),
             "avg_batch_bytes": round(pc_payload_bytes / len(batches), 1) if batches else 0.0,
             "frame_seq_gaps": frame_gaps,
-            "crc_errors": pc_rx_stats["crc_errors"],
-            "queue_drops": pc_rx_stats["queue_drops"],
+            "discontinuities": discontinuities,
+            "first_frame_seq": batches[0].frame_seq if batches else None,
+            "last_frame_seq": batches[-1].frame_seq if batches else None,
+            "first_sample_idx": batches[0].first_sample_idx if batches else None,
+            "end_sample_idx": batches[-1].first_sample_idx + batches[-1].sample_count if batches else None,
+            "crc_errors": pc_rx_stats.get("crc_errors"),
+            "queue_drops": pc_rx_stats.get("queue_drops"),
             "effective_sample_rate_hz": round(pc_e2e_rate_hz, 2),
             "payload_KiB_per_s": round(pc_payload_kib_s, 2),
             "uart_wire_KiB_per_s": round(pc_wire_kib_s, 2),
@@ -327,7 +322,7 @@ def run_stream_case(
             pc_summary["stm32_cyccnt_delta_p99"] = _percentile(cyccnt_deltas, 0.99)
         result["pc_e2e"] = pc_summary
 
-    return result
+    return assess_stream(result)
 
 
 def run_benchmark_suite(backend: SerialDapBackend, args) -> dict:
@@ -430,6 +425,174 @@ def run_benchmark_suite(backend: SerialDapBackend, args) -> dict:
     return report
 
 
+def _probe_sustained_profile(
+    backend: SerialDapBackend,
+    *,
+    profile_name: str,
+    variables: Sequence[StreamVar],
+    candidate_rates_hz: Sequence[int],
+    fallback_rates_hz: Sequence[int],
+    swd_khz: int,
+    probe_duration_s: float,
+    verify_repeats: int,
+    verify_duration_s: float,
+    max_batch_bytes: int,
+    max_flush_ms: int,
+    delta_ts: bool,
+    synthetic: bool,
+    host_sink_only: bool,
+    refine_steps: int,
+    runner=run_stream_case,
+) -> dict:
+    """Find highest sustainable zero-loss rate with binary refinement and N x T verification."""
+    probes: list[dict] = []
+    highest_pass: Optional[int] = None
+    first_fail: Optional[int] = None
+
+    def _run_one(tag: str, rate_hz: int, dur_s: float) -> dict:
+        return runner(
+            backend,
+            name=f"{profile_name}_{tag}_{rate_hz}Hz",
+            variables=variables,
+            sample_rate_hz=rate_hz,
+            duration_s=dur_s,
+            swd_khz=swd_khz,
+            delta_ts=delta_ts,
+            synthetic=synthetic,
+            host_sink_only=host_sink_only,
+            max_batch_bytes=max_batch_bytes,
+            max_flush_ms=max_flush_ms,
+        )
+
+    for rate_hz in candidate_rates_hz:
+        row = _run_one("probe", rate_hz, probe_duration_s)
+        probes.append(row)
+        if row.get("zero_loss"):
+            highest_pass = rate_hz
+        else:
+            first_fail = rate_hz
+            break
+
+    # If even the lowest grid point failed, continue probing downward as specified in P2.2.
+    if highest_pass is None:
+        for rate_hz in fallback_rates_hz:
+            row = _run_one("fallback", rate_hz, probe_duration_s)
+            probes.append(row)
+            if row.get("zero_loss"):
+                highest_pass = rate_hz
+                break
+            first_fail = rate_hz
+
+    refinement: list[dict] = []
+    lo = highest_pass
+    hi = first_fail
+    for _ in range(max(0, int(refine_steps))):
+        if lo is None or hi is None or (hi - lo) <= 100:
+            break
+        mid = ((lo + hi) // 2 // 50) * 50
+        if mid <= lo or mid >= hi:
+            break
+        row = _run_one("refine", mid, probe_duration_s)
+        refinement.append(row)
+        if row.get("zero_loss"):
+            lo = mid
+        else:
+            hi = mid
+
+    verification_runs: list[dict] = []
+    verified_max_hz: Optional[int] = None
+    if lo is not None and verify_repeats > 0:
+        all_ok = True
+        for idx in range(verify_repeats):
+            row = _run_one(f"verify{idx + 1}", lo, verify_duration_s)
+            verification_runs.append(row)
+            if not row.get("zero_loss"):
+                all_ok = False
+                break
+        if all_ok:
+            verified_max_hz = lo
+
+    return {
+        "profile": profile_name,
+        "var_count": len(variables),
+        "probe_duration_s": probe_duration_s,
+        "verify_repeats": verify_repeats,
+        "verify_duration_s": verify_duration_s,
+        "candidate_max_zero_loss_hz": lo,
+        "verified_max_zero_loss_hz": verified_max_hz,
+        "adjacent_fail_hz": hi,
+        "probes": probes,
+        "refinement": refinement,
+        "verification_runs": verification_runs,
+    }
+
+
+def run_sustained_zero_loss_sweep(
+    backend: SerialDapBackend,
+    *,
+    single_var: Sequence[StreamVar],
+    cont8_vars: Sequence[StreamVar],
+    swd_khz: int = 8000,
+    probe_duration_s: float = 5.0,
+    verify_repeats: int = 3,
+    verify_duration_s: float = 45.0,
+    max_batch_bytes: int = BIN_STREAM_DEFAULT_BATCH_BYTES,
+    max_flush_ms: int = 20,
+    delta_ts: bool = False,
+    synthetic: bool = False,
+    host_sink_only: bool = False,
+    refine_steps: int = 3,
+    runner=run_stream_case,
+) -> dict:
+    """P2.2 sustainable zero-loss operating point sweep (1-var and 8-var continuous)."""
+    return {
+        "swd_khz": swd_khz,
+        "max_batch_bytes": max_batch_bytes,
+        "max_flush_ms": max_flush_ms,
+        "delta_ts": delta_ts,
+        "synthetic": synthetic,
+        "host_sink_only": host_sink_only,
+        "profiles": {
+            "1u32": _probe_sustained_profile(
+                backend,
+                profile_name="1u32",
+                variables=single_var,
+                candidate_rates_hz=(2000, 4000, 8000, 12000, 16000),
+                fallback_rates_hz=(1000, 500),
+                swd_khz=swd_khz,
+                probe_duration_s=probe_duration_s,
+                verify_repeats=verify_repeats,
+                verify_duration_s=verify_duration_s,
+                max_batch_bytes=max_batch_bytes,
+                max_flush_ms=max_flush_ms,
+                delta_ts=delta_ts,
+                synthetic=synthetic,
+                host_sink_only=host_sink_only,
+                refine_steps=refine_steps,
+                runner=runner,
+            ),
+            "8u32_cont": _probe_sustained_profile(
+                backend,
+                profile_name="8u32_cont",
+                variables=cont8_vars,
+                candidate_rates_hz=(500, 1000, 2000, 3000, 5000),
+                fallback_rates_hz=(250, 100),
+                swd_khz=swd_khz,
+                probe_duration_s=probe_duration_s,
+                verify_repeats=verify_repeats,
+                verify_duration_s=verify_duration_s,
+                max_batch_bytes=max_batch_bytes,
+                max_flush_ms=max_flush_ms,
+                delta_ts=delta_ts,
+                synthetic=synthetic,
+                host_sink_only=host_sink_only,
+                refine_steps=refine_steps,
+                runner=runner,
+            ),
+        },
+    }
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--port", help="PC-side E528H serial port (e.g. COM17)")
@@ -466,6 +629,10 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--cyccnt-addr", type=lambda v: int(v, 0), default=0xE0001004, help="Live STM32 counter address (default: 0xE0001004 DWT->CYCCNT)")
     parser.add_argument("--sram-addr", type=lambda v: int(v, 0), default=0x20000000, help="Target SRAM base address for multi-var tests (default: 0x20000000)")
     parser.add_argument("--skip-baseline", action="store_true", help="Skip legacy CMSIS-DAP polling baseline")
+    parser.add_argument("--sustained-sweep", action="store_true", help="Run P2.2 sustainable zero-loss operating point sweep")
+    parser.add_argument("--sweep-probe-s", type=float, default=5.0, help="Probe duration per rate in sweep mode (default: 5.0)")
+    parser.add_argument("--sweep-verify-repeats", type=int, default=3, help="Verification repeats for max rate (default: 3)")
+    parser.add_argument("--sweep-verify-s", type=float, default=45.0, help="Verification duration per repeat (default: 45.0)")
     parser.add_argument("--verbose", action="store_true", help="Verbose transport logs")
     args = parser.parse_args(argv)
     if not args.port and not args.wifi_host:
@@ -494,7 +661,29 @@ def main(argv: Optional[list[str]] = None) -> int:
             print("Board firmware does not advertise autonomous streaming support (bit7=0).", file=sys.stderr)
             return 2
 
-        if args.rate_hz is not None:
+        if args.sustained_sweep:
+            v_single = parse_var_spec(args.vars) if args.vars else [StreamVar(addr=args.cyccnt_addr, size=4)]
+            v_cont8 = [StreamVar(addr=args.sram_addr + 4 * i, size=4) for i in range(8)]
+            report = {
+                "endpoint": endpoint_label,
+                "transport": "tcp" if args.wifi_host else ("sle" if backend.wireless else "wired"),
+                "wireless": backend.wireless,
+                "status": backend.last_status,
+                "sustained_sweep": run_sustained_zero_loss_sweep(
+                    backend,
+                    single_var=v_single,
+                    cont8_vars=v_cont8,
+                    swd_khz=args.swd_khz,
+                    probe_duration_s=args.sweep_probe_s,
+                    verify_repeats=args.sweep_verify_repeats,
+                    verify_duration_s=args.sweep_verify_s,
+                    max_batch_bytes=args.batch_bytes,
+                    delta_ts=args.delta_ts,
+                    synthetic=args.synthetic,
+                    host_sink_only=args.host_sink_only,
+                ),
+            }
+        elif args.rate_hz is not None:
             variables = parse_var_spec(args.vars) if args.vars else [StreamVar(addr=args.cyccnt_addr, size=4)]
             report = {
                 "endpoint": endpoint_label,

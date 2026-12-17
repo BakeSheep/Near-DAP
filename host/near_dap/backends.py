@@ -34,6 +34,8 @@ from .constants import (
     BIN_CMD_STREAM_HOST_CTRL,
     BIN_CMD_TRANSFER_ABORT,
     BIN_HOST_CTRL_GET_STATS,
+    BIN_HOST_CTRL_SET_FLASH_FREEZE,
+    BIN_HOST_CTRL_SET_RATE_POLICY,
     BIN_HOST_CTRL_SET_SINK_ONLY,
     BIN_SESSION_FLAG_SLE_RX_DMA,
     BIN_SESSION_FLAG_WIRED,
@@ -65,6 +67,7 @@ from .constants import (
     STREAM_MEM_OP_WRITE,
     STREAM_PROTO_VERSION,
     STREAM_START_RSP_SIZE,
+    STREAM_STATS_RSP_SIZE,
     STREAM_STATUS_BUSY,
     STREAM_STATUS_OK,
     STREAM_STATUS_PARAM_ERR,
@@ -134,7 +137,7 @@ class _BinaryPipelinedOp(PipelinedOp):
     """Zero-thread-pool full-duplex in-flight binary DAP operation with NACK/timeout retry."""
 
     __slots__ = ("_cmd", "_seq", "_trimmed", "_lock", "_event", "_status", "_payload", "_complete", "_reply",
-                 "_rx_corrupt")
+                 "_rx_corrupt", "retry_count")
 
     def __init__(self, cmd: int, seq: int, trimmed: bytes) -> None:
         self._cmd = cmd
@@ -143,6 +146,7 @@ class _BinaryPipelinedOp(PipelinedOp):
         self._lock = threading.Lock()
         self._event = threading.Event()
         self._status: Optional[int] = None
+        self.retry_count = 0
         self._rx_corrupt = False
         self._payload: bytes = b""
         self._complete = threading.Event()
@@ -161,6 +165,7 @@ class _BinaryPipelinedOp(PipelinedOp):
         with self._lock:
             if self._status is not None and self._status != BIN_STATUS_CRC_ERR:
                 return False
+            self.retry_count += 1
             self._event.clear()
             self._status = None
             return True
@@ -210,6 +215,32 @@ class DapBackend:
 
     def stop_stream_if_active(self) -> None:
         pass
+
+    def _track_stream_reply(self, subcmd: int, rsp: bytes, was_active: bool) -> None:
+        if subcmd == STREAM_SUBCMD_START:
+            if len(rsp) >= STREAM_START_RSP_SIZE and rsp[0] == subcmd:
+                if rsp[1] == STREAM_STATUS_OK:
+                    self._active_stream_sid = struct.unpack_from("<H", rsp, 8)[0]
+                    if hasattr(self, "_stream_stop_pending_verify"):
+                        self._stream_stop_pending_verify = False
+                else:
+                    self._stream_active = was_active
+        elif subcmd == STREAM_SUBCMD_STOP and len(rsp) >= STREAM_STATS_RSP_SIZE:
+            stats = parse_stream_target_stats(rsp)
+            sid_matches = (
+                self._active_stream_sid is None
+                or (bool(stats["session_id"]) and stats["session_id"] == self._active_stream_sid)
+            )
+            if (
+                stats["subcmd"] == subcmd
+                and stats["status"] == STREAM_STATUS_OK
+                and not stats["running"]
+                and sid_matches
+            ):
+                self._stream_active = False
+                self._active_stream_sid = None
+                if hasattr(self, "_stream_stop_pending_verify"):
+                    self._stream_stop_pending_verify = False
 
     def disconnect_target(self) -> None:
         try:
@@ -653,12 +684,19 @@ class SerialDapBackend(DapBackend):
         self._stream_callback: Optional[Callable[[int, bytes, int], None]] = None
         self._stream_var_sizes: Optional[Tuple[int, ...]] = None
         self._stream_ctrl_lock = threading.Lock()
+        self._active_stream_sid: Optional[int] = None
         self._stream_active = False
+        self._stream_stop_pending_verify = False
         self._stream_rx_frames = 0
         self._stream_rx_bytes = 0
         self._stream_crc_errors = 0
         self._stream_queue_drops = 0
         self.last_status: Optional[dict] = None
+        self.last_disconnect_confirmed: Optional[bool] = None
+        self.last_disconnect_synthetic: bool = False
+        self.last_exit_ack: Optional[bool] = None
+        self.last_exit_status: Optional[int] = None
+        self.last_stream_stop_reconciled: bool = False
 
         initial_baud = self.high_baud if self.high_baud > 0 else baudrate
         factory = port_factory if port_factory is not None else Win32SerialPort
@@ -1381,21 +1419,42 @@ class SerialDapBackend(DapBackend):
             self._stream_queue_drops = 0
 
     @staticmethod
-    def _is_idempotent_stream_ctrl(payload: bytes) -> bool:
+    def _is_safe_reread_addr(addr: int, size: int) -> bool:
+        if size not in (1, 2, 4):
+            return False
+        addr_u32 = addr & 0xFFFFFFFF
+        if addr_u32 >= 0x40000000:
+            return False
+        return (addr_u32 & (size - 1)) == 0
+
+    @classmethod
+    def _is_idempotent_stream_ctrl(cls, payload: bytes) -> bool:
         if not payload:
             return False
         subcmd = payload[0]
-        if subcmd in (STREAM_SUBCMD_STOP, STREAM_SUBCMD_STATS):
+        if subcmd == STREAM_SUBCMD_STATS:
             return True
         if subcmd == STREAM_SUBCMD_MEM_OP:
-            return len(payload) >= 2 and payload[1] == STREAM_MEM_OP_READ
+            if len(payload) < 12 or payload[1] != STREAM_MEM_OP_READ:
+                return False
+            size = payload[2]
+            addr = struct.unpack_from("<I", payload, 4)[0]
+            return cls._is_safe_reread_addr(addr, size)
         if subcmd == STREAM_SUBCMD_MEM_OP_BATCH:
             if len(payload) < 4:
                 return False
             count = payload[1]
-            if count == 0 or count > 64 or len(payload) < 4 + count * 10:
+            flags = payload[3]
+            if count == 0 or count > 64 or flags != 0 or len(payload) < 4 + count * 10:
                 return False
-            return all(payload[4 + i * 10] != STREAM_MEM_OP_WRITE for i in range(count))
+            for i in range(count):
+                off = 4 + i * 10
+                op = payload[off]
+                size = payload[off + 1]
+                addr = struct.unpack_from("<I", payload, off + 2)[0]
+                if op != STREAM_MEM_OP_READ or not cls._is_safe_reread_addr(addr, size):
+                    return False
+            return True
         return False
 
     def _stream_ctrl_exchange(self, payload: bytes, timeout_s: float = 1.5, retries: int = 3) -> bytes:
@@ -1421,12 +1480,15 @@ class SerialDapBackend(DapBackend):
             if status == BIN_STATUS_CRC_ERR:
                 if saw_timeout and idempotent_ctrl:
                     # Host may have expired the timed-out in-flight seq while advancing expected_seq;
-                    # allocate a fresh seq so idempotent STOP/STATS/read ops can recover cleanly.
+                    # allocate a fresh seq so strictly side-effect-free STATS/safe-read ops recover cleanly.
                     seq = self._alloc_seq()
                     saw_timeout = False
                     if remaining == 0 and resync_budget > 0:
                         resync_budget -= 1
                         remaining = 1
+                elif saw_timeout and payload[0] == STREAM_SUBCMD_STOP:
+                    # Original STOP seq expired on Host; exit early so caller reconciles via STATS + SID check.
+                    break
                 time.sleep(0.005)
                 continue
             if status == BIN_STATUS_SLE_LINK:
@@ -1434,21 +1496,66 @@ class SerialDapBackend(DapBackend):
             raise RuntimeError(f"Stream control command failed with binary status 0x{status:02X}")
         raise TimeoutError(f"Stream control command timed out (last_status={last_status})")
 
+    def _stream_stop_locked(self, timeout_s: float = 2.0, retries: int = 3) -> bytes:
+        was_active = self._stream_active
+        expected_sid = self._active_stream_sid
+        self.last_stream_stop_reconciled = False
+        try:
+            rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STOP]), timeout_s=timeout_s, retries=retries)
+        except TimeoutError as exc:
+            self._stream_stop_pending_verify = True
+            try:
+                stats_rsp = self._stream_ctrl_exchange(
+                    bytes([STREAM_SUBCMD_STATS]),
+                    timeout_s=min(1.5, timeout_s),
+                    retries=2,
+                )
+            except Exception:
+                raise exc
+            if len(stats_rsp) < STREAM_STATS_RSP_SIZE:
+                raise exc
+            stats = parse_stream_target_stats(stats_rsp)
+            if stats["status"] != STREAM_STATUS_OK:
+                raise exc
+            if not stats["running"]:
+                if expected_sid is None or stats["session_id"] in (0, expected_sid):
+                    self._stream_active = False
+                    self._active_stream_sid = None
+                    self._stream_stop_pending_verify = False
+                    self.last_stream_stop_reconciled = True
+                    return stats_rsp
+                raise exc
+            if expected_sid is not None and stats["session_id"] != expected_sid:
+                # Target is running a different session ID; never send a blind STOP.
+                raise exc
+            # Verified via STATS that Target is still running our session: issue one bounded fresh-seq STOP.
+            retry_rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STOP]), timeout_s=timeout_s, retries=1)
+            self._track_stream_reply(STREAM_SUBCMD_STOP, retry_rsp, was_active)
+            return retry_rsp
+        self._track_stream_reply(STREAM_SUBCMD_STOP, rsp, was_active)
+        return rsp
+
     def stream_ctrl_raw(self, payload: bytes, timeout_s: float = 2.0) -> bytes:
         if not payload or len(payload) > self._packet_size:
             raise ValueError(f"Invalid stream control length: {len(payload)}")
         subcmd = payload[0]
         with self._stream_ctrl_lock:
+            if subcmd == STREAM_SUBCMD_STOP:
+                return self._stream_stop_locked(timeout_s=timeout_s)
             was_active = self._stream_active
             if subcmd == STREAM_SUBCMD_START:
                 if not was_active:
                     self.clear_stream_queue()
                 self._stream_active = True
-            rsp = self._stream_ctrl_exchange(payload, timeout_s=timeout_s)
-            if subcmd == STREAM_SUBCMD_START:
-                self._stream_active = was_active or rsp[1] == STREAM_STATUS_OK
-            elif subcmd == STREAM_SUBCMD_STOP and rsp[1] == STREAM_STATUS_OK:
-                self._stream_active = False
+            try:
+                rsp = self._stream_ctrl_exchange(payload, timeout_s=timeout_s)
+            except TimeoutError:
+                raise
+            except Exception:
+                if subcmd == STREAM_SUBCMD_START:
+                    self._stream_active = was_active
+                raise
+            self._track_stream_reply(subcmd, rsp, was_active)
             return rsp
 
     def stop_stream_if_active(self) -> None:
@@ -1458,10 +1565,26 @@ class SerialDapBackend(DapBackend):
             except Exception:
                 pass
 
-    def stream_host_ctrl(self, op: int = BIN_HOST_CTRL_GET_STATS, sink_only: bool = False) -> dict:
+    def stream_host_ctrl(
+        self,
+        op: int = BIN_HOST_CTRL_GET_STATS,
+        sink_only: bool = False,
+        *,
+        arg1: Optional[int] = None,
+        arg2: Optional[int] = None,
+    ) -> dict:
         if not self._binary_mode:
             raise RuntimeError("Autonomous streaming requires high-speed binary UART mode.")
-        payload = bytes([op & 0xFF, 1 if sink_only else 0]) if op == BIN_HOST_CTRL_SET_SINK_ONLY else bytes([op & 0xFF])
+        if op == BIN_HOST_CTRL_SET_SINK_ONLY:
+            payload = bytes([op & 0xFF, 1 if sink_only else 0])
+        elif op == BIN_HOST_CTRL_SET_RATE_POLICY:
+            mode = 0 if arg1 is None else (int(arg1) & 0xFF)
+            tier = 0 if arg2 is None else (int(arg2) & 0xFF)
+            payload = bytes([op & 0xFF, mode, tier])
+        elif op == BIN_HOST_CTRL_SET_FLASH_FREEZE:
+            payload = bytes([op & 0xFF, 1 if arg1 else 0])
+        else:
+            payload = bytes([op & 0xFF])
         for _ in range(3):
             res = self._bin_command_active(BIN_CMD_STREAM_HOST_CTRL, payload, timeout_s=1.0)
             if res is None:
@@ -1474,6 +1597,29 @@ class SerialDapBackend(DapBackend):
                 continue
             raise RuntimeError(f"Host stream control failed (status=0x{status:02X})")
         raise TimeoutError("Host stream control command timed out")
+
+    def set_sle_rate_policy(self, mode: str = "auto", fixed_tier: int = 0) -> bool:
+        """Configure Host SLE rate policy ('auto' or test-only 'fixed' tier 0..3). Returns False if unsupported."""
+        if not self._binary_mode or not self.wireless:
+            return False
+        mode_val = 1 if mode == "fixed" else 0
+        if not (0 <= fixed_tier <= 3):
+            raise ValueError(f"fixed_tier must be 0..3, got {fixed_tier}")
+        try:
+            self.stream_host_ctrl(BIN_HOST_CTRL_SET_RATE_POLICY, arg1=mode_val, arg2=fixed_tier)
+            return True
+        except RuntimeError:
+            return False
+
+    def set_sle_flash_freeze(self, frozen: bool) -> bool:
+        """Explicitly mark a Flash phase on Host so adaptive rate freezes downshifts. Returns False if unsupported."""
+        if not self._binary_mode or not self.wireless:
+            return False
+        try:
+            self.stream_host_ctrl(BIN_HOST_CTRL_SET_FLASH_FREEZE, arg1=1 if frozen else 0)
+            return True
+        except RuntimeError:
+            return False
 
     def stream_start(
         self,
@@ -1502,26 +1648,32 @@ class SerialDapBackend(DapBackend):
         self.clear_stream_queue()
         self._stream_var_sizes = tuple(v.size for v in variables)
         try:
-            rsp = self._stream_ctrl_exchange(req, timeout_s=2.0)
+            rsp = self.stream_ctrl_raw(req, timeout_s=2.0)
         except TimeoutError:
             # Reconcile orphan target stream if Target started but its START reply was lost.
             try:
                 st = self.stream_target_stats()
                 if st.get("running"):
                     self.stream_stop()
+                else:
+                    self._stream_active = False
+                    self._active_stream_sid = None
             except Exception:
                 pass
             raise
         parsed = parse_stream_start_rsp(rsp)
         if parsed["status"] != STREAM_STATUS_OK:
             raise RuntimeError(f"Target rejected stream start (status={parsed['status']})")
-        self._stream_active = True
+        if parsed["subcmd"] != STREAM_SUBCMD_START or not parsed["session_id"]:
+            raise RuntimeError("Invalid stream START identity")
         return parsed
 
     def stream_stop(self) -> dict:
-        rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STOP]), timeout_s=2.0)
-        self._stream_active = False
-        return parse_stream_target_stats(rsp)
+        rsp = self.stream_ctrl_raw(bytes([STREAM_SUBCMD_STOP]), timeout_s=2.0)
+        parsed = parse_stream_target_stats(rsp)
+        if self.last_stream_stop_reconciled:
+            parsed["reconciled_via_stats"] = True
+        return parsed
 
     def stream_target_stats(self) -> dict:
         rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STATS]), timeout_s=1.5)
@@ -1695,12 +1847,21 @@ class SerialDapBackend(DapBackend):
                     )
                 )
 
+        if op._trimmed[0] == 0x03:
+            if reply is not None:
+                self.last_disconnect_synthetic = False
+                self.last_disconnect_confirmed = len(reply) >= 2 and reply[0] == 0x03 and reply[1] == 0x00
+            else:
+                self.last_disconnect_confirmed = False
+
         if reply is None and self.wireless and not self._resolve_stop.is_set():
             if op._trimmed[0] == 0x00:  # ID_DAP_Info local fallback while target offline
                 res = self._bin_command_active(BIN_CMD_DAP_WIRED, op._trimmed, timeout_s=0.8)
                 if res is not None and res[0] == BIN_STATUS_OK and res[1]:
                     return res[1]
             elif op._trimmed[0] == 0x03:
+                self.last_disconnect_synthetic = True
+                self.last_disconnect_confirmed = False
                 return bytes([0x03, 0x00])
             elif op._trimmed[0] == 0x01:
                 return bytes([0x01, 0x00])
@@ -1743,10 +1904,19 @@ class SerialDapBackend(DapBackend):
                     print(f"[Near-DAP] {exc}", file=sys.stderr)
                 reply = None
 
+            if trimmed[0] == 0x03:
+                if reply is not None:
+                    self.last_disconnect_synthetic = False
+                    self.last_disconnect_confirmed = len(reply) >= 2 and reply[0] == 0x03 and reply[1] == 0x00
+                else:
+                    self.last_disconnect_confirmed = False
+
             if reply is None and self.wireless:
                 if trimmed[0] == 0x00:
                     reply = self._invoke_at_unlocked("E5DAP", trimmed, timeout_s=1.0)
                 elif trimmed[0] == 0x03:
+                    self.last_disconnect_synthetic = True
+                    self.last_disconnect_confirmed = False
                     return bytes([0x03, 0x00])
                 elif trimmed[0] == 0x01:
                     return bytes([0x01, 0x00])
@@ -1771,8 +1941,13 @@ class SerialDapBackend(DapBackend):
         if self._resolve_thread is not None:
             self._resolve_thread.join()
         if self._binary_mode:
+            self.last_exit_ack = False
+            self.last_exit_status = None
             try:
-                self._bin_command_active(BIN_CMD_EXIT_BIN, b"", timeout_s=0.25)
+                res = self._bin_command_active(BIN_CMD_EXIT_BIN, b"", timeout_s=0.70)
+                if res is not None:
+                    self.last_exit_status = res[0]
+                    self.last_exit_ack = res[0] == BIN_STATUS_OK
             except Exception:
                 pass
             self._binary_mode = False
@@ -1831,6 +2006,7 @@ class WifiTcpDapBackend(DapBackend):
         self._pending_q: Deque[_TcpPipelinedOp] = collections.deque()
         self._stream_ctrl_q: Deque[_TcpPipelinedOp] = collections.deque()
         self._stream_ctrl_lock = threading.Lock()
+        self._active_stream_sid: Optional[int] = None
         self._stream_cond = threading.Condition()
         self._stream_queue: Deque[Tuple[int, bytes, int]] = collections.deque()
         self._stream_queue_max = 4096
@@ -2143,10 +2319,7 @@ class WifiTcpDapBackend(DapBackend):
                     self.clear_stream_queue()
                 self._stream_active = True  # An unacknowledged START may have reached the probe.
             rsp = self._stream_ctrl_exchange(payload, timeout_s=timeout_s)
-            if subcmd == STREAM_SUBCMD_START:
-                self._stream_active = was_active or rsp[1] == STREAM_STATUS_OK
-            elif subcmd == STREAM_SUBCMD_STOP and rsp[1] == STREAM_STATUS_OK:
-                self._stream_active = False
+            self._track_stream_reply(subcmd, rsp, was_active)
             return rsp
 
     def stop_stream_if_active(self) -> None:
@@ -2182,16 +2355,16 @@ class WifiTcpDapBackend(DapBackend):
         )
         self.clear_stream_queue()
         self._stream_var_sizes = tuple(v.size for v in variables)
-        rsp = self._stream_ctrl_exchange(req, timeout_s=3.0)
+        rsp = self.stream_ctrl_raw(req, timeout_s=3.0)
         parsed = parse_stream_start_rsp(rsp)
         if parsed["status"] != STREAM_STATUS_OK:
             raise RuntimeError(f"Target rejected Wi-Fi stream start (status={parsed['status']})")
-        self._stream_active = True
+        if parsed["subcmd"] != STREAM_SUBCMD_START or not parsed["session_id"]:
+            raise RuntimeError("Invalid stream START identity")
         return parsed
 
     def stream_stop(self) -> dict:
-        rsp = self._stream_ctrl_exchange(bytes([STREAM_SUBCMD_STOP]), timeout_s=3.0)
-        self._stream_active = False
+        rsp = self.stream_ctrl_raw(bytes([STREAM_SUBCMD_STOP]), timeout_s=3.0)
         return parse_stream_target_stats(rsp)
 
     def stream_target_stats(self) -> dict:

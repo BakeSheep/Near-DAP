@@ -59,6 +59,8 @@ uint8_t *e528h_stream_tx_queue_build_buf(e528h_stream_tx_queue_t *q);
 uint32_t e528h_stream_tx_queue_depth(const e528h_stream_tx_queue_t *q);
 bool e528h_stream_tx_queue_is_empty(const e528h_stream_tx_queue_t *q);
 bool e528h_stream_tx_queue_should_yield(const e528h_stream_tx_queue_t *q);
+bool e528h_stream_should_tx_yield(const e528h_stream_tx_queue_t *q, uint32_t unyielded_cycles,
+                                  uint32_t min_unyielded_cycles);
 
 bool e528h_stream_tx_queue_commit(e528h_stream_tx_queue_t *q, uint16_t session_id, uint32_t frame_seq,
                                   uint32_t first_idx, uint64_t base_ts_us, uint16_t sample_count,

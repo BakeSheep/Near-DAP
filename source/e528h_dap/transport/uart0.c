@@ -72,8 +72,10 @@ typedef struct {
     uint32_t uart_tx_frames;
     uint32_t uart_tx_drops;
     uint32_t sle_rx_last_frame_len;
+    uint32_t sle_rx_sid_rejected;
     uint64_t sle_rx_first_us;
     uint64_t sle_rx_last_us;
+    e528h_uart_stream_evidence_t evidence;
 } uart0_host_stream_stats_t;
 
 static uint8_t g_uart_drv_rx_buf[UART0_DRIVER_RX_SIZE];
@@ -1201,6 +1203,9 @@ bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t 
 
     unsigned int irq = osal_irq_lock();
     if (!g_uart0_bin_active || g_tx_irq_fault || sid == 0U || sid != expected_sid) {
+        if (g_uart0_bin_active && (sid == 0U || sid != expected_sid)) {
+            g_host_stream_stats.sle_rx_sid_rejected++;
+        }
         osal_irq_restore(irq);
         return false;
     }
@@ -1218,6 +1223,9 @@ bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t 
     g_host_stream_stats.seq_armed = true;
     g_host_stream_stats.expected_seq = (uint16_t)(seq + 1U);
     bool sink_only = g_stream_host_sink_only;
+    if (sink_only) {
+        e528h_uart_stream_observe(&g_host_stream_stats.evidence, seq, payload, len);
+    }
     bool reserved = !sink_only && e528h_uart_stream_ring_reserve(&g_stream_ring_ctrl, &slot_idx, &epoch);
     if (!sink_only && !reserved) {
         g_host_stream_stats.uart_tx_drops++;
@@ -1367,6 +1375,14 @@ void e528h_uart0_host_stream_reset_stats(void)
     osal_irq_restore(irq);
 }
 
+uint32_t e528h_uart0_host_stream_uart_tx_drops(void)
+{
+    unsigned int irq = osal_irq_lock();
+    uint32_t drops = g_host_stream_stats.uart_tx_drops;
+    osal_irq_restore(irq);
+    return drops;
+}
+
 uint16_t e528h_uart0_host_stream_build_stats(uint8_t out[E528H_UART0_HOST_STATS_PAYLOAD_SIZE])
 {
     uart0_host_stream_stats_t snap;
@@ -1388,9 +1404,20 @@ uint16_t e528h_uart0_host_stream_build_stats(uint8_t out[E528H_UART0_HOST_STATS_
     e528h_put_u32_le(out + 16U, snap.uart_tx_frames);
     e528h_put_u32_le(out + 20U, snap.uart_tx_drops);
     e528h_put_u32_le(out + 24U, snap.sle_rx_last_frame_len);
-    e528h_put_u32_le(out + 28U, 0U);
+    e528h_put_u32_le(out + 28U, snap.sle_rx_sid_rejected);
     e528h_put_u64_le(out + 32U, snap.sle_rx_first_us);
     e528h_put_u64_le(out + 40U, snap.sle_rx_last_us);
+    if (!sink_only) {
+        return 48U;
+    }
+    /* Keep the legacy 48-byte prefix unchanged. IDX1 follows only for Host-only streams. */
+    (void)memcpy(out + 48U, "IDX1", 4U);
+    e528h_put_u32_le(out + 52U, snap.evidence.first_frame);
+    e528h_put_u32_le(out + 56U, snap.evidence.last_frame);
+    e528h_put_u32_le(out + 60U, snap.evidence.first_sample);
+    e528h_put_u32_le(out + 64U, snap.evidence.end_sample);
+    e528h_put_u32_le(out + 68U, snap.evidence.samples);
+    e528h_put_u32_le(out + 72U, snap.evidence.discontinuities);
     return E528H_UART0_HOST_STATS_PAYLOAD_SIZE;
 }
 

@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import struct
+import tempfile
 import time
+from pathlib import Path
 from typing import Any, Callable, Optional, Sequence
 
 from .backends import DapBackend, SerialDapBackend, WifiTcpDapBackend
@@ -21,9 +24,10 @@ from .constants import (
     STREAM_FLAG_DELTA_TS,
     STREAM_STATUS_OK,
 )
-from .elf_symbols import TargetProfile
+from .elf_symbols import TargetProfile, parse_elf32, validate_ram_write, validate_scratch_ram
 from .protocol import StreamVar
 from .stream_benchmark import measure_baseline_polling, run_stream_case
+from .stream_checks import assess_stream, control_confirmed, stream_control
 
 # Cortex-M debug & reset registers
 DHCSR_ADDR = 0xE000EDF0
@@ -100,6 +104,7 @@ class SwdHelper:
             caps = self.backend.exchange(b"\x00\xf0")
             self._atomic_memory = len(caps) >= 3 and caps[0] == 0 and caps[1] >= 1 and bool(caps[2] & 0x10)
         self._expect_ok(bytes((0x02, 0x01)), b"\x02\x01", "DAP_Connect(SWD)")
+        self.connected = True
         self._expect_ok(struct.pack("<BI", 0x11, int(swd_khz) * 1000), b"\x11\x00", "DAP_SWJ_Clock")
         self._expect_ok(bytes((0x13, 0x00)), b"\x13\x00", "DAP_SWD_Configure")
         self._expect_ok(
@@ -143,7 +148,6 @@ class SwdHelper:
             b"\x05\x01\x01",
             "AP_CSW(Single)",
         )
-        self.connected = True
         return self.dpidr
 
     def disconnect(self) -> None:
@@ -215,110 +219,91 @@ class SwdHelper:
             rem -= n
         return chunks
 
-    def _atomic_memory_words(self, base_addr: int, total_words: int, words: Optional[Sequence[int]],
-                             pipeline: Optional[int]) -> list[int]:
-        # Two independent 512-byte transfers per 1 KiB TAR page. Each
-        # ExecuteCommands packet sets its own address before TransferBlock.
+    def _memory_words(
+        self, base_addr: int, total_words: int, words: Optional[Sequence[int]], pipeline: Optional[int],
+        block_bytes: Optional[int] = None, on_block: Optional[Callable[[dict, bytes], None]] = None,
+    ) -> list[int]:
+        """Keep at most depth commands outstanding, including separate TAR writes."""
         read = words is None
+        atomic = self._atomic_memory
         depth = max(1, min(pipeline if pipeline is not None else 6, self.backend.packet_count, 6))
-        pending: list[tuple[int, Any]] = []
+        max_words = 128 if atomic else max(1, (self.backend.packet_size - (4 if read else 5)) // 4)
+        if block_bytes is not None:
+            if block_bytes <= 0 or block_bytes % 4:
+                raise ValueError("Block size must be a positive multiple of four")
+            max_words = min(max_words, block_bytes // 4)
+        pending: list[tuple[dict, bool, Any]] = []
         result: list[int] = []
 
         def drain() -> None:
-            count, op = pending.pop(0)
-            rsp = op.result()
-            expected = b"\x7f\x02\x05\x01\x01\x06" + struct.pack("<HB", count, 1)
-            if not rsp.startswith(expected) or len(rsp) != 9 + (4 * count if read else 0):
-                raise RuntimeError(f"SWD ExecuteCommands TAR/TransferBlock failed: {rsp[:12].hex(' ')}")
-            if read:
-                result.extend(struct.unpack_from(f"<{count}I", rsp, 9))
+            block, tar, op = pending.pop(0)
+            count = block["words"]
+            header = b"\x05\x01\x01" if tar else struct.pack("<BHB", 6, count, 1)
+            if atomic:
+                header = b"\x7f\x02\x05\x01\x01" + header
+            data = b""
+            try:
+                try:
+                    rsp = op.result()
+                finally:
+                    if on_block:
+                        trace = block["tar" if tar else "transfer"] = {
+                            "seq": getattr(op, "_seq", None), "retries": getattr(op, "retry_count", None),
+                            "bin_status": getattr(op, "_status", None),
+                        }
+                if on_block:
+                    trace.update(header=rsp[:len(header)].hex(), header_ok=rsp.startswith(header))
+                data = b"" if tar else rsp[len(header):]
+                expected_length = len(header) + (4 * count if read and not tar else 0)
+                if not rsp.startswith(header) or len(rsp) != expected_length:
+                    raise RuntimeError(f"SWD {'TAR' if tar else 'TransferBlock'} failed at "
+                                       f"{block['address']}: {rsp[:12].hex(' ')} ({len(rsp)} B)")
+                if read and not tar:
+                    result.extend(struct.unpack(f"<{count}I", data))
+            except Exception as exc:
+                if on_block:
+                    on_block(dict(block, error=str(exc)), data)
+                raise
+            if not tar and on_block:
+                on_block(block, data)
 
-        offset = 0
-        for addr, count in self._plan_page_chunks(base_addr, total_words, 128):
+        def submit(block: dict, tar: bool, request: bytes) -> None:
             if len(pending) >= depth:
                 drain()
-            req = struct.pack("<6BIBBHB", 0x7F, 2, 0x05, 0, 1, AP_TAR_WR, addr, 0x06, 0, count,
-                              AP_DRW_RD if read else AP_DRW_WR)
+            try:
+                op = self.backend.submit_async(request)
+            except Exception as exc:
+                if on_block:
+                    on_block(dict(block, error=str(exc)), b"")
+                raise
+            pending.append((block, tar, op))
+            block["peak_pending"] = max(block.get("peak_pending", 0), len(pending))
+
+        offset = 0
+        for addr, count in self._plan_page_chunks(base_addr, total_words, max_words):
+            info = {"address": f"0x{addr:08X}", "offset": offset * 4, "words": count}
+            tar = struct.pack("<BBBBI", 5, 0, 1, AP_TAR_WR, addr)
+            transfer = struct.pack("<BBHB", 6, 0, count, AP_DRW_RD if read else AP_DRW_WR)
             if words is not None:
-                req += struct.pack(f"<{count}I", *words[offset:offset + count])
-            pending.append((count, self.backend.submit_async(req)))
+                transfer += struct.pack(f"<{count}I", *words[offset:offset + count])
+            if atomic:
+                transfer = b"\x7f\x02" + tar + transfer
+            else:
+                submit(info, True, tar)
+            submit(info, False, transfer)
             offset += count
         while pending:
             drain()
         return result
 
     def write_memory_words(self, base_addr: int, words: Sequence[int], *, pipeline: Optional[int] = None) -> None:
-        if self._atomic_memory:
-            self._atomic_memory_words(base_addr, len(words), words, pipeline)
-            return
-        pkt_size = max(64, self.backend.packet_size)
-        max_words = max(1, (pkt_size - 5) // 4)
-        chunks = self._plan_page_chunks(base_addr, len(words), max_words)
-        depth = max(1, min(pipeline if pipeline is not None else self.backend.packet_count, 6))
-        inflight: list[tuple[str, int, Any]] = []
-        word_offset = 0
+        self._memory_words(base_addr, len(words), words, pipeline)
 
-        def _drain_one() -> None:
-            kind, expected_count, op = inflight.pop(0)
-            rsp = op.result()
-            if kind == "tar":
-                if len(rsp) < 3 or rsp[0] != 0x05 or rsp[2] != 1:
-                    raise RuntimeError(f"SWD TAR write failed: {rsp[:12].hex(' ')}")
-            else:
-                if len(rsp) < 4 or rsp[0] != 0x06 or rsp[3] != 1:
-                    raise RuntimeError(f"SWD TransferBlock write failed: {rsp[:12].hex(' ')}")
-                got_cnt = struct.unpack_from("<H", rsp, 1)[0]
-                if got_cnt != expected_count:
-                    raise RuntimeError(f"SWD TransferBlock short write: {got_cnt} != {expected_count}")
-
-        for addr, count in chunks:
-            tar_req = bytes((0x05, 0x00, 0x01, AP_TAR_WR)) + struct.pack("<I", addr)
-            blk_payload = struct.pack(f"<{count}I", *words[word_offset : word_offset + count])
-            blk_req = struct.pack("<BBHB", 0x06, 0, count, AP_DRW_WR) + blk_payload
-            word_offset += count
-            while len(inflight) + 2 > depth and inflight:
-                _drain_one()
-            inflight.append(("tar", 1, self.backend.submit_async(tar_req)))
-            inflight.append(("blk", count, self.backend.submit_async(blk_req)))
-
-        while inflight:
-            _drain_one()
-
-    def read_memory_words(self, base_addr: int, total_words: int, *, pipeline: Optional[int] = None) -> list[int]:
-        if self._atomic_memory:
-            return self._atomic_memory_words(base_addr, total_words, None, pipeline)
-        pkt_size = max(64, self.backend.packet_size)
-        max_words = max(1, (pkt_size - 4) // 4)
-        chunks = self._plan_page_chunks(base_addr, total_words, max_words)
-        depth = max(1, min(pipeline if pipeline is not None else self.backend.packet_count, 6))
-        inflight: list[tuple[str, int, Any]] = []
-        result: list[int] = []
-
-        def _drain_one() -> None:
-            kind, expected_count, op = inflight.pop(0)
-            rsp = op.result()
-            if kind == "tar":
-                if len(rsp) < 3 or rsp[0] != 0x05 or rsp[2] != 1:
-                    raise RuntimeError(f"SWD TAR write failed: {rsp[:12].hex(' ')}")
-            else:
-                if len(rsp) < 4 + expected_count * 4 or rsp[0] != 0x06 or rsp[3] != 1:
-                    raise RuntimeError(f"SWD TransferBlock read failed: {rsp[:12].hex(' ')}")
-                got_cnt = struct.unpack_from("<H", rsp, 1)[0]
-                if got_cnt != expected_count:
-                    raise RuntimeError(f"SWD TransferBlock short read: {got_cnt} != {expected_count}")
-                result.extend(struct.unpack_from(f"<{expected_count}I", rsp, 4))
-
-        for addr, count in chunks:
-            tar_req = bytes((0x05, 0x00, 0x01, AP_TAR_WR)) + struct.pack("<I", addr)
-            blk_req = struct.pack("<BBHB", 0x06, 0, count, AP_DRW_RD)
-            while len(inflight) + 2 > depth and inflight:
-                _drain_one()
-            inflight.append(("tar", 1, self.backend.submit_async(tar_req)))
-            inflight.append(("blk", count, self.backend.submit_async(blk_req)))
-
-        while inflight:
-            _drain_one()
-        return result
+    def read_memory_words(
+        self, base_addr: int, total_words: int, *, pipeline: Optional[int] = None,
+        block_bytes: Optional[int] = None, on_block: Optional[Callable[[dict, bytes], None]] = None,
+    ) -> list[int]:
+        return self._memory_words(base_addr, total_words, None, pipeline, block_bytes, on_block)
 
 
 def _exchange_batch_backend(backend: DapBackend, request: bytes, count: int) -> list[bytes]:
@@ -430,6 +415,93 @@ def run_link_and_clock_bench(
     }
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest().upper()
+
+
+def run_flash_readback(
+    backend: DapBackend, profile: TargetProfile, *, swd_khz: int = 8000,
+    pipeline: int = 1, block_bytes: int = 512, evidence_dir: Optional[Path] = None,
+) -> dict:
+    """Read the ELF load range without halting, resetting or writing target memory."""
+    if evidence_dir is not None:
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix="readback-", dir=evidence_dir))
+    helper = SwdHelper(backend)
+    blocks: list[dict] = []
+    raw = bytearray()
+    result = {
+        "status": "not_run", "sha256_match": False, "base": f"0x{profile.flash_base:08X}",
+        "bytes": profile.flash_size, "expected_sha256": profile.flash_sha256, "elf_sha256": profile.elf_sha256,
+        "swd_khz": swd_khz, "requested_pipeline": pipeline, "block_bytes": block_bytes,
+        "manifest": str(dest / "manifest.json"), "raw_file": str(dest / "flash.bin"),
+        "elf_name": profile.elf_name, "started_unix_ns": time.time_ns(),
+    }
+
+    def capture(block: dict, data: bytes) -> None:
+        offset = block["offset"]
+        expected = image[offset:offset + 4 * block["words"]]
+        data = data[:len(expected)]  # final word may extend past the ELF image
+        block.update(index=len(blocks), length=len(expected), actual_bytes=len(data),
+                     sha256=_sha256(data), expected_sha256=_sha256(expected))
+        if data != expected and "first_difference" not in result:
+            n = next((i for i, (a, b) in enumerate(zip(data, expected)) if a != b), len(data))
+            result["first_difference"] = {
+                "block": len(blocks), "offset": offset + n, "address": f"0x{profile.flash_base + offset + n:08X}",
+                "expected": expected[n], "actual": data[n] if n < len(data) else None,
+            }
+        block["status"] = "error" if "error" in block else "match" if data == expected else "mismatch"
+        blocks.append(block)
+        raw.extend(data)
+
+    try:
+        if not 1 <= pipeline <= 6 or block_bytes <= 0 or block_bytes % 4:
+            raise ValueError("Invalid readback pipeline or block size")
+        image, base, *_ = parse_elf32(profile.elf_path)
+        if (not image or base != profile.flash_base or len(image) != profile.flash_size
+                or _sha256(image) != profile.flash_sha256 or _sha256(Path(profile.elf_path).read_bytes()) != profile.elf_sha256):
+            raise ValueError("ELF changed or has no verifiable Flash image")
+        result["status"] = "connect_error"
+        result["dpidr"] = f"0x{helper.connect(swd_khz):08X}"
+        result["cpuid"] = f"0x{helper.read_cpuid():08X}"
+        result["halted"] = bool(helper.read_word(DHCSR_ADDR) & DHCSR_S_HALT)
+        result["atomic"] = helper._atomic_memory
+        result["pipeline_limit"] = min(pipeline, backend.packet_count)
+        result["status"] = "read_error"
+        t0 = time.perf_counter_ns()
+        helper.read_memory_words(base, (len(image) + 3) // 4, pipeline=pipeline, block_bytes=block_bytes,
+                                 on_block=capture)
+        elapsed = max(1e-9, (time.perf_counter_ns() - t0) / 1e9)
+        result["elapsed_s"] = round(elapsed, 6)
+        if len(raw) != len(image):
+            result["status"] = "short_read"
+        elif _sha256(raw) != profile.flash_sha256:
+            result["status"] = "mismatch"
+        else:
+            result.update(status="match", sha256_match=True, KiB_per_s=round(len(raw) / 1024 / elapsed, 2))
+    except Exception as exc:
+        result["error"] = str(exc)
+        if (blocks and blocks[-1].get("transfer", {}).get("header_ok")
+                and blocks[-1]["actual_bytes"] < blocks[-1]["length"]):
+            result["status"] = "short_read"
+    finally:
+        helper.disconnect()
+        result.update(actual_bytes=len(raw), actual_sha256=_sha256(raw) if raw else None,
+                      peak_pending=max((b["peak_pending"] for b in blocks if "peak_pending" in b), default=0))
+        (dest / "flash.bin").write_bytes(raw)
+        (dest / "manifest.json").write_text(json.dumps(dict(result, blocks=blocks), indent=2) + "\n", encoding="utf-8")
+    return result
+
+
+def readback_matches(result: dict, profile: TargetProfile) -> bool:
+    return bool(profile.flash_size > 0 and profile.flash_sha256
+                and result.get("base") == f"0x{profile.flash_base:08X}"
+                and result.get("sha256_match") is True and result.get("status") == "match"
+                and result.get("actual_bytes") == result.get("bytes") == profile.flash_size
+                and result.get("expected_sha256") == result.get("actual_sha256") == profile.flash_sha256
+                and result.get("elf_sha256") == profile.elf_sha256 and not result.get("error"))
+
+
 def run_memory_io_bench(
     backend: DapBackend,
     profile: TargetProfile,
@@ -438,14 +510,25 @@ def run_memory_io_bench(
     sram_bytes: int = 65536,
     rw_rounds: int = 16,
     rw_chunk_bytes: int = 16384,
+    flash_readback: Optional[dict] = None,
 ) -> dict:
     """Measure 64 KiB SRAM W/R, 16x16 KiB integrity, and full Flash readback + SHA-256 verification."""
+    if flash_readback is None:
+        flash_readback = run_flash_readback(backend, profile, swd_khz=swd_khz)
+    if not readback_matches(flash_readback, profile):
+        return {"flash_readback": flash_readback, "error": "Unverified Flash image, SRAM test blocked"}
+    if rw_rounds < 1:
+        raise ValueError("At least one SRAM integrity round is required")
+    validate_scratch_ram(profile, sram_bytes, rw_chunk_bytes)
     helper = SwdHelper(backend)
     dpidr = helper.connect(swd_khz)
-    cpuid = 0
+    needs_resume = False
     try:
         cpuid = helper.read_cpuid()
         halted = helper.halt_core()
+        if not halted:
+            raise RuntimeError("Core did not halt, SRAM test blocked")
+        needs_resume = True
 
         # 1. 64 KiB SRAM Write & Read
         word_count = sram_bytes // 4
@@ -459,6 +542,8 @@ def run_memory_io_bench(
         readback = helper.read_memory_words(profile.scratch_ram_base, word_count)
         rd_s = max(1e-9, (time.perf_counter_ns() - t1) / 1e9)
 
+        if len(readback) != len(pattern):
+            raise RuntimeError("Short SRAM readback")
         sram_mismatches = sum(1 for a, b in zip(pattern, readback) if a != b)
 
         # 2. 16 x 16 KiB R/W Integrity
@@ -469,34 +554,15 @@ def run_memory_io_bench(
             chunk_pat = _prng_words(chunk_words, seed=0x2468ACE1 + r * 0x9E3779B9)
             helper.write_memory_words(profile.scratch_ram_base, chunk_pat)
             chunk_got = helper.read_memory_words(profile.scratch_ram_base, chunk_words)
+            if len(chunk_got) != len(chunk_pat):
+                raise RuntimeError("Short SRAM integrity readback")
             rw_errors += sum(1 for a, b in zip(chunk_pat, chunk_got) if a != b)
         rw_s = max(1e-9, (time.perf_counter_ns() - t2) / 1e9)
         rw_total_bytes = rw_rounds * rw_chunk_bytes * 2  # write + read
 
-        # 3. Flash Readback + SHA-256 Restore Verification
-        flash_size = profile.flash_size
-        flash_res: dict
-        if flash_size > 0:
-            flash_words = (flash_size + 3) // 4
-            t3 = time.perf_counter_ns()
-            raw_words = helper.read_memory_words(profile.flash_base, flash_words)
-            fl_s = max(1e-9, (time.perf_counter_ns() - t3) / 1e9)
-            raw_bytes = struct.pack(f"<{len(raw_words)}I", *raw_words)[:flash_size]
-            got_sha256 = hashlib.sha256(raw_bytes).hexdigest().upper()
-            flash_res = {
-                "base": f"0x{profile.flash_base:08X}",
-                "bytes": flash_size,
-                "elapsed_s": round(fl_s, 4),
-                "KiB_per_s": round(flash_size / fl_s / 1024.0, 2),
-                "expected_sha256": profile.flash_sha256,
-                "actual_sha256": got_sha256,
-                "sha256_match": bool(profile.flash_sha256) and got_sha256 == profile.flash_sha256,
-            }
-        else:
-            flash_res = {"skipped": True, "reason": "ELF contains no Flash PT_LOAD segments"}
-
         # Reset MCU so firmware resumes cleanly for live sampling
         helper.soft_reset_run()
+        needs_resume = False
         time.sleep(0.15)
 
         return {
@@ -526,10 +592,14 @@ def run_memory_io_bench(
                 "combined_KiB_per_s": round(rw_total_bytes / rw_s / 1024.0, 2),
                 "word_errors": rw_errors,
             },
-            "flash_readback": flash_res,
+            "flash_readback": flash_readback,
         }
     finally:
-        helper.disconnect()
+        try:
+            if needs_resume:
+                helper.resume_core()
+        finally:
+            helper.disconnect()
 
 
 def build_sampling_plan(mode: str, profile: TargetProfile) -> list[dict]:
@@ -618,32 +688,13 @@ def build_sampling_plan(mode: str, profile: TargetProfile) -> list[dict]:
 def _annotate_stream_case(case: dict, layout: str, baseline_pipe6_hz: float) -> dict:
     e2e = case.get("pc_e2e")
     var_count = int(case.get("var_count", 1))
-    tgt = case.get("target", {})
-    host_sle = case.get("host_sle", {})
-    wired_uart = case.get("wired_uart", {})
     case["layout"] = layout
     if e2e:
         e2e_hz = float(e2e.get("effective_sample_rate_hz", 0.0))
         case["total_points_per_s"] = round(e2e_hz * var_count, 2)
         if var_count == 1 and baseline_pipe6_hz > 0:
             case["speedup_vs_polling_x"] = round(e2e_hz / baseline_pipe6_hz, 2)
-        zero_loss = (
-            tgt.get("batches_dropped_tx", 0) == 0
-            and tgt.get("swd_errors", 0) == 0
-            and host_sle.get("sle_rx_seq_gaps", 0) == 0
-            and host_sle.get("uart_tx_drops", 0) == 0
-            and wired_uart.get("uart_tx_drops", 0) == 0
-            and e2e.get("frame_seq_gaps", 0) == 0
-            and e2e.get("crc_errors", 0) == 0
-            and e2e.get("queue_drops", 0) == 0
-        )
-        case["zero_loss"] = zero_loss
-    else:
-        case["zero_loss"] = (
-            tgt.get("batches_dropped_tx", 0) == 0
-            and host_sle.get("sle_rx_seq_gaps", 0) == 0
-        )
-    return case
+    return assess_stream(case)
 
 
 def run_sampling_matrix(
@@ -699,6 +750,8 @@ def run_sampling_matrix(
                     "var_count": len(item["vars"]),
                     "requested_rate_hz": item["rate_hz"],
                     "error": str(exc),
+                    "error_stage": "start" if str(exc).startswith("START") else "stop" if str(exc).startswith("STOP") else "capture",
+                    "control_ok": False, "valid_result": False, "zero_loss": False,
                 }
             )
     return {
@@ -719,6 +772,7 @@ def run_inline_mem_op_bench(
     max_batch_bytes: int = BIN_STREAM_DEFAULT_BATCH_BYTES,
 ) -> dict:
     """Measure live STREAM_SUBCMD_MEM_OP write + readback latency and stream continuity without stopping."""
+    validate_ram_write(profile, profile.inline_write_addr, 4)
     stream_vars = [StreamVar(addr=a, size=4) for a in profile.cont_48_addrs[:4]]
     start_rsp = backend.stream_start(
         stream_vars,
@@ -766,6 +820,8 @@ def run_inline_mem_op_bench(
             time.sleep(0.01)
     finally:
         target_stats = backend.stream_stop()
+        if not control_confirmed(stream_control(start_rsp, target_stats)):
+            raise RuntimeError(f"Unconfirmed stream STOP: {stream_control(start_rsp, target_stats)}")
 
     drain_until = time.monotonic() + 0.25
     while time.monotonic() < drain_until:
@@ -928,6 +984,8 @@ def run_reset_recovery_bench(
             time.sleep(0.25)
     finally:
         target_stats = backend.stream_stop()
+        if not control_confirmed(stream_control(start_rsp, target_stats)):
+            raise RuntimeError(f"Unconfirmed stream STOP: {stream_control(start_rsp, target_stats)}")
 
     recovery_ms_list.sort()
     avg_ms = sum(recovery_ms_list) / len(recovery_ms_list) if recovery_ms_list else 0.0

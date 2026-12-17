@@ -31,9 +31,9 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Run Web Flasher unit tests
+      - name: Run Web Flasher and benchmark helper unit tests
         if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
-        run: node --test tests/test_web_flasher.mjs
+        run: node --test tests/test_web_flasher.mjs tests/test_emberprobe_bench_helper.cjs
 
       - name: Verify CLI shims and editable install
         run: |
@@ -100,9 +100,16 @@ jobs:
                   continue
               if f.suffix in {".fwpkg", ".pyc", ".pyo"}:
                   errors.append(f"Forbidden binary/cache tracked: {f}")
-              if f.suffix in {".md", ".py", ".ps1", ".c", ".h", ".cfg", ".lua", ".txt", ".yml", ".yaml", ".toml"}:
+              if f.suffix in {".md", ".py", ".ps1", ".c", ".h", ".cfg", ".lua", ".txt", ".yml", ".yaml", ".toml", ".cjs", ".mjs", ".js"}:
                   text = f.read_text(encoding="utf-8", errors="ignore")
-                  for pat in (r"C:\\Users\\", r"D:\\software\\DevelopEnv", r"be12-router"):
+                  for pat in (
+                      r"C:\\Users\\",
+                      r"D:\\software\\DevelopEnv",
+                      r"be12-router",
+                      r"/home/[A-Za-z0-9._-]+/",
+                      r"/Users/[A-Za-z0-9._-]+/",
+                      r"\.emberprobe/worktrees/",
+                  ):
                       if re.search(pat, text, re.IGNORECASE):
                           errors.append(f"Personal environment reference ({pat}) in {f}")
 

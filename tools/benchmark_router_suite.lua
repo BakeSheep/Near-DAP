@@ -542,7 +542,9 @@ local function encode_stream_start(addrs, rate_hz, swd_khz, flags, batch_bytes)
 end
 
 local function parse_stream_start_rsp(s)
+    assert(#s >= 32, "short stream start response")
     return {
+        subcmd = s:byte(1),
         status = s:byte(2),
         record_bytes = s:byte(3),
         samples_per_batch = r_u16_le(s, 5),
@@ -554,7 +556,11 @@ local function parse_stream_start_rsp(s)
 end
 
 local function parse_stream_stats_rsp(s)
+    assert(#s >= 64, "short stream stats response")
     return {
+        subcmd = s:byte(1),
+        running = s:byte(3) ~= 0,
+        session_id = r_u16_le(s, 5),
         status = s:byte(2),
         samples_captured = r_u32_le(s, 9),
         samples_dropped_overrun = r_u32_le(s, 13),
@@ -583,6 +589,7 @@ local function parse_stream_batch(body, rx_ts)
         flags = flags,
         session_id = sid,
         frame_seq = frame_seq,
+        first_sample_idx = r_u32_le(body, 9),
         base_ts_us = base_ts,
         sample_count = sample_count,
         record_bytes = rec_bytes,
@@ -599,7 +606,7 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
     c:clear_stream_q()
     local t_start = now_s()
     local st = parse_stream_start_rsp(c:stream_ctrl(encode_stream_start(addrs, rate_hz, swd_khz, flags, batch_bytes), 0x01))
-    assert(st.status == 0, "stream start failed status=" .. tostring(st.status))
+    assert(st.status == 0 and st.session_id ~= 0, "stream start failed status=" .. tostring(st.status))
     local sid = st.session_id
     local batches = {}
     local deadline = now_s() + dur_s
@@ -629,17 +636,21 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
     end
 
     local total_samples, total_bytes, seq_gaps = 0, 0, 0
-    local exp_seq = nil
+    local exp_seq, discontinuities = 0, 0
     local dts = {}
     local prev_ts = nil
     local last_rx_s = t_start
     for i = 1, #batches do
         local b = batches[i]
         if b.received_s > last_rx_s then last_rx_s = b.received_s end
-        if exp_seq ~= nil and b.frame_seq ~= exp_seq then
-            seq_gaps = seq_gaps + math.max(0, b.frame_seq - exp_seq)
+        assert(#b.body == b.raw_len and b.var_count == #addrs and
+               b.record_bytes == (b.delta_ts and 2 or 4) + 4 * #addrs, "invalid batch")
+        local delta = (b.frame_seq - exp_seq) % 4294967296
+        if delta ~= 0 or b.first_sample_idx ~= total_samples or b.sample_count == 0 then
+            discontinuities = discontinuities + 1
         end
-        exp_seq = b.frame_seq + 1
+        if delta < 2147483648 then seq_gaps = seq_gaps + delta end
+        exp_seq = (b.frame_seq + 1) % 4294967296
         total_samples = total_samples + b.sample_count
         total_bytes = total_bytes + b.raw_len
         local off = 25
@@ -673,6 +684,12 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
         name = name,
         layout = layout,
         requested_rate_hz = rate_hz,
+        transport = "wifi", duration_s = dur_s,
+        control = {
+            start_subcmd = st.subcmd, start_status = st.status, start_sid = sid,
+            stop_subcmd = tgt.subcmd, stop_status = tgt.status, stop_sid = tgt.session_id,
+            running = tgt.running,
+        },
         actual_timer_rate_hz = round_n(st.actual_rate_hz, 2),
         var_count = #addrs,
         record_bytes = st.record_bytes,
@@ -681,6 +698,7 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
         synthetic = synthetic,
         target = {
             samples_captured = tgt.samples_captured,
+            start_ts_us = tgt.start_ts_us, last_ts_us = tgt.last_ts_us,
             samples_dropped_overrun = tgt.samples_dropped_overrun,
             batches_built = tgt.batches_built,
             batches_sent = tgt.batches_sent,
@@ -693,6 +711,11 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
         },
         pc_e2e = {
             rx_frames = #batches,
+            first_frame_seq = batches[1] and batches[1].frame_seq,
+            last_frame_seq = batches[#batches] and batches[#batches].frame_seq,
+            first_sample_idx = batches[1] and batches[1].first_sample_idx,
+            end_sample_idx = batches[#batches] and (batches[#batches].first_sample_idx + batches[#batches].sample_count),
+            discontinuities = discontinuities,
             rx_samples = total_samples,
             rx_payload_bytes = total_bytes,
             elapsed_s = round_n(span_s, 6),
@@ -707,7 +730,6 @@ local function run_stream_one(c, name, layout, addrs, rate_hz, dur_s, swd_khz, b
             dt_us_max = #dts > 0 and math.floor(dts[#dts]) or 0,
         },
         total_points_per_s = round_n(e2e_hz * #addrs, 2),
-        zero_loss = (tgt.batches_dropped_tx == 0 and tgt.swd_errors == 0 and seq_gaps == 0),
     }
     if #addrs == 1 and baseline_pipe6 > 0 then
         res.speedup_vs_polling_x = round_n(e2e_hz / baseline_pipe6, 2)
@@ -967,51 +989,6 @@ end
 if sections.memory_io then
     local dpidr = swd_connect(c, swd_khz)
     local cpuid = swd_read_word(c, CPUID_ADDR)
-    swd_write_word(c, DHCSR_ADDR, 0xA05F0003)
-    local halted = false
-    for _ = 1, 40 do
-        if bit.band(swd_read_word(c, DHCSR_ADDR), 0x20000) ~= 0 then halted = true break end
-        nixio.nanosleep(0, 5000000)
-    end
-    local wcnt = math.floor(scratch_size / 4)
-    local pat = prng_words(wcnt, 0x13579BDF)
-    local pat_parts = {}
-    for i = 1, wcnt do pat_parts[i] = u32_le(pat[i]) end
-    local pat_bytes = table.concat(pat_parts)
-
-    local t0 = now_s()
-    mem_write_words(c, scratch_base, pat)
-    local wr_s = math.max(1e-9, now_s() - t0)
-    local t1 = now_s()
-    local got_bytes = mem_read_bytes(c, scratch_base, wcnt)
-    local rd_s = math.max(1e-9, now_s() - t1)
-    local mismatches = 0
-    if got_bytes ~= pat_bytes then
-        for i = 1, wcnt do
-            if r_u32_le(got_bytes, (i - 1) * 4 + 1) ~= pat[i] then mismatches = mismatches + 1 end
-        end
-    end
-
-    local rw_rounds = quick and 4 or 16
-    local chunk_bytes = 16384
-    local cw = math.floor(chunk_bytes / 4)
-    local rw_errs = 0
-    local t2 = now_s()
-    for r = 0, rw_rounds - 1 do
-        local cp = prng_words(cw, (0x2468ACE1 + r * 0x9E3779B9) % 4294967296)
-        local cp_parts = {}
-        for i = 1, cw do cp_parts[i] = u32_le(cp[i]) end
-        local cp_bytes = table.concat(cp_parts)
-        mem_write_words(c, scratch_base, cp)
-        local cg = mem_read_bytes(c, scratch_base, cw)
-        if cg ~= cp_bytes then
-            for i = 1, cw do
-                if r_u32_le(cg, (i - 1) * 4 + 1) ~= cp[i] then rw_errs = rw_errs + 1 end
-            end
-        end
-    end
-    local rw_s = math.max(1e-9, now_s() - t2)
-
     local flash_res = { skipped = true }
     if flash_size > 0 then
         local fw = math.floor((flash_size + 3) / 4)
@@ -1021,7 +998,7 @@ if sections.memory_io then
         local actual_sha = sha256_hex(fb)
         flash_res = {
             base = string.format("0x%08X", flash_base),
-            bytes = flash_size,
+            bytes = #fb,
             elapsed_s = round_n(fl_s, 4),
             KiB_per_s = round_n(flash_size / fl_s / 1024.0, 2),
             expected_sha256 = flash_sha256,
@@ -1030,40 +1007,107 @@ if sections.memory_io then
         }
     end
 
-    swd_write_word(c, DHCSR_ADDR, 0xA05F0001)
-    pcall(swd_write_word, c, AIRCR_ADDR, 0x05FA0004)
-    nixio.nanosleep(0, 150000000)
-    swd_disconnect(c)
+    if not flash_res.sha256_match or flash_res.bytes ~= flash_size then
+        report.memory_io = { error = "Flash verification failed", flash_readback = flash_res }
+        swd_disconnect(c)
+        c:close()
+        print(to_json(report))
+        return
+    end
 
-    report.memory_io = {
-        swd_khz = swd_khz,
-        dpidr = string.format("0x%08X", dpidr),
-        cpuid = string.format("0x%08X", cpuid),
-        halted_for_sram = halted,
-        sram_write_64k = {
-            addr = string.format("0x%08X", scratch_base),
-            bytes = scratch_size,
-            elapsed_s = round_n(wr_s, 4),
-            KiB_per_s = round_n(scratch_size / wr_s / 1024.0, 2),
-            verify_errors = mismatches,
-        },
-        sram_read_64k = {
-            addr = string.format("0x%08X", scratch_base),
-            bytes = scratch_size,
-            elapsed_s = round_n(rd_s, 4),
-            KiB_per_s = round_n(scratch_size / rd_s / 1024.0, 2),
-            verify_errors = mismatches,
-        },
-        rw_integrity = {
-            rounds = rw_rounds,
-            chunk_bytes = chunk_bytes,
-            total_rw_bytes = rw_rounds * chunk_bytes * 2,
-            elapsed_s = round_n(rw_s, 4),
-            combined_KiB_per_s = round_n(rw_rounds * chunk_bytes * 2 / rw_s / 1024.0, 2),
-            word_errors = rw_errs,
-        },
-        flash_readback = flash_res,
-    }
+    swd_write_word(c, DHCSR_ADDR, 0xA05F0003)
+    local halted = false
+    for _ = 1, 40 do
+        if bit.band(swd_read_word(c, DHCSR_ADDR), 0x20000) ~= 0 then halted = true break end
+        nixio.nanosleep(0, 5000000)
+    end
+    assert(halted, "halt not confirmed, refusing SRAM writes")
+    local ok_memory, err_memory = pcall(function()
+        local wcnt = math.floor(scratch_size / 4)
+        local pat = prng_words(wcnt, 0x13579BDF)
+        local pat_parts = {}
+        for i = 1, wcnt do pat_parts[i] = u32_le(pat[i]) end
+        local pat_bytes = table.concat(pat_parts)
+
+        local t0 = now_s()
+        mem_write_words(c, scratch_base, pat)
+        local wr_s = math.max(1e-9, now_s() - t0)
+        local t1 = now_s()
+        local got_bytes = mem_read_bytes(c, scratch_base, wcnt)
+        local rd_s = math.max(1e-9, now_s() - t1)
+        local mismatches = 0
+        assert(#got_bytes == #pat_bytes, "short SRAM readback")
+        if got_bytes ~= pat_bytes then
+            for i = 1, wcnt do
+                if r_u32_le(got_bytes, (i - 1) * 4 + 1) ~= pat[i] then mismatches = mismatches + 1 end
+            end
+        end
+
+        local rw_rounds = quick and 4 or 16
+        local chunk_bytes = math.min(scratch_size, 16384)
+        local cw = math.floor(chunk_bytes / 4)
+        local rw_errs = 0
+        local t2 = now_s()
+        for r = 0, rw_rounds - 1 do
+            local cp = prng_words(cw, (0x2468ACE1 + r * 0x9E3779B9) % 4294967296)
+            local cp_parts = {}
+            for i = 1, cw do cp_parts[i] = u32_le(cp[i]) end
+            local cp_bytes = table.concat(cp_parts)
+            mem_write_words(c, scratch_base, cp)
+            local cg = mem_read_bytes(c, scratch_base, cw)
+            assert(#cg == #cp_bytes, "short SRAM integrity readback")
+            if cg ~= cp_bytes then
+                for i = 1, cw do
+                    if r_u32_le(cg, (i - 1) * 4 + 1) ~= cp[i] then rw_errs = rw_errs + 1 end
+                end
+            end
+        end
+        local rw_s = math.max(1e-9, now_s() - t2)
+
+        report.memory_io = {
+            swd_khz = swd_khz,
+            dpidr = string.format("0x%08X", dpidr),
+            cpuid = string.format("0x%08X", cpuid),
+            halted_for_sram = halted,
+            sram_write_64k = {
+                addr = string.format("0x%08X", scratch_base),
+                bytes = scratch_size,
+                elapsed_s = round_n(wr_s, 4),
+                KiB_per_s = round_n(scratch_size / wr_s / 1024.0, 2),
+                verify_errors = mismatches,
+            },
+            sram_read_64k = {
+                addr = string.format("0x%08X", scratch_base),
+                bytes = scratch_size,
+                elapsed_s = round_n(rd_s, 4),
+                KiB_per_s = round_n(scratch_size / rd_s / 1024.0, 2),
+                verify_errors = mismatches,
+            },
+            rw_integrity = {
+                rounds = rw_rounds,
+                chunk_bytes = chunk_bytes,
+                total_rw_bytes = rw_rounds * chunk_bytes * 2,
+                elapsed_s = round_n(rw_s, 4),
+                combined_KiB_per_s = round_n(rw_rounds * chunk_bytes * 2 / rw_s / 1024.0, 2),
+                word_errors = rw_errs,
+            },
+            flash_readback = flash_res,
+        }
+    end)
+    swd_write_word(c, DHCSR_ADDR, 0xA05F0001)
+    if ok_memory then
+        pcall(swd_write_word, c, AIRCR_ADDR, 0x05FA0004)
+        nixio.nanosleep(0, 150000000)
+    else
+        report.memory_io = { error = tostring(err_memory), flash_readback = flash_res }
+    end
+    swd_disconnect(c)
+    if not ok_memory or report.memory_io.sram_read_64k.verify_errors > 0 or
+       report.memory_io.rw_integrity.word_errors > 0 then
+        c:close()
+        print(to_json(report))
+        return
+    end
 end
 
 -- 3. Sampling matrix
@@ -1128,7 +1172,7 @@ if sections.inline_mem_op then
     local addrs = slice(cont_48, 4)
     c:clear_stream_q()
     local st = parse_stream_start_rsp(c:stream_ctrl(encode_stream_start(addrs, 2000, swd_khz, 3, 1360), 0x01))
-    assert(st.status == 0, "inline_mem_op stream start failed status=" .. tostring(st.status))
+    assert(st.status == 0 and st.session_id ~= 0, "inline_mem_op stream start failed status=" .. tostring(st.status))
     local sid = st.session_id
     local wr_ms, rd_ms, batches_in = {}, {}, {}
     local ok_cnt = 0
@@ -1155,6 +1199,7 @@ if sections.inline_mem_op then
         end
     end)
     local tgt = parse_stream_stats_rsp(c:stream_ctrl(string.char(0x02), 0x02))
+    assert(tgt.status == 0 and not tgt.running and tgt.session_id == sid, "unconfirmed Wi-Fi stream stop")
     assert(ok_m, err_m)
     while true do
         local it = c:pop_stream_q()
@@ -1206,7 +1251,7 @@ end
 if sections.recovery then
     c:clear_stream_q()
     local st = parse_stream_start_rsp(c:stream_ctrl(encode_stream_start({ single_addr }, 1000, swd_khz, 3, 1360), 0x01))
-    assert(st.status == 0, "recovery stream start failed status=" .. tostring(st.status))
+    assert(st.status == 0 and st.session_id ~= 0, "recovery stream start failed status=" .. tostring(st.status))
     local sid = st.session_id
     local rec_ms, details = {}, jarr({})
     local recovered = 0
@@ -1277,6 +1322,7 @@ if sections.recovery then
         end
     end)
     local tgt = parse_stream_stats_rsp(c:stream_ctrl(string.char(0x02), 0x02))
+    assert(tgt.status == 0 and not tgt.running and tgt.session_id == sid, "unconfirmed Wi-Fi stream stop")
     assert(ok_r, err_r)
     table.sort(rec_ms)
     local sum_ms = 0

@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import math
 import os
 import pathlib
@@ -17,7 +18,8 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Iterator, Optional
+import uuid
+from typing import Callable, Iterator, Optional
 
 from .backends import DapBackend, SerialDapBackend
 from .constants import DEFAULT_SLE_INTERVAL, FW_FEAT_SLE_RX_DMA_ACTIVE
@@ -67,11 +69,12 @@ def _iter_emberprobe_openocd_candidates() -> list[pathlib.Path]:
 
 
 def find_openocd(explicit_path: Optional[str] = None) -> Optional[str]:
-    if explicit_path:
-        p = pathlib.Path(explicit_path)
+    explicit = explicit_path or os.environ.get("OPENOCD_BIN")
+    if explicit:
+        p = pathlib.Path(explicit)
         if p.is_file():
             return str(p)
-        raise FileNotFoundError(f"OpenOCD binary not found at: {explicit_path}")
+        raise FileNotFoundError(f"OpenOCD binary not found at: {explicit}")
     path_hit: Optional[str] = None
     for candidate in ("openocd", "openocd.exe"):
         found = shutil.which(candidate)
@@ -171,6 +174,13 @@ def _build_openocd_base_args(
     return args
 
 
+def _checked_elf(profile: TargetProfile) -> bytes:
+    data = pathlib.Path(profile.elf_path).read_bytes()
+    if not profile.flash_size or hashlib.sha256(data).hexdigest().upper() != profile.elf_sha256:
+        raise ValueError("Refusing to program an empty or changed ELF")
+    return data
+
+
 def run_openocd_flash_case(
     openocd_bin: str,
     profile: TargetProfile,
@@ -182,10 +192,16 @@ def run_openocd_flash_case(
     include_segmented: bool = True,
     timeout_s: float = 90.0,
     subprocess_runner=subprocess.run,
+    packet_count_trace: Optional[list[int]] = None,
+    bridge_telemetry: Optional[list[dict]] = None,
+    verify_readback_fn: Optional[Callable[[], dict]] = None,
 ) -> dict:
     """Run one OpenOCD full program+verify+reset pass and optional segmented timing pass."""
+    _checked_elf(profile)
     elf_posix = pathlib.Path(profile.elf_path).as_posix()
     is_win = sys.platform == "win32"
+    full_exec_id = f"full-{uuid.uuid4().hex[:10]}"
+    tel_start = len(bridge_telemetry) if bridge_telemetry is not None else 0
 
     # 1. End-to-end `program ... verify reset exit`
     cmd_full = _build_openocd_base_args(
@@ -211,11 +227,21 @@ def run_openocd_flash_case(
     combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
     parsed = parse_openocd_output(combined)
     ok = proc.returncode == 0 and parsed["programming_finished"] and parsed["verified_ok"]
+    full_tel = list(bridge_telemetry[tel_start:]) if bridge_telemetry is not None else []
+    full_readback = None
+    if ok and verify_readback_fn is not None:
+        full_readback = verify_readback_fn()
+        if not full_readback.get("ok"):
+            ok = False
 
     result: dict = {
+        "execution_id": full_exec_id,
         "swd_khz": swd_khz,
         "flash_bytes": profile.flash_size,
         "ok": ok,
+        "program_verify_ok": ok,
+        "packet_count_replies": list(packet_count_trace or []),
+        "bridge_telemetry": full_tel,
         "returncode": proc.returncode,
         "total_s": round(elapsed_s, 3),
         "effective_KiB_per_s": round(profile.flash_size / elapsed_s / 1024.0, 2) if ok and profile.flash_size else 0.0,
@@ -223,6 +249,8 @@ def run_openocd_flash_case(
         "verified_ok": parsed["verified_ok"],
         "speed_fallback": parsed["speed_fallback"],
     }
+    if full_readback is not None:
+        result["independent_readback"] = full_readback
     if "openocd_write_KiB_per_s" in parsed:
         result["openocd_write_KiB_per_s"] = parsed["openocd_write_KiB_per_s"]
     if "openocd_verify_KiB_per_s" in parsed:
@@ -231,8 +259,10 @@ def run_openocd_flash_case(
         tail = [line.strip() for line in combined.splitlines() if line.strip()][-8:]
         result["error_tail"] = tail
 
-    # 2. Segmented breakdown (init / erase / write / verify / reset)
+    # 2. Segmented breakdown (init / erase / write / verify / reset) — tracked under its own execution_id.
     if ok and include_segmented and profile.flash_size > 0:
+        seg_exec_id = f"seg-{uuid.uuid4().hex[:10]}"
+        seg_tel_start = len(bridge_telemetry) if bridge_telemetry is not None else 0
         tcl = (
             "set t0 [ms]; init; reset init; set t1 [ms]; "
             f"flash erase_address pad 0x{profile.flash_base:08X} {profile.flash_size}; set t2 [ms]; "
@@ -252,6 +282,7 @@ def run_openocd_flash_case(
             swd_khz=swd_khz,
             is_windows=is_win,
         ) + ["-c", tcl]
+        _checked_elf(profile)
         seg_proc = subprocess_runner(
             cmd_seg,
             capture_output=True,
@@ -261,9 +292,21 @@ def run_openocd_flash_case(
             timeout=timeout_s,
             check=False,
         )
+        result["segments_execution_id"] = seg_exec_id
+        result["segments_packet_count_replies"] = (packet_count_trace or [])[len(result["packet_count_replies"]):]
+        if bridge_telemetry is not None:
+            result["segments_bridge_telemetry"] = list(bridge_telemetry[seg_tel_start:])
+        result["segments_returncode"] = seg_proc.returncode
         seg_out = (seg_proc.stdout or "") + "\n" + (seg_proc.stderr or "")
         seg_parsed = parse_openocd_output(seg_out)
-        if seg_proc.returncode == 0 and "segments" in seg_parsed:
+        seg_ok = seg_proc.returncode == 0 and "segments" in seg_parsed
+        if seg_ok and verify_readback_fn is not None:
+            seg_readback = verify_readback_fn()
+            result["segments_independent_readback"] = seg_readback
+            if not seg_readback.get("ok"):
+                seg_ok = False
+        result["segments_ok"] = seg_ok
+        if seg_ok:
             segs = seg_parsed["segments"]
             if segs["write_s"] > 0:
                 segs["write_KiB_per_s"] = round(profile.flash_size / segs["write_s"] / 1024.0, 2)
@@ -271,18 +314,36 @@ def run_openocd_flash_case(
                 segs["verify_KiB_per_s"] = round(profile.flash_size / segs["verify_s"] / 1024.0, 2)
             result["segments"] = segs
         else:
+            result["ok"] = False
+            result["effective_KiB_per_s"] = None
             result["segments_error"] = [line.strip() for line in seg_out.splitlines() if line.strip()][-5:]
 
     return result
 
 
 @contextlib.contextmanager
-def _serve_local_tcp_bridge(backend: DapBackend) -> Iterator[tuple[str, int]]:
-    bridge = OpenOcdTcpBridge("127.0.0.1", 0, backend, verbose=False)
+def _serve_local_tcp_bridge(
+    backend: DapBackend,
+    *,
+    bypass_rssi_gate: bool = False,
+    negotiated_limit: Optional[int] = None,
+) -> Iterator[tuple[str, int, list[int], list[dict]]]:
+    replies: list[int] = []
+    telemetry: list[dict] = []
+    bridge = OpenOcdTcpBridge(
+        "127.0.0.1",
+        0,
+        backend,
+        verbose=False,
+        packet_count_trace=replies,
+        bypass_rssi_gate=bypass_rssi_gate,
+        negotiated_limit=negotiated_limit,
+        connection_telemetry=telemetry,
+    )
     thread = threading.Thread(target=bridge.serve_forever, name="near-dap-bench-tcp", daemon=True)
     thread.start()
     try:
-        yield "127.0.0.1", bridge.bound_port
+        yield "127.0.0.1", bridge.bound_port, replies, telemetry
     finally:
         bridge.stop()
         thread.join(timeout=2.0)
@@ -296,18 +357,52 @@ def run_serial_openocd_flash_matrix(
     openocd_bin: str,
     target_cfg: str = "target/stm32h7x.cfg",
     quick: bool = False,
+    profiles: Optional[list[tuple[int, int, str]]] = None,
+    bypass_rssi_gate: bool = False,
+    negotiated_limit: Optional[int] = None,
+    freeze_adaptive_rate: bool = True,
+    fixed_rate_tier: Optional[int] = None,
+    include_segmented: Optional[bool] = None,
+    verify_readback_fn: Optional[Callable[[], dict]] = None,
 ) -> dict:
     """Run OpenOCD flash benchmark matrix over a local TCP bridge for SLE or Wired modes."""
     cases: list[dict] = []
+    do_segmented = (not quick) if include_segmented is None else bool(include_segmented)
     if mode == "sle":
-        profiles = [(4000, 0x0C, "4MHz_1.5ms"), (8000, 0x20, "8MHz_4.0ms")]
-        if ((backend.last_status or {}).get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE:
-            profiles.insert(1, (8000, 0x0C, "8MHz_1.5ms"))
+        if profiles is None:
+            profiles = [(4000, 0x0C, "4MHz_1.5ms"), (8000, 0x20, "8MHz_4.0ms")]
+            if ((backend.last_status or {}).get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE:
+                profiles.insert(1, (8000, 0x0C, "8MHz_1.5ms"))
         orig_intv = backend.last_status["conn_interval"] if backend.last_status else DEFAULT_SLE_INTERVAL
+        rate_pinned = False
+        rate_frozen = False
         try:
+            if fixed_rate_tier is not None and hasattr(backend, "set_sle_rate_policy"):
+                rate_pinned = backend.set_sle_rate_policy("fixed", fixed_rate_tier)
+            if freeze_adaptive_rate and hasattr(backend, "set_sle_flash_freeze"):
+                rate_frozen = backend.set_sle_flash_freeze(True)
             for swd_khz, intv_slots, label in profiles:
-                backend.set_conn_interval(intv_slots)
-                with _serve_local_tcp_bridge(backend) as (host, port):
+                applied, status = backend.set_conn_interval(intv_slots)
+                actual = (status or {}).get("conn_interval")
+                if not applied or actual != intv_slots:
+                    cases.append(
+                        {
+                            "label": label,
+                            "swd_khz": swd_khz,
+                            "ok": False,
+                            "skipped": True,
+                            "set_intv_ok": bool(applied),
+                            "requested_slots": intv_slots,
+                            "actual_slots": actual,
+                            "error": "SET_INTV failed or returned a different interval",
+                        }
+                    )
+                    break
+                with _serve_local_tcp_bridge(
+                    backend,
+                    bypass_rssi_gate=bypass_rssi_gate,
+                    negotiated_limit=negotiated_limit,
+                ) as (host, port, replies, telemetry):
                     res = run_openocd_flash_case(
                         openocd_bin,
                         profile,
@@ -315,12 +410,38 @@ def run_serial_openocd_flash_matrix(
                         tcp_port=port,
                         swd_khz=swd_khz,
                         target_cfg=target_cfg,
-                        include_segmented=not quick,
+                        include_segmented=do_segmented,
+                        packet_count_trace=replies,
+                        bridge_telemetry=telemetry,
+                        verify_readback_fn=verify_readback_fn,
                     )
                     res["label"] = label
-                    res["sle_interval_ms"] = round(intv_slots * 0.125, 3)
+                    res.update(
+                        set_intv_ok=True,
+                        requested_slots=intv_slots,
+                        actual_slots=actual,
+                        sle_interval_ms=actual * 0.125,
+                        tx_phy=(status or {}).get("tx_phy"),
+                        mcs=(status or {}).get("mcs"),
+                        sle_rssi=(status or {}).get("sle_rssi"),
+                        rx_dma_active=bool(((status or {}).get("features") or 0) & FW_FEAT_SLE_RX_DMA_ACTIVE),
+                        rate_frozen=rate_frozen,
+                        fixed_rate_tier=fixed_rate_tier if rate_pinned else None,
+                    )
                     cases.append(res)
+                    if not res["ok"]:
+                        break
         finally:
+            if rate_frozen and hasattr(backend, "set_sle_flash_freeze"):
+                try:
+                    backend.set_sle_flash_freeze(False)
+                except Exception:
+                    pass
+            if rate_pinned and hasattr(backend, "set_sle_rate_policy"):
+                try:
+                    backend.set_sle_rate_policy("auto", 0)
+                except Exception:
+                    pass
             try:
                 backend.set_conn_interval(orig_intv)
             except Exception:
@@ -328,7 +449,7 @@ def run_serial_openocd_flash_matrix(
     else:
         clocks = (1000, 4000, 8000) if not quick else (4000, 8000)
         for swd_khz in clocks:
-            with _serve_local_tcp_bridge(backend) as (host, port):
+            with _serve_local_tcp_bridge(backend) as (host, port, replies, telemetry):
                 res = run_openocd_flash_case(
                     openocd_bin,
                     profile,
@@ -336,11 +457,16 @@ def run_serial_openocd_flash_matrix(
                     tcp_port=port,
                     swd_khz=swd_khz,
                     target_cfg=target_cfg,
-                    include_segmented=(not quick and swd_khz == 8000),
+                    include_segmented=(do_segmented and swd_khz == 8000),
+                    packet_count_trace=replies,
+                    bridge_telemetry=telemetry,
+                    verify_readback_fn=verify_readback_fn,
                 )
                 res["label"] = f"{swd_khz // 1000}MHz"
                 cases.append(res)
-    return {"mode": mode, "openocd": openocd_bin, "target_cfg": target_cfg, "cases": cases}
+                if not res["ok"]:
+                    break
+    return {"mode": mode, "openocd": pathlib.Path(openocd_bin).name, "target_cfg": target_cfg, "cases": cases}
 
 
 def measure_tcp_dap_info_rtt(host: str, port: int, samples: int = 40) -> dict:
@@ -447,7 +573,7 @@ def run_wifi_openocd_flash_matrix(
     if router_has_openocd:
         remote_elf = "/tmp/neardap_bench_target.elf"
         ssh_target = f"{router_user}@{router_host}"
-        elf_bytes = pathlib.Path(profile.elf_path).read_bytes()
+        elf_bytes = _checked_elf(profile)
         subprocess.run(
             ["ssh", "-p", str(ssh_port), "-o", "BatchMode=yes", ssh_target, f"cat > {remote_elf}"],
             input=elf_bytes,
@@ -490,6 +616,8 @@ def run_wifi_openocd_flash_matrix(
                         "verified_ok": parsed["verified_ok"],
                     }
                 )
+                if not ok:
+                    break
         finally:
             subprocess.run(
                 ["ssh", "-p", str(ssh_port), "-o", "BatchMode=yes", ssh_target, f"rm -f {remote_elf}"],
@@ -539,13 +667,15 @@ def run_wifi_openocd_flash_matrix(
             )
             res["label"] = f"{swd_khz // 1000}MHz_via_ssh_tunnel"
             cases.append(res)
+            if not res["ok"]:
+                break
 
     return {
         "mode": "wifi",
         "scope": "pc_via_router_ssh_tunnel",
         "via_ssh_tunnel": True,
         "ssh_tunnel_calibration": tunnel_calib,
-        "openocd": local_openocd_bin,
+        "openocd": pathlib.Path(local_openocd_bin).name,
         "target_cfg": target_cfg,
         "cases": cases,
     }

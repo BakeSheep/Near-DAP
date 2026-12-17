@@ -17,6 +17,7 @@
 #include "e528h_dap_transport.h"
 #include "platform_core.h"
 #include "tcxo.h"
+#include "timer.h"
 #include "stream/swd_wait.h"
 
 _Static_assert(E528H_BOARD_TIMER_SAMPLER_INDEX == 2U, "Stream sampler must own TIMER_2");
@@ -53,6 +54,11 @@ _Static_assert(E528H_BOARD_TIMER_SAMPLER_INDEX == 2U, "Stream sampler must own T
 e528h_stream_runtime_t g_stream_rt;
 
 static bool g_timer2_irq_registered;
+static osal_semaphore g_sampler_yield_sem;
+static bool g_sampler_yield_sem_ready;
+static timer_handle_t g_sampler_yield_timer;
+static bool g_sampler_yield_timer_ready;
+static volatile bool g_sampler_yield_armed;
 static uint32_t g_sample_vals[E528H_STREAM_MAX_VARS];
 static e528h_stream_mem_batch_t g_sampler_batch;
 static bool g_swd_tar_dirty;
@@ -70,6 +76,50 @@ typedef struct {
     uint8_t batch_flags;
 } stream_batch_state_t;
 
+static void sampler_yield_timer_cb(uintptr_t data)
+{
+    (void)data;
+    g_sampler_yield_armed = false;
+    if (g_sampler_yield_sem_ready) {
+        osal_sem_up(&g_sampler_yield_sem);
+    }
+}
+
+static void sampler_yield_wake(void)
+{
+    if (g_sampler_yield_timer_ready && g_sampler_yield_armed) {
+        (void)uapi_timer_stop(g_sampler_yield_timer);
+        g_sampler_yield_armed = false;
+    }
+    if (g_sampler_yield_sem_ready) {
+        osal_sem_up(&g_sampler_yield_sem);
+    }
+}
+
+/* Sub-millisecond cooperative yield backed by TIMER_INDEX_1 so E528hSamp (prio 10) gives
+ * E528hStrmTx (11) / bt_sdk (12) / control tasks a bounded microsecond slice instead of
+ * sleeping 10-20 ms on osal_msleep(1U) under LiteOS 100 Hz tick. */
+static void sampler_yield_us(uint32_t delay_us)
+{
+    if (!g_sampler_yield_sem_ready || !g_sampler_yield_timer_ready) {
+        osal_msleep(1U);
+        return;
+    }
+    while (osal_sem_down_timeout(&g_sampler_yield_sem, 0U) == OSAL_SUCCESS) {
+    }
+    g_sampler_yield_armed = true;
+    if (uapi_timer_start(g_sampler_yield_timer, delay_us, sampler_yield_timer_cb, 0U) == ERRCODE_SUCC) {
+        (void)osal_sem_down_timeout(&g_sampler_yield_sem, 5U);
+        if (g_sampler_yield_armed) {
+            (void)uapi_timer_stop(g_sampler_yield_timer);
+            g_sampler_yield_armed = false;
+        }
+    } else {
+        g_sampler_yield_armed = false;
+        osal_msleep(1U);
+    }
+}
+
 void e528h_stream_sampler_init_runtime(void)
 {
     g_stream_rt.cycles_per_us = E528H_STREAM_DEFAULT_CPU_MHZ;
@@ -77,6 +127,13 @@ void e528h_stream_sampler_init_runtime(void)
     g_stream_rt.cycles_calibrated = false;
     g_stream_rt.stats.last_err_var_idx = 0xFFU;
     e528h_stream_mem_op_init(&g_stream_rt.mem_op);
+    if (!g_sampler_yield_sem_ready && osal_sem_init(&g_sampler_yield_sem, 0) == OSAL_SUCCESS) {
+        g_sampler_yield_sem_ready = true;
+    }
+    if (!g_sampler_yield_timer_ready &&
+        uapi_timer_create(E528H_BOARD_TIMER_SOFT_INDEX, &g_sampler_yield_timer) == ERRCODE_SUCC) {
+        g_sampler_yield_timer_ready = true;
+    }
 }
 
 void e528h_stream_calibrate_cycles_per_us(void)
@@ -183,6 +240,7 @@ void e528h_stream_sampler_stop(bool abort)
     e528h_stream_stop_and_notify(&g_stream_rt.running, &g_stream_rt.tick_poll_active, &g_stream_rt.tick_pending,
                                  &g_stream_rt.tx_q, g_stream_rt.cfg.transport.sink, abort, stop_hw_cb,
                                  notify_transport_stop_cb, NULL, &g_stream_rt.tick_sem, &g_stream_rt.tx_sem);
+    sampler_yield_wake();
 }
 
 void e528h_stream_sampler_request_stop_for_session(e528h_dap_session_t session, bool abort, bool require_running)
@@ -210,6 +268,7 @@ void e528h_stream_sampler_request_stop_for_session(e528h_dap_session_t session, 
         notify_transport_stop_cb(sink, abort, NULL);
         osal_sem_up(&g_stream_rt.tick_sem);
         e528h_stream_tx_signal(&g_stream_rt.tx_q, &g_stream_rt.tx_sem);
+        sampler_yield_wake();
     }
 }
 
@@ -1024,6 +1083,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
         const uint32_t poll_slice_cycles = E528H_STREAM_POLL_SLICE_US * g_stream_rt.cycles_per_us;
         const uint32_t poll_cooldown_cycles = E528H_STREAM_POLL_COOLDOWN_US * g_stream_rt.cycles_per_us;
         const uint32_t max_unyielded_cycles = E528H_STREAM_MAX_UNYIELDED_US * g_stream_rt.cycles_per_us;
+        const uint32_t tx_yield_min_cycles = E528H_STREAM_TX_YIELD_MIN_US * g_stream_rt.cycles_per_us;
         const uint32_t rx_yield_min_cycles = E528H_STREAM_RX_YIELD_MIN_US * g_stream_rt.cycles_per_us;
         const uint32_t anchor_max_cycles = E528H_STREAM_ANCHOR_MAX_US * g_stream_rt.cycles_per_us;
         uint32_t init_cyc = (uint32_t)rdcycle();
@@ -1057,7 +1117,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                 uint32_t rx_now = (uint32_t)rdcycle();
                 if ((rx_now - last_rx_yield_cyc) >= rx_yield_min_cycles) {
                     g_stream_rt.tick_poll_active = false;
-                    osal_msleep(1U);
+                    sampler_yield_us(E528H_STREAM_RX_YIELD_SLEEP_US);
                     uint32_t after_cyc = (uint32_t)rdcycle();
                     last_rx_yield_cyc = after_cyc;
                     last_yield_cyc = after_cyc;
@@ -1241,7 +1301,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                         ((uint32_t)rdcycle() - last_yield_cyc) >= max_unyielded_cycles) {
                         consec_overrun = 0U;
                         g_stream_rt.tick_poll_active = false;
-                        osal_msleep(1U);
+                        sampler_yield_us(E528H_STREAM_GUARD_YIELD_SLEEP_US);
                         uint32_t after_cyc = (uint32_t)rdcycle();
                         last_yield_cyc = after_cyc;
                         poll_window_start_cyc = after_cyc;
@@ -1266,10 +1326,12 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                     e528h_stream_sampler_stop(true);
                     break;
                 }
-                /* Yield briefly when TX ring is >=75% full so sender/SLE/Wi-Fi tasks do not starve. */
-                if (e528h_stream_tx_queue_should_yield(&g_stream_rt.tx_q)) {
+                /* Yield briefly ONLY if TX ring is >=75% full AND sampler has been running unyielded,
+                 * using sub-ms TIMER_INDEX_1 wait instead of 10-20 ms osal_msleep(1U). */
+                if (e528h_stream_should_tx_yield(&g_stream_rt.tx_q, (uint32_t)rdcycle() - last_yield_cyc,
+                                                 tx_yield_min_cycles)) {
                     g_stream_rt.tick_poll_active = false;
-                    osal_msleep(1U);
+                    sampler_yield_us(E528H_STREAM_TX_YIELD_SLEEP_US);
                     uint32_t after_cyc = (uint32_t)rdcycle();
                     last_yield_cyc = after_cyc;
                     poll_window_start_cyc = after_cyc;
@@ -1282,7 +1344,7 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                 ((uint32_t)rdcycle() - last_yield_cyc) >= max_unyielded_cycles) {
                 consec_overrun = 0U;
                 g_stream_rt.tick_poll_active = false;
-                osal_msleep(1U);
+                sampler_yield_us(E528H_STREAM_GUARD_YIELD_SLEEP_US);
                 uint32_t after_cyc = (uint32_t)rdcycle();
                 last_yield_cyc = after_cyc;
                 poll_window_start_cyc = after_cyc;

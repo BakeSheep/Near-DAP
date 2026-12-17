@@ -52,6 +52,49 @@ typedef struct {
     uint8_t retry_count;
 } e528h_sle_handshake_t;
 
+typedef enum {
+    E528H_SLE_STREAM_TX_OK = 0,
+    E528H_SLE_STREAM_TX_WAIT_CREDIT = 1,
+    E528H_SLE_STREAM_TX_YIELD_CTRL = 2,
+} e528h_sle_stream_tx_gate_t;
+
+typedef enum {
+    E528H_SLE_PARAM_REASON_NONE = 0,
+    E528H_SLE_PARAM_REASON_USER = 1,
+    E528H_SLE_PARAM_REASON_STREAM_BOOST = 2,
+    E528H_SLE_PARAM_REASON_STREAM_RESTORE = 3,
+    E528H_SLE_PARAM_REASON_REAPPLY = 4,
+} e528h_sle_param_reason_t;
+
+#define E528H_SLE_PARAM_RESTORE_DEFER_US 150000ULL
+
+typedef struct {
+    uint32_t conn_epoch;
+    uint16_t conn_id;
+    uint16_t default_intv;
+    uint16_t current_intv;
+    bool current_confirmed;
+    uint16_t user_intv;
+    uint16_t pre_stream_intv;
+    bool boost_active;
+    uint16_t boost_target_intv;
+    bool inflight;
+    uint16_t inflight_target;
+    uint8_t inflight_reason;
+    uint32_t inflight_stream_token;
+    uint64_t inflight_deadline_us;
+    bool pending_restore;
+    uint16_t pending_restore_target;
+    uint32_t pending_restore_token;
+    uint64_t pending_restore_ready_us;
+    bool pending_reapply;
+    uint16_t pending_reapply_target;
+    uint8_t reapply_count;
+    uint32_t event_seq;
+    uint32_t last_status;
+    bool last_failed;
+} e528h_sle_param_ctrl_t;
+
 #define E528H_SLE_INTV_BOOST_MAX_REAPPLY 2U
 
 typedef struct {
@@ -73,6 +116,7 @@ uint32_t e528h_sle_credit_wake_all(e528h_sle_credit_state_t *st, bool from_timer
 bool e528h_sle_credit_wait_timeout(e528h_sle_credit_state_t *st);
 bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, uint32_t step_us);
 bool e528h_sle_stream_should_yield_for_ctrl(uint32_t ctrl_reply_pending, uint8_t credits_avail);
+e528h_sle_stream_tx_gate_t e528h_sle_stream_tx_gate(uint32_t ctrl_reply_pending, uint8_t credits_avail);
 bool e528h_sle_ctrl_reply_should_retry(bool connected, bool switching, uint64_t now_us, uint64_t deadline_us);
 
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs);
@@ -100,5 +144,20 @@ bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, b
                                      uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out);
 bool e528h_sle_intv_should_restore(int8_t link_rssi, uint16_t target_restore_intv, uint16_t boost_intv);
 void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_intv);
+
+void e528h_sle_param_ctrl_reset(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                uint16_t default_intv);
+bool e528h_sle_param_begin_request(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                   uint16_t target_slots, e528h_sle_param_reason_t reason, uint32_t stream_token,
+                                   uint64_t now_us, uint64_t timeout_us, bool *already_stable_out);
+void e528h_sle_param_submit_failed(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id, uint32_t status);
+bool e528h_sle_param_on_event(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id, bool status_ok,
+                              uint32_t status, bool param_valid, uint16_t actual_intv);
+bool e528h_sle_param_poll_timeout(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us);
+bool e528h_sle_param_schedule_restore(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint16_t conn_id,
+                                      uint32_t stream_token, int8_t link_rssi, uint16_t boost_intv, uint64_t now_us,
+                                      uint64_t defer_us);
+bool e528h_sle_param_take_pending(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us, bool force_restore_now,
+                                  uint16_t *target_out, e528h_sle_param_reason_t *reason_out, uint32_t *token_out);
 
 #endif

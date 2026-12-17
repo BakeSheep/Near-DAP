@@ -74,6 +74,14 @@ bool e528h_stream_tx_queue_should_yield(const e528h_stream_tx_queue_t *q)
     return (q != NULL) && ((q->head - q->tail) >= ((E528H_STREAM_TX_RING_SLOTS * 3U) / 4U));
 }
 
+bool e528h_stream_should_tx_yield(const e528h_stream_tx_queue_t *q, uint32_t unyielded_cycles,
+                                  uint32_t min_unyielded_cycles)
+{
+    /* If the sampler already blocked on tick_sem within min_unyielded_cycles, lower-priority TX/SLE
+     * tasks already ran between samples; sleeping here would only cause artificial sample overruns. */
+    return e528h_stream_tx_queue_should_yield(q) && (unyielded_cycles >= min_unyielded_cycles);
+}
+
 STREAM_TX_HOT_FUNC bool e528h_stream_tx_queue_commit(e528h_stream_tx_queue_t *q, uint16_t session_id,
                                                      uint32_t frame_seq, uint32_t first_idx, uint64_t base_ts_us,
                                                      uint16_t sample_count, uint8_t record_bytes, uint8_t var_count,
@@ -581,5 +589,12 @@ uint16_t e528h_stream_stats_encode(uint8_t subcmd, uint8_t status, bool running,
     e528h_stream_wr_u32_le(rsp + 44U, stats->sle_credit_waits);
     e528h_stream_wr_u64_le(rsp + 48U, stats->start_ts_us);
     e528h_stream_wr_u64_le(rsp + 56U, stats->last_ts_us);
-    return E528H_STREAM_STATS_RSP_SIZE;
+    /* P2.2 segmented stage breakdown ("STG1" extension after unchanged 64-byte legacy prefix). */
+    (void)memcpy(rsp + 64U, "STG1", 4U);
+    e528h_stream_wr_u32_le(rsp + 68U, stats->batches_dropped_ring);
+    e528h_stream_wr_u32_le(rsp + 72U, stats->batches_dropped_tx);
+    e528h_stream_wr_u32_le(rsp + 76U, stats->batches_dropped_preempt);
+    e528h_stream_wr_u32_le(rsp + 80U, stats->sle_credit_wait_us);
+    e528h_stream_wr_u32_le(rsp + 84U, stats->batches_sent);
+    return E528H_STREAM_STATS_EXT_RSP_SIZE;
 }

@@ -12,6 +12,9 @@
 #include "e528h_dap_transport.h"
 #include "protocol/dap_validate.h"
 #include "services/identify.h"
+#ifdef E528H_RF_LAB
+#include "services/rf_lab.h"
+#endif
 #include "DAP.h"
 #include "securec.h"
 #include "soc_osal.h"
@@ -32,6 +35,9 @@
 #define DAP_SCAN_AT_COMMAND_ID 0x7DF0U
 #define DAP_ID_AT_COMMAND_ID 0x7DF1U
 #define DAP_VER_AT_COMMAND_ID 0x7DF2U
+#ifdef E528H_RF_LAB
+#define DAP_PWR_AT_COMMAND_ID 0x7DF3U
+#endif
 
 extern uint16_t at_proc_get_current_channel_id(void);
 
@@ -344,6 +350,33 @@ static const char *wifi_state_name(uint8_t state)
             return "UNAVAILABLE";
     }
 }
+
+#ifdef E528H_RF_LAB
+static at_ret_t power_read_command(void)
+{
+    uint8_t info[E528H_PWR_REPLY_SIZE];
+    if (!e528h_rf_lab_power(NULL, 0U, info)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    char line[64];
+    (void)snprintf(line, sizeof(line), "+E5PWR:%u,%d,%u,%u\r\n",
+                   (unsigned)info[0], (int)(int8_t)info[1], (unsigned)info[2], (unsigned)info[3]);
+    uapi_at_report(line);
+    return AT_RET_OK;
+}
+
+static at_ret_t power_set_command(const void *arg)
+{
+    const e528h_role_args_t *args = (const e528h_role_args_t *)arg;
+    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    uint8_t info[E528H_PWR_REPLY_SIZE];
+    const uint8_t *req = (const uint8_t *)args->first;
+    size_t len = strlen(args->first);
+    return (len != 0U && e528h_rf_lab_power(req, len, info)) ? power_read_command() : AT_RET_CMD_PARA_ERROR;
+}
+#endif
 
 static at_ret_t ver_read_command(void)
 {
@@ -708,6 +741,15 @@ static const at_para_parse_syntax_t g_wifi_syntax[] = {
 };
 
 static const at_cmd_entry_t g_dap_commands[] = {
+#ifdef E528H_RF_LAB
+    {
+        .name = "E5PWR",
+        .cmd_id = DAP_PWR_AT_COMMAND_ID,
+        .syntax = g_role_syntax,
+        .set = power_set_command,
+        .read = power_read_command,
+    },
+#endif
     {
         .name = "E5DAP",
         .cmd_id = DAP_AT_COMMAND_ID,

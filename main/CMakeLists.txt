@@ -57,6 +57,13 @@ set(SOURCES
     "${dap_dir}/cmsis_dap/DAP.c"
     "${dap_dir}/cmsis_dap/SW_DP.c"
 )
+if("$ENV{E528H_RF_LAB}" STREQUAL "1")
+    list(APPEND SOURCES "${dap_dir}/services/rf_lab.c")
+    set_source_files_properties(
+        "${dap_dir}/protocol/at.c" "${dap_dir}/protocol/bin_frame.c"
+        "${dap_dir}/e528h_dap_bin.c" "${dap_dir}/services/rf_lab.c"
+        PROPERTIES COMPILE_DEFINITIONS E528H_RF_LAB=1)
+endif()
 set(PRIVATE_HEADER "${gen_dir}")
 set(PUBLIC_HEADER "${dap_dir}" "${dap_dir}/cmsis_dap")
 set(WHOLE_LINK true)

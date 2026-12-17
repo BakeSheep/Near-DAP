@@ -241,37 +241,207 @@ static void test_sle_idempotent_classification_and_expiry(void)
     const uint8_t stop_cmd[] = { 0x02U };
     const uint8_t stats_cmd[] = { 0x03U };
     const uint8_t start_cmd[] = { 0x01U, 0x01U };
-    const uint8_t mem_read[] = { 0x04U, 0x00U, 0x04U, 0x00U };
-    const uint8_t mem_write[] = { 0x04U, 0x01U, 0x04U, 0x00U };
+    /* 12-byte MEM_OP READ at safe SRAM address 0x20001000, size=4. */
+    const uint8_t mem_read_sram[12] = { 0x04U, 0x00U, 0x04U, 0x00U, 0x00U, 0x10U, 0x00U, 0x20U, 0U, 0U, 0U, 0U };
+    /* 12-byte MEM_OP READ at peripheral MMIO 0x40010000 -> NOT safe to blind-reexecute. */
+    const uint8_t mem_read_periph[12] = { 0x04U, 0x00U, 0x04U, 0x00U, 0x00U, 0x00U, 0x01U, 0x40U, 0U, 0U, 0U, 0U };
+    const uint8_t mem_read_unaligned[12] = { 0x04U, 0x00U, 0x04U, 0x00U, 0x02U, 0x10U, 0x00U, 0x20U, 0U, 0U, 0U, 0U };
+    const uint8_t mem_write[12] = { 0x04U, 0x01U, 0x04U, 0x00U, 0x00U, 0x10U, 0x00U, 0x20U, 1U, 0U, 0U, 0U };
+    /* Batch: 2 safe SRAM reads vs WRITE vs EXPECT vs peripheral READ. */
     uint8_t batch_read[4U + 2U * 10U] = { 0x05U, 2U, 0U, 0U };
-    uint8_t batch_write[4U + 2U * 10U] = { 0x05U, 2U, 0U, 0U };
+    batch_read[4U + 0U] = 0U;
+    batch_read[4U + 1U] = 4U;
+    e528h_put_u32_le(batch_read + 4U + 2U, 0x20001000U);
+    batch_read[4U + 10U + 0U] = 0U;
+    batch_read[4U + 10U + 1U] = 4U;
+    e528h_put_u32_le(batch_read + 4U + 10U + 2U, 0x08000100U);
+
+    uint8_t batch_write[4U + 2U * 10U];
+    (void)memcpy(batch_write, batch_read, sizeof(batch_read));
     batch_write[4U + 10U] = 1U; /* 2nd entry is WRITE */
+
+    uint8_t batch_expect[4U + 2U * 10U];
+    (void)memcpy(batch_expect, batch_read, sizeof(batch_read));
+    batch_expect[4U + 10U] = 2U; /* 2nd entry is EXPECT */
+
+    uint8_t batch_periph[4U + 2U * 10U];
+    (void)memcpy(batch_periph, batch_read, sizeof(batch_read));
+    e528h_put_u32_le(batch_periph + 4U + 10U + 2U, 0x40020000U); /* Peripheral address */
+
+    const uint8_t dap_info[] = { 0x00U, 0xFEU };
     const uint8_t dap_connect[] = { 0x02U, 0x01U };
+    const uint8_t dap_disconnect[] = { 0x03U };
     const uint8_t dap_transfer[] = { 0x05U, 0x00U, 0x01U, 0x00U };
 
-    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, stop_cmd, sizeof(stop_cmd)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, stop_cmd, sizeof(stop_cmd)));
     TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, stats_cmd, sizeof(stats_cmd)));
     TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, start_cmd, sizeof(start_cmd)));
-    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read, sizeof(mem_read)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read_sram, sizeof(mem_read_sram)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read_periph, sizeof(mem_read_periph)));
+    TEST_CHECK(
+        !e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read_unaligned, sizeof(mem_read_unaligned)));
     TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_write, sizeof(mem_write)));
     TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_read, sizeof(batch_read)));
     TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_write, sizeof(batch_write)));
-    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_connect, sizeof(dap_connect)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_expect, sizeof(batch_expect)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_STREAM_CTRL_SLE, batch_periph, sizeof(batch_periph)));
+    TEST_CHECK(e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_info, sizeof(dap_info)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_connect, sizeof(dap_connect)));
+    TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_disconnect, sizeof(dap_disconnect)));
     TEST_CHECK(!e528h_bin_sle_cmd_is_idempotent(E528H_BIN_CMD_DAP_SLE, dap_transfer, sizeof(dap_transfer)));
 
-    /* Idempotent SLE ops expire at 1.2 s so lost replies unblock retries, while non-idempotent ops keep 3.5 s. */
+    /* Expiry tiers: STOP >= 2.2 s (survives 1.19/1.20/1.21/1.30 s), safe reads 2.0 s, START/write 3.5 s. */
+    TEST_CHECK(e528h_bin_sle_cmd_expire_us(E528H_BIN_CMD_STREAM_CTRL_SLE, stop_cmd, sizeof(stop_cmd)) ==
+               E528H_BIN_STOP_INFLIGHT_EXPIRE_US);
+    TEST_CHECK(E528H_BIN_STOP_INFLIGHT_EXPIRE_US >= 2000000ULL);
+    TEST_CHECK(e528h_bin_sle_cmd_expire_us(E528H_BIN_CMD_STREAM_CTRL_SLE, mem_read_sram, sizeof(mem_read_sram)) ==
+               E528H_BIN_READ_INFLIGHT_EXPIRE_US);
+    TEST_CHECK(e528h_bin_sle_cmd_expire_us(E528H_BIN_CMD_STREAM_CTRL_SLE, start_cmd, sizeof(start_cmd)) ==
+               E528H_BIN_INFLIGHT_EXPIRE_US);
+
     e528h_bin_pipeline_t pipe;
     e528h_bin_pipeline_reset(&pipe, 1U);
-    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_ex(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 0x53430001U,
-                                                       0x02U, 1U, 1000ULL, true));
-    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_ex(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U, 0x53430002U,
-                                                       0x01U, 1U, 1000ULL, false));
-    TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 1000ULL + 1000000ULL));
-    TEST_CHECK(!e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U,
-                                                   1000ULL + E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US + 1ULL));
+    bool expired_unknown = false;
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_meta(
+        &pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 0x53430001U, 0x02U, 0U, 5U, false, 1U, 1000ULL,
+        E528H_BIN_STOP_INFLIGHT_EXPIRE_US, false, &expired_unknown));
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_meta(
+        &pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U, 0x53430002U, 0x01U, 0x02U, 0U, false, 1U, 1000ULL,
+        E528H_BIN_INFLIGHT_EXPIRE_US, false, &expired_unknown));
+    TEST_CHECK(e528h_bin_pipeline_sle_mark_inflight_meta(
+        &pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 12U, 0x53430003U, 0x03U, 0U, 0U, false, 1U, 1000ULL,
+        E528H_BIN_READ_INFLIGHT_EXPIRE_US, true, &expired_unknown));
+
+    /* All survive 1.19 s, 1.20 s, 1.21 s, and 1.30 s without premature expiry. */
+    const uint64_t probes[] = { 1190000ULL, 1200000ULL, 1210000ULL, 1300000ULL };
+    for (size_t i = 0U; i < sizeof(probes) / sizeof(probes[0]); i++) {
+        TEST_CHECK(e528h_bin_pipeline_sle_is_inflight_ex(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 1000ULL + probes[i],
+                                                         &expired_unknown));
+        TEST_CHECK(!expired_unknown);
+        TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U, 1000ULL + probes[i]));
+        TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 12U, 1000ULL + probes[i]));
+    }
+    /* Safe read (seq 12) expires at 2.0 s without marking unknown outcome; STOP (seq 10) still active. */
+    TEST_CHECK(!e528h_bin_pipeline_sle_is_inflight_ex(
+        &pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 12U, 1000ULL + E528H_BIN_READ_INFLIGHT_EXPIRE_US + 1ULL,
+        &expired_unknown));
+    TEST_CHECK(!expired_unknown);
+    TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U,
+                                                  1000ULL + E528H_BIN_READ_INFLIGHT_EXPIRE_US + 1ULL));
+    /* STOP (seq 10) expires after 2.2 s and DOES mark expired_unknown because STOP outcome is unknown. */
+    TEST_CHECK(!e528h_bin_pipeline_sle_is_inflight_ex(
+        &pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, 1000ULL + E528H_BIN_STOP_INFLIGHT_EXPIRE_US + 1ULL,
+        &expired_unknown));
+    TEST_CHECK(expired_unknown);
+    /* START (seq 11) stays active past 2.2 s and expires after 3.5 s with expired_unknown=true. */
     TEST_CHECK(e528h_bin_pipeline_sle_is_inflight(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 11U,
-                                                  1000ULL + E528H_BIN_IDEMPOTENT_INFLIGHT_EXPIRE_US + 1ULL));
-    TEST_CHECK(!e528h_bin_pipeline_sle_has_active(&pipe, 1000ULL + E528H_BIN_INFLIGHT_EXPIRE_US + 1ULL));
+                                                  1000ULL + E528H_BIN_STOP_INFLIGHT_EXPIRE_US + 1ULL));
+    TEST_CHECK(!e528h_bin_pipeline_sle_has_active_ex(&pipe, 1000ULL + E528H_BIN_INFLIGHT_EXPIRE_US + 1ULL,
+                                                     &expired_unknown));
+    TEST_CHECK(expired_unknown);
+}
+
+static void test_p1_1_sle_session_ownership_and_exit(void)
+{
+    e528h_bin_sle_session_t sess;
+    e528h_bin_sle_session_reset(&sess);
+    TEST_CHECK(!e528h_bin_sle_session_is_dirty(&sess, false));
+
+    /* 1. Normal AUTO_ATTACH stream: START OK -> STOP OK (matching SID, running=0, drained) -> clean exit! */
+    uint8_t start_ok[10] = { 0x01U, 0x00U };
+    e528h_put_u16_le(start_ok + 8U, 7U);
+    uint8_t stop_ok[6] = { 0x02U, 0x00U, 0x00U, 1U };
+    e528h_put_u16_le(stop_ok + 4U, 7U);
+
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x02U /* AUTO_ATTACH */, false, start_ok, sizeof(start_ok));
+    TEST_CHECK(sess.active_stream_sid == 7U && sess.remote_dap_owned);
+    TEST_CHECK(e528h_bin_sle_session_is_dirty(&sess, false));
+    TEST_CHECK(e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_ok, sizeof(stop_ok), true, true));
+    TEST_CHECK(sess.active_stream_sid == 0U && !sess.remote_dap_owned && !sess.remote_state_unknown);
+    TEST_CHECK(!e528h_bin_sle_session_is_dirty(&sess, false));
+
+    /* 2. KEEP_CONNECTED stream: STOP leaves remote_dap_owned=true until valid DAP_Disconnect reply. */
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x06U /* AUTO_ATTACH | KEEP_CONNECTED */, false, start_ok,
+                                           sizeof(start_ok));
+    TEST_CHECK(e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_ok, sizeof(stop_ok), true, true));
+    TEST_CHECK(sess.active_stream_sid == 0U && sess.remote_dap_owned);
+    TEST_CHECK(e528h_bin_sle_session_is_dirty(&sess, false));
+    const uint8_t disc_ok[2] = { 0x03U, 0x00U };
+    TEST_CHECK(e528h_bin_sle_session_note_dap_reply(&sess, 0x03U, disc_ok, sizeof(disc_ok), false));
+    TEST_CHECK(!e528h_bin_sle_session_is_dirty(&sess, false));
+
+    /* 3. Synthetic stream without prior DAP stays clean; synthetic WITH prior DAP preserves DAP ownership. */
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x08U /* SYNTHETIC */, false, start_ok, sizeof(start_ok));
+    TEST_CHECK(!sess.remote_dap_owned && sess.active_stream_sid == 7U);
+    TEST_CHECK(e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_ok, sizeof(stop_ok), true, true));
+    TEST_CHECK(!e528h_bin_sle_session_is_dirty(&sess, false));
+
+    e528h_bin_sle_session_note_dap_sent(&sess, 0x02U /* ID_DAP_Connect */);
+    TEST_CHECK(sess.remote_dap_owned);
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x08U /* SYNTHETIC */, true, start_ok, sizeof(start_ok));
+    TEST_CHECK(e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_ok, sizeof(stop_ok), true, true));
+    TEST_CHECK(sess.remote_dap_owned);
+
+    /* 4. Duplicate/idle STOP must NOT clear independent DAP ownership. */
+    TEST_CHECK(e528h_bin_sle_session_note_stop_reply(&sess, 1U, 0U, stop_ok, sizeof(stop_ok), true, true));
+    TEST_CHECK(sess.remote_dap_owned);
+
+    /* 5. Failed START preserves pre-existing DAP ownership. */
+    const uint8_t start_fail[10] = { 0x01U, 0x02U };
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x02U, true, start_fail, sizeof(start_fail));
+    TEST_CHECK(sess.remote_dap_owned);
+
+    /* 6. STOP failure (drain timeout, still running, wrong SID) forces dirty=true. */
+    e528h_bin_sle_session_reset(&sess);
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x02U, false, start_ok, sizeof(start_ok));
+    TEST_CHECK(!e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_ok, sizeof(stop_ok), false, true));
+    TEST_CHECK(e528h_bin_sle_session_is_dirty(&sess, false));
+
+    e528h_bin_sle_session_reset(&sess);
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x02U, false, start_ok, sizeof(start_ok));
+    uint8_t stop_running[6] = { 0x02U, 0x00U, 0x01U, 1U };
+    e528h_put_u16_le(stop_running + 4U, 7U);
+    TEST_CHECK(!e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_running, sizeof(stop_running), true, true));
+    TEST_CHECK(e528h_bin_sle_session_is_dirty(&sess, false));
+
+    e528h_bin_sle_session_reset(&sess);
+    e528h_bin_sle_session_note_start_reply(&sess, 1U, 0x02U, false, start_ok, sizeof(start_ok));
+    uint8_t stop_wrong_sid[6] = { 0x02U, 0x00U, 0x00U, 1U };
+    e528h_put_u16_le(stop_wrong_sid + 4U, 99U);
+    TEST_CHECK(!e528h_bin_sle_session_note_stop_reply(&sess, 1U, 7U, stop_wrong_sid, sizeof(stop_wrong_sid), true, true));
+    TEST_CHECK(e528h_bin_sle_session_is_dirty(&sess, false));
+
+    /* 7. Disconnect clears dirty state since Target releases SWD and aborts stream on disconnect. */
+    e528h_bin_sle_session_on_disconnect(&sess);
+    TEST_CHECK(!e528h_bin_sle_session_is_dirty(&sess, false));
+}
+
+static void test_p1_3_cache_eviction_and_seq_wraparound(void)
+{
+    e528h_bin_pipeline_t pipe;
+    e528h_bin_pipeline_reset(&pipe, 1U);
+    const uint8_t rsp[2] = { 0x04U, 0x00U };
+
+    /* Advance seq 1..10, caching all 10 so seq 1 and 2 are evicted from the 8-slot reply cache. */
+    for (uint16_t s = 1U; s <= 10U; s++) {
+        e528h_bin_pipeline_advance_seq(&pipe, s);
+        e528h_bin_pipeline_store_cache(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, s, E528H_BIN_STATUS_OK, rsp, sizeof(rsp));
+    }
+    uint8_t st = 0U;
+    uint16_t len = 0U;
+    uint8_t out[4] = { 0 };
+    TEST_CHECK(!e528h_bin_pipeline_lookup_cache(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 1U, &st, &len, out));
+    TEST_CHECK(e528h_bin_pipeline_lookup_cache(&pipe, E528H_BIN_CMD_STREAM_CTRL_SLE, 10U, &st, &len, out));
+    /* Evicted write/START seq 1 MUST NOT be accepted as a fresh request even when idle. */
+    TEST_CHECK(e528h_bin_pipeline_check_ctrl_seq(&pipe, 1U, true, false) == E528H_BIN_SEQ_MISMATCH);
+    TEST_CHECK(e528h_bin_pipeline_check_data_seq(&pipe, 1U, NULL, NULL) == E528H_BIN_SEQ_MISMATCH);
+
+    /* Sequence wraparound 0xFFFE -> 0xFFFF -> 1: old 0xFFFE rejected, next 1 accepted. */
+    e528h_bin_pipeline_advance_seq(&pipe, 0xFFFFU);
+    TEST_CHECK(pipe.expected_seq == 1U);
+    TEST_CHECK(e528h_bin_pipeline_check_ctrl_seq(&pipe, 0xFFFEU, true, false) == E528H_BIN_SEQ_MISMATCH);
+    TEST_CHECK(e528h_bin_pipeline_check_ctrl_seq(&pipe, 0xFFFFU, true, false) == E528H_BIN_SEQ_MISMATCH);
+    TEST_CHECK(e528h_bin_pipeline_check_ctrl_seq(&pipe, 1U, true, false) == E528H_BIN_SEQ_OK);
 }
 
 int main(void)
@@ -282,6 +452,8 @@ int main(void)
     test_at_escape_detection();
     test_fw_h5_and_fw_m7_pipeline_seq_and_inflight();
     test_sle_idempotent_classification_and_expiry();
+    test_p1_1_sle_session_ownership_and_exit();
+    test_p1_3_cache_eviction_and_seq_wraparound();
     (void)printf("test_bin_frame: PASS\n");
     return 0;
 }
