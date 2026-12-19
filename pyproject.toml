@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "near-dap"
-version = "0.3.1"
+version = "0.4.0"
 description = "Near-DAP host virtual USB/IP CMSIS-DAP v2/v1 bridge and benchmark tools for E528H-WS63"
 readme = "README.md"
 requires-python = ">=3.8"

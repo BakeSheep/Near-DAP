@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Breaking Changes
+- **Protocol v4 & EmberProbe compatibility**: **EmberProbe no longer supports legacy Near-DAP firmware (`v0.3.x` and earlier)** and requires upgrading probes to `v0.4.0` (for dual-board SLE, upgrade both boards together).
+- **Unified 4-mode control plane (`proto=4`)**: Replaced legacy `AT+E5ROLE` and binary `SET_ROLE` (`0x04`, now retired) with explicit `IDLE` / `WIRED` / `SLE` / `WIFI` modes via `AT+E5MODE`, `BIN_CMD_SET_MODE` (`0x12`), and atomic status snapshots (`AT+E5STAT?` + 58-byte binary status payload). Blank/newly flashed boards boot into `IDLE` by default; switch both boards to `SLE` before dual-board wireless debugging.
+- **Open LAN Wi-Fi TCP access**: Removed the legacy single-client IPv4 allowlist on TCP/UDP port `4441` (all LAN hosts can access the probe when Wi-Fi mode is active; see `SECURITY.md`).
+
+### Added
+- **Symmetric role-free SLE (`E528H_FEAT_SYMMETRIC_SLE`)**: Eliminated Host/Target role configuration—both boards run identical SSAP Server+Client firmware with MAC-based tie-breaking and bidirectional CMSIS-DAP / streaming transport over a persistent link, backed by NV Key `0x5280` v2 (with automatic migration from v1 records) and unified `AT+E5PEER=UNPAIR`.
+- **Wi-Fi mDNS & LAN discovery (`transport/wifi_mdns.c`)**: Added RFC 6762 mDNS advertising/answering (`_neardap._tcp.local` / `neardap-<mac6>.local`), staggered UDP `4441` LAN discovery announcements, direct TCP `STATUS_REQ` (`Type=6`) cross-subnet probing, explicit `OPEN`/`OWE` AP support, and `>= 2.5 s` idle single-client handover.
+- **Onboard `BOOT` button failsafe (`services/boot_button.c`)**: Long-pressing `BOOT` (`GPIO_03`) for `1.5 s` stops active SWD/streaming/binary sessions, powers down active radios, persists `IDLE` mode, and flashes white to confirm.
+- **Session profiles & fault-isolated streaming**: Added `NEW_SESSION` profile selection (`FLASH` / `DEBUG_RTT` / `STREAM`) with firmware-reported `recommended_pipeline`, `STREAM_FLAG_AUTO_MAX_RATE`, per-slot `STREAM_FLAG_ISOLATE_FAULT` (with `faulted_var_mask` trailer), and extended 96-byte `STG2` stream diagnostics.
+- **Expanded v4 test coverage**: Added host C unit tests (`test_boot_button`, `test_status_payload`, `test_wifi_mdns`), PowerShell/Python v4 tool tests (`test_v4_tools.py`, `v4_serial_tools.ps1`), and updated HIL stress suites.
+
+### Changed
+- **Mode-colored WS2812 status LEDs**: Updated steady indicator colors to match the 4-mode model (`IDLE` green, `WIRED` cyan, `SLE` blue, `WIFI` amber; brighter on active SWD/streaming, red on fault).
+- **Host tooling, Web Flasher & docs**: Updated `near-dap` (`0.4.0`) backends/CLI/benchmark tools, PowerShell helper scripts, Web Flasher (`AT+E5STAT?` detection), `README.md`, `SECURITY.md`, `docs/protocol.md`, and `docs/firmware-architecture.md` for Near-DAP v4.
+
 ## [0.3.1] - 2026-12-17
 
 ### Added
