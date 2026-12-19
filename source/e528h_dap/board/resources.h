@@ -18,6 +18,7 @@
 #define E528H_BOARD_UART1_BUS 1U /* Reserved for SWD: RX1=SWDIO, TX1 forced high-Z. */
 #define E528H_BOARD_UART2_BUS 2U /* Candidate only (default GPIO7/GPIO8); not initialized by default. */
 
+#define E528H_BOARD_PIN_BOOT_BTN 3U
 #define E528H_BOARD_PIN_LED 5U
 #define E528H_BOARD_PIN_UART2_CAND_A 7U
 #define E528H_BOARD_PIN_UART2_CAND_B 8U
@@ -39,6 +40,12 @@ _Static_assert(E528H_BOARD_PIN_SWDIO != E528H_BOARD_PIN_SWCLK, "SWDIO and SWCLK 
 _Static_assert(E528H_BOARD_PIN_SWDIO != E528H_BOARD_PIN_TX1_HIZ, "SWDIO and TX1 high-Z conflict");
 _Static_assert(E528H_BOARD_PIN_SWDIO != E528H_BOARD_PIN_NRESET, "SWDIO and nRESET conflict");
 _Static_assert(E528H_BOARD_PIN_SWCLK != E528H_BOARD_PIN_NRESET, "SWCLK and nRESET conflict");
+_Static_assert(E528H_BOARD_PIN_BOOT_BTN != E528H_BOARD_PIN_LED &&
+               E528H_BOARD_PIN_BOOT_BTN != E528H_BOARD_PIN_SWDIO &&
+               E528H_BOARD_PIN_BOOT_BTN != E528H_BOARD_PIN_SWCLK &&
+               E528H_BOARD_PIN_BOOT_BTN != E528H_BOARD_PIN_NRESET &&
+               E528H_BOARD_PIN_BOOT_BTN != E528H_BOARD_PIN_TX1_HIZ,
+               "BOOT button pin conflicts with fixed board pins");
 _Static_assert(E528H_BOARD_PIN_LED != E528H_BOARD_PIN_SWDIO &&
                E528H_BOARD_PIN_LED != E528H_BOARD_PIN_SWCLK &&
                E528H_BOARD_PIN_LED != E528H_BOARD_PIN_NRESET &&

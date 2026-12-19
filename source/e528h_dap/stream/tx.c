@@ -101,12 +101,24 @@ STREAM_TX_HOT_FUNC bool e528h_stream_tx_queue_commit(e528h_stream_tx_queue_t *q,
         q->ring_drop_pending = true;
         return false;
     }
+    bool isolated = stats != NULL && stats->faulted_var_mask != 0ULL;
+    if (payload_len > E528H_STREAM_MAX_PAYLOAD - (isolated ? E528H_STREAM_FAULT_TRAILER_SIZE : 0U)) {
+        return false;
+    }
     if (q->ring_drop_pending) {
         batch_flags |= E528H_STREAM_BATCH_FLAG_RING_DROP;
         q->ring_drop_pending = false;
     }
     e528h_stream_tx_slot_t *slot = &q->slots[head & E528H_STREAM_TX_RING_MASK];
     uint8_t *hdr = e528h_stream_slot_payload(slot);
+    /* Repeat the full mask even after ring drops or a lost first fault notification. */
+    if (isolated) {
+        batch_flags |= E528H_STREAM_BATCH_FLAG_FAULT_MASK;
+        e528h_stream_wr_u64_le(hdr + payload_len, stats->faulted_var_mask);
+        hdr[payload_len + 8U] = stats->last_err_var_idx;
+        hdr[payload_len + 9U] = stats->last_err_ack;
+        payload_len += E528H_STREAM_FAULT_TRAILER_SIZE;
+    }
     hdr[0] = E528H_STREAM_PROTO_VERSION;
     hdr[1] = batch_flags;
     e528h_stream_wr_u16_le(hdr + 2U, session_id);
@@ -589,12 +601,13 @@ uint16_t e528h_stream_stats_encode(uint8_t subcmd, uint8_t status, bool running,
     e528h_stream_wr_u32_le(rsp + 44U, stats->sle_credit_waits);
     e528h_stream_wr_u64_le(rsp + 48U, stats->start_ts_us);
     e528h_stream_wr_u64_le(rsp + 56U, stats->last_ts_us);
-    /* P2.2 segmented stage breakdown ("STG1" extension after unchanged 64-byte legacy prefix). */
-    (void)memcpy(rsp + 64U, "STG1", 4U);
+    /* Segmented stage breakdown ("STG2" extension: 24B STG1 counters + 8B faulted_var_mask). */
+    (void)memcpy(rsp + 64U, "STG2", 4U);
     e528h_stream_wr_u32_le(rsp + 68U, stats->batches_dropped_ring);
     e528h_stream_wr_u32_le(rsp + 72U, stats->batches_dropped_tx);
     e528h_stream_wr_u32_le(rsp + 76U, stats->batches_dropped_preempt);
     e528h_stream_wr_u32_le(rsp + 80U, stats->sle_credit_wait_us);
     e528h_stream_wr_u32_le(rsp + 84U, stats->batches_sent);
+    e528h_stream_wr_u64_le(rsp + 88U, stats->faulted_var_mask);
     return E528H_STREAM_STATS_EXT_RSP_SIZE;
 }

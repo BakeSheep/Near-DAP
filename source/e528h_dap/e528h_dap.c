@@ -10,6 +10,7 @@
 #include "e528h_dap_transport.h"
 #include "protocol/dap_at.h"
 #include "protocol/dap_validate.h"
+#include "services/boot_button.h"
 #include "DAP.h"
 #include "soc_osal.h"
 #include "tcxo.h"
@@ -18,11 +19,16 @@
 #define DAP_BG_POLL_MS 16U
 #define DAP_BG_SLE_INIT_DELAY_US 1000000ULL
 #define DAP_BG_SLE_WATCHDOG_US 50000ULL
+#define DAP_BOOT_BTN_CONFIRM_LED_MS 500U
 
 extern void hal_reboot_chip(void);
 
 static osal_mutex g_dap_mutex;
 static bool g_dap_mutex_ready;
+static osal_mutex g_mode_mutex;
+static bool g_mode_mutex_ready;
+static volatile bool g_mode_changing;
+static volatile e528h_mode_t g_board_mode = E528H_MODE_IDLE;
 static e528h_arbiter_t g_arbiter;
 static e528h_arbiter_snapshot_t g_arbiter_snap = {
     .owner = { .sink = E528H_DAP_NONE, .generation = 0U },
@@ -80,9 +86,25 @@ void e528h_dap_release_session(e528h_dap_session_t session)
     apply_arbiter_effects_locked(&fx);
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
-    if (fx.wired_owner_changed) {
-        e528h_dap_sle_set_wired_dap_busy(fx.wired_owner_active);
+}
+
+void e528h_dap_release_all(void)
+{
+    if (!g_dap_mutex_ready) {
+        return;
     }
+    unsigned int irq = osal_irq_lock();
+    DAP_TransferAbort = 1U;
+    osal_irq_restore(irq);
+    (void)osal_mutex_lock(&g_dap_mutex);
+    e528h_arbiter_init(&g_arbiter, arbiter_session_current_cb, NULL);
+    DAP_Setup();
+    publish_arbiter_snapshot_locked();
+    osal_mutex_unlock(&g_dap_mutex);
+    e528h_dap_led_clear_activity(E528H_STREAM_SINK_UART);
+    e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
+    e528h_dap_led_clear_activity(E528H_STREAM_SINK_WIFI);
+    e528h_dap_led_clear_error();
 }
 
 void e528h_dap_get_arbiter_snapshot(e528h_arbiter_snapshot_t *snap_out)
@@ -108,7 +130,7 @@ bool e528h_dap_session_is_current(e528h_dap_session_t session)
         case E528H_STREAM_SINK_UART:
             return e528h_dap_bin_wired_session_is_current(session.generation);
         case E528H_STREAM_SINK_SLE:
-            return e528h_dap_sle_target_session_is_current(session.generation);
+            return e528h_dap_sle_peer_session_is_current(session.generation);
         case E528H_STREAM_SINK_WIFI:
             return e528h_dap_wifi_session_is_current(session.generation);
         default:
@@ -123,9 +145,12 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
     }
     e528h_arb_decision_t dec;
     (void)osal_mutex_lock(&g_dap_mutex);
+    if (g_mode_changing) {
+        osal_mutex_unlock(&g_dap_mutex);
+        return false;
+    }
     e528h_arb_status_t st = e528h_arbiter_request(&g_arbiter, session, E528H_ARB_REQ_STREAM, false, &dec);
     if (st == E528H_ARB_NEED_STOP_STREAM) {
-        /* Stream callers already stopped lower-priority streams under g_stream_ctrl_mutex; cancel if still active. */
         e528h_arbiter_cancel(&g_arbiter, dec.takeover_token);
         st = E528H_ARB_DENY_BUSY;
     } else if (st == E528H_ARB_GRANTED) {
@@ -133,9 +158,6 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
     }
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
-    if (st == E528H_ARB_GRANTED && dec.effects.wired_owner_changed) {
-        e528h_dap_sle_set_wired_dap_busy(dec.effects.wired_owner_active);
-    }
     return st == E528H_ARB_GRANTED;
 }
 
@@ -151,9 +173,6 @@ static void release_port_for_stream_internal(e528h_dap_session_t session, bool k
     apply_arbiter_effects_locked(&fx);
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
-    if (fx.wired_owner_changed) {
-        e528h_dap_sle_set_wired_dap_busy(fx.wired_owner_active);
-    }
 }
 
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted)
@@ -182,6 +201,10 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
     }
     bool abortable = info.abortable;
     (void)osal_mutex_lock(&g_dap_mutex);
+    if (g_mode_changing || !e528h_dap_session_is_current(session)) {
+        osal_mutex_unlock(&g_dap_mutex);
+        return 1U;
+    }
     uint16_t response_size = 1U;
     uint8_t command = packet[0];
     if (command == ID_DAP_Info || command == ID_DAP_HostStatus) {
@@ -202,17 +225,14 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
         return 2U;
     }
 
-    bool wired_owner_before = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
     e528h_arb_decision_t dec;
     e528h_arb_status_t st =
         e528h_arbiter_request(&g_arbiter, session, E528H_ARB_REQ_DAP, command == ID_DAP_Connect, &dec);
     if (st == E528H_ARB_NEED_STOP_STREAM) {
         publish_arbiter_snapshot_locked();
-        /* Stopping a stream takes g_stream_ctrl_mutex and releases the port; drop arbiter lock first. */
         osal_mutex_unlock(&g_dap_mutex);
         (void)e528h_dap_stream_force_stop(dec.stop_victim);
         (void)osal_mutex_lock(&g_dap_mutex);
-        wired_owner_before = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
         st = e528h_arbiter_commit(&g_arbiter, session, dec.takeover_token, E528H_ARB_REQ_DAP, &dec);
     }
 
@@ -225,11 +245,7 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
             (void)e528h_arbiter_release(&g_arbiter, session, &rel_fx);
             apply_arbiter_effects_locked(&rel_fx);
             publish_arbiter_snapshot_locked();
-            bool wired_owner_after = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
             osal_mutex_unlock(&g_dap_mutex);
-            if (wired_owner_before != wired_owner_after) {
-                e528h_dap_sle_set_wired_dap_busy(wired_owner_after);
-            }
             return response_size;
         }
         DAP_TransferAbort = 0U;
@@ -260,18 +276,13 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
             e528h_arbiter_clear_preempted(&g_arbiter, session);
         }
     } else if (command == ID_DAP_Connect && st != E528H_ARB_DENY_STALE) {
-        /* Report busy port as DAP_PORT_DISABLED per CMSIS-DAP spec instead of ID_DAP_Invalid. */
         response[0] = ID_DAP_Connect;
         response[1] = DAP_PORT_DISABLED;
         response_size = 2U;
     }
 
     publish_arbiter_snapshot_locked();
-    bool wired_owner_after = (g_arbiter.owner.sink == E528H_STREAM_SINK_UART);
     osal_mutex_unlock(&g_dap_mutex);
-    if (wired_owner_before != wired_owner_after) {
-        e528h_dap_sle_set_wired_dap_busy(wired_owner_after);
-    }
     return response_size;
 }
 
@@ -285,6 +296,115 @@ uint16_t e528h_dap_execute(uint8_t *packet, size_t size, uint8_t response[DAP_PA
                           e528h_dap_session_t session, bool native)
 {
     return e528h_dap_execute_internal(packet, size, response, DAP_PACKET_SIZE, session, native);
+}
+
+e528h_mode_t e528h_dap_mode(void)
+{
+    return g_board_mode;
+}
+
+bool e528h_dap_mode_changing(void)
+{
+    return g_mode_changing;
+}
+
+void e528h_dap_end_mode_change(void)
+{
+    (void)osal_mutex_lock(&g_dap_mutex);
+    g_mode_changing = false;
+    osal_mutex_unlock(&g_dap_mutex);
+    osal_mutex_unlock(&g_mode_mutex);
+}
+
+bool e528h_dap_begin_mode_change(void)
+{
+    if (!g_mode_mutex_ready || !g_dap_mutex_ready || !osal_mutex_trylock(&g_mode_mutex)) {
+        return false;
+    }
+    if (!osal_mutex_trylock(&g_dap_mutex)) {
+        osal_mutex_unlock(&g_mode_mutex);
+        return false;
+    }
+    bool busy = g_mode_changing || e528h_arbiter_mode_busy(&g_arbiter);
+    if (!busy) {
+        g_mode_changing = true;
+    }
+    osal_mutex_unlock(&g_dap_mutex);
+    if (busy) {
+        osal_mutex_unlock(&g_mode_mutex);
+        return false;
+    }
+    /* START takes stream_ctrl before dap. Never wait for stream_ctrl while holding dap. */
+    if (e528h_dap_stream_busy() || e528h_dap_bin_mode_busy()) {
+        e528h_dap_end_mode_change();
+        return false;
+    }
+    return true;
+}
+
+bool e528h_dap_apply_reserved_mode(e528h_mode_t mode, bool persist)
+{
+    if (!g_mode_changing || !e528h_mode_is_valid((uint8_t)mode)) {
+        return false;
+    }
+    if (mode == E528H_MODE_WIFI && persist) {
+        bool wifi_saved = false;
+        e528h_dap_wifi_get_snapshot(NULL, NULL, &wifi_saved, NULL, NULL, 0U);
+        if (!wifi_saved) {
+            return false;
+        }
+    }
+    if (persist && !e528h_dap_sle_save_nv_mode(mode)) {
+        return false;
+    }
+    g_board_mode = mode;
+
+    /* Shut down inactive wireless stacks BEFORE enabling the target mode's stack. */
+    if (mode != E528H_MODE_SLE) {
+        (void)e528h_dap_sle_set_enabled(false);
+    }
+    if (mode != E528H_MODE_WIFI) {
+        e528h_dap_wifi_set_enabled(false);
+    }
+    if (mode == E528H_MODE_SLE) {
+        (void)e528h_dap_sle_set_enabled(true);
+    } else if (mode == E528H_MODE_WIFI) {
+        e528h_dap_wifi_set_enabled(true);
+    }
+
+    return true;
+}
+
+bool e528h_dap_apply_mode(e528h_mode_t mode, bool persist)
+{
+    if (!e528h_dap_begin_mode_change()) {
+        return false;
+    }
+    bool ok = e528h_dap_apply_reserved_mode(mode, persist);
+    e528h_dap_end_mode_change();
+    return ok;
+}
+
+void e528h_dap_enter_idle_from_button(void)
+{
+    if (!g_mode_mutex_ready || !g_dap_mutex_ready) {
+        return;
+    }
+    /* Physical recovery is the only forced transition. */
+    (void)osal_mutex_lock(&g_mode_mutex);
+    (void)osal_mutex_lock(&g_dap_mutex);
+    g_mode_changing = true;
+    osal_mutex_unlock(&g_dap_mutex);
+    e528h_dap_bin_force_exit();
+    e528h_dap_stream_force_stop_all();
+    e528h_dap_release_all();
+    bool saved = e528h_dap_sle_save_nv_mode(E528H_MODE_IDLE);
+    (void)e528h_dap_apply_reserved_mode(E528H_MODE_IDLE, false);
+    e528h_dap_end_mode_change();
+    e528h_dap_led_identify(DAP_BOOT_BTN_CONFIRM_LED_MS);
+    if (!e528h_dap_bin_is_active()) {
+        osal_printk("E528H BOOT button -> IDLE (%s)\r\n", saved ? "saved" : "NV error");
+    }
 }
 
 uint8_t e528h_dap_get_serial_string(char *str)
@@ -321,25 +441,33 @@ static int dap_bg_task(void *arg)
 {
     (void)arg;
     bool led_ready = e528h_dap_led_init();
+    e528h_dap_gpio_init_boot_button();
     uint64_t start_us = uapi_tcxo_get_us();
+    e528h_boot_btn_t boot_btn;
+    e528h_boot_btn_init(&boot_btn, e528h_dap_gpio_read_boot_button(), start_us);
+
     bool sle_init_done = false;
-    bool sle_enabled = false;
+    bool sle_stack_ok = false;
     uint64_t last_sle_poll_us = 0ULL;
     for (;;) {
         /* Each sleep also leaves WS2812 DIN low for its reset interval. */
         osal_msleep(DAP_BG_POLL_MS);
+        uint64_t now = uapi_tcxo_get_us();
+
+        if (e528h_boot_btn_poll(&boot_btn, e528h_dap_gpio_read_boot_button(), now) == E528H_BOOT_BTN_EVT_LONG_PRESS) {
+            e528h_dap_enter_idle_from_button();
+        }
         if (led_ready) {
             e528h_dap_led_poll();
         }
-        uint64_t now = uapi_tcxo_get_us();
         if (!sle_init_done) {
             /* The SDK initializes BTC and Wi-Fi/lwIP after application entry callbacks. */
             if (now >= start_us && (now - start_us) >= DAP_BG_SLE_INIT_DELAY_US) {
                 sle_init_done = true;
-                sle_enabled = e528h_dap_sle_enable_step();
+                sle_stack_ok = e528h_dap_sle_enable_step();
                 last_sle_poll_us = uapi_tcxo_get_us();
             }
-        } else if (sle_enabled && now >= last_sle_poll_us && (now - last_sle_poll_us) >= DAP_BG_SLE_WATCHDOG_US) {
+        } else if (sle_stack_ok && now >= last_sle_poll_us && (now - last_sle_poll_us) >= DAP_BG_SLE_WATCHDOG_US) {
             last_sle_poll_us = now;
             e528h_dap_sle_watchdog_poll();
         }
@@ -365,14 +493,34 @@ static void e528h_dap_entry(void)
     if (osal_mutex_init(&g_dap_mutex) == OSAL_SUCCESS) {
         g_dap_mutex_ready = true;
     }
+    if (osal_mutex_init(&g_mode_mutex) == OSAL_SUCCESS) {
+        g_mode_mutex_ready = true;
+    }
     DAP_Setup();
+    e528h_dap_sle_start();
+    e528h_nv_config_t nv_cfg;
+    if (e528h_dap_sle_load_nv_config(&nv_cfg) && e528h_mode_is_valid(nv_cfg.mode)) {
+        g_board_mode = (e528h_mode_t)nv_cfg.mode;
+    } else {
+        g_board_mode = E528H_MODE_IDLE;
+    }
     if (g_dap_mutex_ready) {
         e528h_dap_wifi_start();
     }
+    if (g_board_mode == E528H_MODE_WIFI) {
+        bool wifi_saved = false;
+        e528h_dap_wifi_get_snapshot(NULL, NULL, &wifi_saved, NULL, NULL, 0U);
+        if (!wifi_saved) {
+            g_board_mode = E528H_MODE_IDLE;
+            (void)e528h_dap_sle_save_nv_mode(E528H_MODE_IDLE);
+        }
+    }
+    (void)e528h_dap_sle_set_enabled(g_board_mode == E528H_MODE_SLE);
+    e528h_dap_wifi_set_enabled(g_board_mode == E528H_MODE_WIFI);
+
     e528h_dap_stream_start_tasks();
     e528h_dap_bin_start();
     e528h_dap_at_start();
-    e528h_dap_sle_start();
     start_bg_task();
 }
 

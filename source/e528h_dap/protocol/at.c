@@ -12,6 +12,7 @@
 #include "e528h_dap_transport.h"
 #include "protocol/dap_validate.h"
 #include "services/identify.h"
+#include "transport/wifi_session.h"
 #ifdef E528H_RF_LAB
 #include "services/rf_lab.h"
 #endif
@@ -21,20 +22,21 @@
 
 #define DAP_TAG_HEX_SIZE 4U
 #define DAP_MAX_HEX_SIZE (DAP_TAG_HEX_SIZE + 2U * DAP_AT_MAX_PACKET_SIZE)
-#define DAP_ROLE_ARG_MAX_SIZE 24U
+#define DAP_ARG_MAX_SIZE 24U
 #define DAP_BIN_DEFAULT_BAUD 2000000U
 #define DAP_SCAN_DEFAULT_MS 1200U
 #define DAP_SCAN_MIN_MS 200U
 #define DAP_SCAN_MAX_MS 3000U
 #define DAP_AT_COMMAND_ID 0x7DEAU
 #define DAP_SLE_AT_COMMAND_ID 0x7DEBU
-#define DAP_ROLE_AT_COMMAND_ID 0x7DECU
 #define DAP_PEER_AT_COMMAND_ID 0x7DEDU
 #define DAP_BIN_AT_COMMAND_ID 0x7DEEU
 #define DAP_WIFI_AT_COMMAND_ID 0x7DEFU
 #define DAP_SCAN_AT_COMMAND_ID 0x7DF0U
 #define DAP_ID_AT_COMMAND_ID 0x7DF1U
 #define DAP_VER_AT_COMMAND_ID 0x7DF2U
+#define DAP_MODE_AT_COMMAND_ID 0x7DF4U
+#define DAP_STAT_AT_COMMAND_ID 0x7DF5U
 #ifdef E528H_RF_LAB
 #define DAP_PWR_AT_COMMAND_ID 0x7DF3U
 #endif
@@ -50,13 +52,12 @@ typedef struct {
     uint32_t args_map;
     const char *first;
     const char *second;
-} e528h_role_args_t;
+} e528h_pair_args_t;
 
 typedef struct {
     uint32_t args_map;
     const char *ssid_hex;
     const char *key_hex;
-    const char *peer_ipv4;
     const char *save;
 } e528h_wifi_args_t;
 
@@ -72,6 +73,8 @@ static volatile bool g_at_transfer_pending;
 static at_dap_request_t g_at_transfer;
 static uint8_t g_at_response[DAP_PACKET_SIZE];
 static char g_at_line[sizeof("+E5DAP:") - 1U + DAP_MAX_HEX_SIZE + sizeof("\r\n")];
+
+static const char *const g_mode_names[] = { "IDLE", "WIRED", "SLE", "WIFI" };
 
 static uint8_t hex_digit(char ch)
 {
@@ -89,7 +92,7 @@ static uint8_t hex_digit(char ch)
 
 static bool read_hex(const char *hex, uint8_t *bytes, size_t size)
 {
-    for (size_t i = 0; i < size; i++) {
+    for (size_t i = 0U; i < size; i++) {
         uint8_t high = hex_digit(hex[2U * i]);
         uint8_t low = hex_digit(hex[2U * i + 1U]);
         if (high > 15U || low > 15U) {
@@ -100,9 +103,9 @@ static bool read_hex(const char *hex, uint8_t *bytes, size_t size)
     return true;
 }
 
-static bool decode_wifi_arg(const char *hex, char *decoded, size_t capacity)
+static bool decode_wifi_hex(const char *hex, char *decoded, size_t capacity)
 {
-    size_t length = hex == NULL ? 0U : strlen(hex);
+    size_t length = (hex == NULL) ? 0U : strlen(hex);
     size_t bytes = length / 2U;
     if (length == 0U || (length & 1U) != 0U || bytes >= capacity || !read_hex(hex, (uint8_t *)decoded, bytes)) {
         return false;
@@ -137,7 +140,7 @@ static bool ascii_eq_nocase(const char *a, const char *b)
 void e528h_format_hex_upper(const uint8_t *bytes, size_t size, char *out)
 {
     static const char alphabet[] = "0123456789ABCDEF";
-    for (size_t i = 0; i < size; i++) {
+    for (size_t i = 0U; i < size; i++) {
         out[2U * i] = alphabet[bytes[i] >> 4U];
         out[2U * i + 1U] = alphabet[bytes[i] & 15U];
     }
@@ -165,158 +168,27 @@ static bool parse_u32_decimal(const char *str, uint32_t *out)
     return true;
 }
 
-static const char *boot_mode_name(e528h_boot_mode_t mode)
-{
-    switch (mode) {
-        case E528H_BOOT_HOST:
-            return "HOST";
-        case E528H_BOOT_TARGET:
-            return "TARGET";
-        default:
-            return "AUTO";
-    }
-}
-
-static const char *active_role_name(e528h_active_role_t role)
-{
-    return role == E528H_ROLE_HOST ? "HOST" : "TARGET";
-}
-
-static const char *link_state_name(const e528h_sle_status_t *status)
+static const char *sle_link_state_name(const e528h_sle_status_t *status)
 {
     if (!status->sle_enabled) {
-        return "INIT";
+        return "OFF";
     }
-    if (status->active_role == E528H_ROLE_HOST) {
-        if (status->host_ready) {
-            return "READY";
-        }
-        if (status->connected) {
-            return "CONN";
-        }
-        if (status->connecting) {
-            return "CONNECTING";
-        }
-        if (status->scanning) {
-            return "SCAN";
-        }
-        return "IDLE";
+    if (status->link_ready) {
+        return "READY";
     }
     if (status->connected) {
         return "CONN";
+    }
+    if (status->connecting) {
+        return "CONNECTING";
+    }
+    if (status->scanning) {
+        return "SCAN";
     }
     if (status->advertising) {
         return "ADV";
     }
     return "IDLE";
-}
-
-static void report_role_status(void)
-{
-    e528h_sle_status_t status;
-    e528h_dap_sle_get_status(&status);
-    char local_hex[13];
-    char peer_hex[13];
-    e528h_format_hex_upper(status.local_addr, sizeof(status.local_addr), local_hex);
-    e528h_format_hex_upper(status.peer_addr, sizeof(status.peer_addr), peer_hex);
-
-    char line[96];
-    (void)snprintf(line, sizeof(line), "+E5ROLE:%s,%s,%s,%s,%s\r\n",
-                   boot_mode_name(status.saved_mode),
-                   active_role_name(status.active_role),
-                   link_state_name(&status),
-                   local_hex,
-                   peer_hex);
-    uapi_at_report(line);
-}
-
-static void report_peer_status(void)
-{
-    e528h_sle_status_t status;
-    e528h_dap_sle_get_status(&status);
-    if (!status.peer_pinned) {
-        uapi_at_report("+E5PEER:ANY\r\n");
-        return;
-    }
-    char pinned_hex[13];
-    e528h_format_hex_upper(status.pinned_addr, sizeof(status.pinned_addr), pinned_hex);
-    char line[32];
-    (void)snprintf(line, sizeof(line), "+E5PEER:%s\r\n", pinned_hex);
-    uapi_at_report(line);
-}
-
-static at_ret_t scan_read_command(void)
-{
-    e528h_scan_entry_t entries[E528H_SCAN_CACHE_MAX];
-    size_t count = e528h_dap_sle_get_scan_cache(entries, E528H_SCAN_CACHE_MAX);
-    if (count == 0U) {
-        uapi_at_report("+E5SCAN:NONE\r\n");
-        return AT_RET_OK;
-    }
-    for (size_t i = 0; i < count; i++) {
-        char addr_hex[13];
-        char pin_hex[13];
-        e528h_format_hex_upper(entries[i].addr, sizeof(entries[i].addr), addr_hex);
-        const char *pin_str = "ANY";
-        if (entries[i].peer_pinned) {
-            e528h_format_hex_upper(entries[i].pinned_addr, sizeof(entries[i].pinned_addr), pin_hex);
-            pin_str = pin_hex;
-        }
-        char line[64];
-        (void)snprintf(line, sizeof(line), "+E5SCAN:%s,%d,%s,%u\r\n",
-                       addr_hex, (int)entries[i].rssi, pin_str, (unsigned)entries[i].age_ms);
-        uapi_at_report(line);
-    }
-    return AT_RET_OK;
-}
-
-static at_ret_t scan_active_with_duration(uint32_t duration_ms)
-{
-    if (!e528h_dap_sle_active_scan(duration_ms)) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    return scan_read_command();
-}
-
-static at_ret_t scan_cmd_command(void)
-{
-    return scan_active_with_duration(DAP_SCAN_DEFAULT_MS);
-}
-
-static at_ret_t scan_set_command(const void *arg)
-{
-    const e528h_role_args_t *args = arg;
-    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    uint32_t duration_ms = 0U;
-    if (!parse_u32_decimal(args->first, &duration_ms)) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    if (duration_ms == 1U) {
-        duration_ms = DAP_SCAN_DEFAULT_MS;
-    } else if (duration_ms < DAP_SCAN_MIN_MS || duration_ms > DAP_SCAN_MAX_MS) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    return scan_active_with_duration(duration_ms);
-}
-
-static at_ret_t id_cmd_command(void)
-{
-    return e528h_identify_trigger(0U, true) ? AT_RET_OK : AT_RET_CMD_PARA_ERROR;
-}
-
-static at_ret_t id_set_command(const void *arg)
-{
-    const e528h_role_args_t *args = arg;
-    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    uint32_t duration_ms = 0U;
-    if (!parse_u32_decimal(args->first, &duration_ms) || !e528h_identify_trigger(duration_ms, false)) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    return AT_RET_OK;
 }
 
 static const char *swd_owner_name(e528h_stream_sink_t owner)
@@ -351,6 +223,157 @@ static const char *wifi_state_name(uint8_t state)
     }
 }
 
+/* Single atomic board snapshot replacing multi-command AT polling. */
+static at_ret_t stat_read_command(void)
+{
+    e528h_sle_status_t sle;
+    e528h_dap_sle_get_status(&sle);
+    e528h_mode_t mode = e528h_dap_mode();
+    uint8_t wifi_state = (uint8_t)E528H_WIFI_STATE_UNAVAILABLE;
+    int8_t wifi_rssi = 0;
+    bool wifi_saved = false;
+    uint8_t wifi_ip[4] = {0};
+    char ssid[E528H_WIFI_SSID_MAX + 1U] = {0};
+    e528h_dap_wifi_get_snapshot(&wifi_state, &wifi_rssi, &wifi_saved, wifi_ip, ssid, sizeof(ssid));
+
+    char mac_hex[13];
+    char peer_hex[13];
+    char pin_hex[13];
+    e528h_format_hex_upper(sle.local_addr, 6U, mac_hex);
+    const char *peer_str = "NONE";
+    if (sle.connected) {
+        e528h_format_hex_upper(sle.peer_addr, 6U, peer_hex);
+        peer_str = peer_hex;
+    }
+    const char *pin_str = "ANY";
+    if (sle.peer_pinned) {
+        e528h_format_hex_upper(sle.pinned_addr, 6U, pin_hex);
+        pin_str = pin_hex;
+    }
+
+    char ssid_hex[2U * E528H_WIFI_SSID_MAX + 1U];
+    const char *ssid_str = "NONE";
+    size_t ssid_len = strlen(ssid);
+    if (wifi_saved && ssid_len > 0U && ssid_len <= E528H_WIFI_SSID_MAX) {
+        e528h_format_hex_upper((const uint8_t *)ssid, ssid_len, ssid_hex);
+        ssid_str = ssid_hex;
+    }
+
+    char ip_str[16];
+    (void)snprintf(ip_str, sizeof(ip_str), "%u.%u.%u.%u",
+                   (unsigned)wifi_ip[0], (unsigned)wifi_ip[1], (unsigned)wifi_ip[2], (unsigned)wifi_ip[3]);
+
+    char line[256];
+    (void)snprintf(line, sizeof(line),
+                   "+E5STAT:%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%u,%d,%s,%04X,%s\r\n",
+                   g_mode_names[mode <= E528H_MODE_WIFI ? mode : E528H_MODE_IDLE],
+                   mac_hex,
+                   E528H_FW_VERSION_STR,
+                   E528H_FW_GIT_SHA,
+                   sle_link_state_name(&sle),
+                   peer_str,
+                   pin_str,
+                   (int)sle.link_rssi,
+                   wifi_state_name(wifi_state),
+                   ip_str,
+                   wifi_saved ? 1U : 0U,
+                   (int)wifi_rssi,
+                   swd_owner_name(e528h_dap_port_owner()),
+                   (unsigned)E528H_FW_FEATURES,
+                   ssid_str);
+    uapi_at_report(line);
+    return AT_RET_OK;
+}
+
+static void report_peer_status(void)
+{
+    e528h_sle_status_t status;
+    e528h_dap_sle_get_status(&status);
+    if (!status.peer_pinned) {
+        uapi_at_report("+E5PEER:ANY\r\n");
+        return;
+    }
+    char pinned_hex[13];
+    e528h_format_hex_upper(status.pinned_addr, sizeof(status.pinned_addr), pinned_hex);
+    char line[32];
+    (void)snprintf(line, sizeof(line), "+E5PEER:%s\r\n", pinned_hex);
+    uapi_at_report(line);
+}
+
+static at_ret_t scan_read_command(void)
+{
+    e528h_scan_entry_t entries[E528H_SCAN_CACHE_MAX];
+    size_t count = e528h_dap_sle_get_scan_cache(entries, E528H_SCAN_CACHE_MAX);
+    if (count == 0U) {
+        uapi_at_report("+E5SCAN:NONE\r\n");
+        return AT_RET_OK;
+    }
+    for (size_t i = 0U; i < count; i++) {
+        char addr_hex[13];
+        char pin_hex[13];
+        e528h_format_hex_upper(entries[i].addr, sizeof(entries[i].addr), addr_hex);
+        const char *pin_str = "ANY";
+        if (entries[i].peer_pinned) {
+            e528h_format_hex_upper(entries[i].pinned_addr, sizeof(entries[i].pinned_addr), pin_hex);
+            pin_str = pin_hex;
+        }
+        char line[64];
+        (void)snprintf(line, sizeof(line), "+E5SCAN:%s,%d,%s,%u\r\n",
+                       addr_hex, (int)entries[i].rssi, pin_str, (unsigned)entries[i].age_ms);
+        uapi_at_report(line);
+    }
+    return AT_RET_OK;
+}
+
+static at_ret_t scan_active_with_duration(uint32_t duration_ms)
+{
+    if (!e528h_dap_sle_active_scan(duration_ms)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    return scan_read_command();
+}
+
+static at_ret_t scan_cmd_command(void)
+{
+    return scan_active_with_duration(DAP_SCAN_DEFAULT_MS);
+}
+
+static at_ret_t scan_set_command(const void *arg)
+{
+    const e528h_pair_args_t *args = arg;
+    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    uint32_t duration_ms = 0U;
+    if (!parse_u32_decimal(args->first, &duration_ms)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    if (duration_ms == 1U) {
+        duration_ms = DAP_SCAN_DEFAULT_MS;
+    } else if (duration_ms < DAP_SCAN_MIN_MS || duration_ms > DAP_SCAN_MAX_MS) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    return scan_active_with_duration(duration_ms);
+}
+
+static at_ret_t id_cmd_command(void)
+{
+    return e528h_identify_trigger(0U, true) ? AT_RET_OK : AT_RET_CMD_PARA_ERROR;
+}
+
+static at_ret_t id_set_command(const void *arg)
+{
+    const e528h_pair_args_t *args = arg;
+    if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    uint32_t duration_ms = 0U;
+    if (!parse_u32_decimal(args->first, &duration_ms) || !e528h_identify_trigger(duration_ms, false)) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    return AT_RET_OK;
+}
+
 #ifdef E528H_RF_LAB
 static at_ret_t power_read_command(void)
 {
@@ -367,7 +390,7 @@ static at_ret_t power_read_command(void)
 
 static at_ret_t power_set_command(const void *arg)
 {
-    const e528h_role_args_t *args = (const e528h_role_args_t *)arg;
+    const e528h_pair_args_t *args = (const e528h_pair_args_t *)arg;
     if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
         return AT_RET_CMD_PARA_ERROR;
     }
@@ -385,9 +408,9 @@ static at_ret_t ver_read_command(void)
     e528h_stream_sink_t owner = e528h_dap_port_owner();
     uint8_t wifi_state = (uint8_t)E528H_WIFI_STATE_UNAVAILABLE;
     int8_t wifi_rssi = 0;
-    e528h_dap_wifi_get_summary(&wifi_state, &wifi_rssi);
+    e528h_dap_wifi_get_snapshot(&wifi_state, &wifi_rssi, NULL, NULL, NULL, 0U);
     char line[128];
-    (void)snprintf(line, sizeof(line), "+E5VER:%s,2,%u,%u,%s,%d,%04X,%s,%d,%s\r\n",
+    (void)snprintf(line, sizeof(line), "+E5VER:%s,4,%u,%u,%s,%d,%04X,%s,%d,%s\r\n",
                    E528H_FW_VERSION_STR,
                    (unsigned)DAP_PACKET_SIZE,
                    (unsigned)E528H_STREAM_MAX_VARS,
@@ -423,7 +446,6 @@ static at_ret_t execute_at_dap(at_dap_request_t *request)
         uapi_at_report_to_single_channel(request->channel, error);
         return AT_RET_OK;
     }
-    /* Cap DAP_Info(PacketSize/PacketCount) over legacy ASCII AT so AT clients stay within AT limits. */
     if (packet[0] == ID_DAP_Info && size == 2U && g_at_response[0] == ID_DAP_Info) {
         if (packet[1] == DAP_ID_PACKET_SIZE && response_size == 4U && g_at_response[1] == 2U) {
             g_at_response[2] = (uint8_t)(DAP_AT_MAX_PACKET_SIZE & 0xFFU);
@@ -474,7 +496,7 @@ static at_ret_t e528h_dap_command(const void *arg, bool wireless)
     }
     if (req.size == 1U && req.packet[0] == ID_DAP_TransferAbort) {
         if (wireless) {
-            (void)e528h_dap_sle_send_async(0U, req.packet, req.size);
+            (void)e528h_dap_sle_send_async(SLE_TAG_DAP_REQ, req.packet, req.size);
         } else {
             const e528h_dap_session_t session = { E528H_STREAM_SINK_UART, 0U };
             e528h_dap_abort_transfer(session);
@@ -508,64 +530,31 @@ static at_ret_t wireless_command(const void *arg)
     return e528h_dap_command(arg, true);
 }
 
-static at_ret_t role_read_command(void)
+static at_ret_t mode_read_command(void)
 {
-    report_role_status();
+    e528h_mode_t m = e528h_dap_mode();
+    char line[32];
+    (void)snprintf(line, sizeof(line), "+E5MODE:%s\r\n", g_mode_names[m <= E528H_MODE_WIFI ? m : E528H_MODE_IDLE]);
+    uapi_at_report(line);
     return AT_RET_OK;
 }
 
-static at_ret_t role_set_command(const void *arg)
+static at_ret_t mode_set_command(const void *arg)
 {
-    const e528h_role_args_t *args = arg;
+    const e528h_pair_args_t *args = arg;
     if (args == NULL || args->first == NULL) {
         return AT_RET_CMD_PARA_ERROR;
     }
-
-    bool persist = false;
-    if ((args->args_map & 2U) != 0U && args->second != NULL) {
-        if (ascii_eq_nocase(args->second, "SAVE")) {
-            persist = true;
-        } else {
-            return AT_RET_CMD_PARA_ERROR;
-        }
-    }
-
-    if (ascii_eq_nocase(args->first, "UNPAIR")) {
-        if (persist) {
-            return AT_RET_CMD_PARA_ERROR;
-        }
-        if (!e528h_dap_sle_unpair_all()) {
-            return AT_RET_CMD_PARA_ERROR;
-        }
-        report_role_status();
-        return AT_RET_OK;
-    }
-
-    e528h_boot_mode_t mode;
-    if (ascii_eq_nocase(args->first, "AUTO")) {
-        mode = E528H_BOOT_AUTO;
-    } else if (ascii_eq_nocase(args->first, "HOST")) {
-        mode = E528H_BOOT_HOST;
-    } else if (ascii_eq_nocase(args->first, "TARGET")) {
-        mode = E528H_BOOT_TARGET;
-    } else if (ascii_eq_nocase(args->first, "AUTO_SAVE")) {
-        mode = E528H_BOOT_AUTO;
-        persist = true;
-    } else if (ascii_eq_nocase(args->first, "HOST_SAVE")) {
-        mode = E528H_BOOT_HOST;
-        persist = true;
-    } else if (ascii_eq_nocase(args->first, "TARGET_SAVE")) {
-        mode = E528H_BOOT_TARGET;
-        persist = true;
-    } else {
+    if ((args->args_map & 2U) != 0U && (args->second == NULL || !ascii_eq_nocase(args->second, "SAVE"))) {
         return AT_RET_CMD_PARA_ERROR;
     }
-
-    if (!e528h_dap_sle_set_mode(mode, persist)) {
-        return AT_RET_CMD_PARA_ERROR;
+    /* Every mode switch persists to NV automatically so power cycles remember the last mode. */
+    for (unsigned int i = E528H_MODE_IDLE; i <= E528H_MODE_WIFI; i++) {
+        if (ascii_eq_nocase(args->first, g_mode_names[i])) {
+            return e528h_dap_apply_mode((e528h_mode_t)i, true) ? mode_read_command() : AT_RET_CMD_PARA_ERROR;
+        }
     }
-    report_role_status();
-    return AT_RET_OK;
+    return AT_RET_CMD_PARA_ERROR;
 }
 
 static at_ret_t peer_read_command(void)
@@ -576,36 +565,33 @@ static at_ret_t peer_read_command(void)
 
 static at_ret_t peer_set_command(const void *arg)
 {
-    const e528h_role_args_t *args = arg;
+    const e528h_pair_args_t *args = arg;
     if (args == NULL || args->first == NULL) {
         return AT_RET_CMD_PARA_ERROR;
     }
-
-    bool persist = false;
-    if ((args->args_map & 2U) != 0U && args->second != NULL) {
-        if (ascii_eq_nocase(args->second, "SAVE")) {
-            persist = true;
-        } else {
-            return AT_RET_CMD_PARA_ERROR;
-        }
+    if ((args->args_map & 2U) != 0U && (args->second == NULL || !ascii_eq_nocase(args->second, "SAVE"))) {
+        return AT_RET_CMD_PARA_ERROR;
     }
 
-    if (ascii_eq_nocase(args->first, "ANY")) {
-        if (!e528h_dap_sle_set_peer(NULL, persist)) {
+    if (ascii_eq_nocase(args->first, "UNPAIR")) {
+        if (!e528h_dap_sle_unpair_all()) {
             return AT_RET_CMD_PARA_ERROR;
         }
         report_peer_status();
         return AT_RET_OK;
     }
-
+    if (ascii_eq_nocase(args->first, "ANY")) {
+        if (!e528h_dap_sle_set_peer(NULL, true)) {
+            return AT_RET_CMD_PARA_ERROR;
+        }
+        report_peer_status();
+        return AT_RET_OK;
+    }
     if (strlen(args->first) != 12U) {
         return AT_RET_CMD_PARA_ERROR;
     }
     uint8_t mac[6];
-    if (!read_hex(args->first, mac, sizeof(mac))) {
-        return AT_RET_CMD_PARA_ERROR;
-    }
-    if (!e528h_dap_sle_set_peer(mac, persist)) {
+    if (!read_hex(args->first, mac, sizeof(mac)) || !e528h_dap_sle_set_peer(mac, true)) {
         return AT_RET_CMD_PARA_ERROR;
     }
     report_peer_status();
@@ -641,7 +627,7 @@ static at_ret_t bin_cmd_command(void)
 
 static at_ret_t bin_set_command(const void *arg)
 {
-    const e528h_role_args_t *args = arg;
+    const e528h_pair_args_t *args = arg;
     if (args == NULL || args->first == NULL || (args->args_map & 2U) != 0U) {
         return AT_RET_CMD_PARA_ERROR;
     }
@@ -652,22 +638,34 @@ static at_ret_t bin_set_command(const void *arg)
     return bin_enter_with_baud(baudrate);
 }
 
+/* AT+E5WIFI=<ssid_hex>[,<key_hex|OPEN>[,SAVE]] — RAM only unless SAVE is explicit. */
 static at_ret_t wifi_set_command(const void *arg)
 {
     const e528h_wifi_args_t *args = arg;
+    if (args == NULL || args->ssid_hex == NULL) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
     bool persist = false;
-    if (args != NULL && (args->args_map & 8U) != 0U && args->save != NULL) {
-        if (ascii_eq_nocase(args->save, "SAVE")) {
-            persist = true;
-        } else {
-            return AT_RET_CMD_PARA_ERROR;
-        }
+    bool has_option = (args->args_map & 4U) != 0U;
+    if ((has_option && args->save == NULL) ||
+        !e528h_wifi_parse_save((args->args_map & 2U) != 0U ? args->key_hex : NULL,
+                               has_option ? args->save : NULL, &persist)) {
+        return AT_RET_CMD_PARA_ERROR;
     }
     char ssid[E528H_WIFI_SSID_MAX + 1U];
     char key[E528H_WIFI_KEY_MAX + 1U];
-    bool configured = args != NULL && decode_wifi_arg(args->ssid_hex, ssid, sizeof(ssid)) &&
-                      decode_wifi_arg(args->key_hex, key, sizeof(key)) &&
-                      e528h_dap_wifi_configure(ssid, key, args->peer_ipv4, persist);
+    key[0] = '\0';
+    if (!decode_wifi_hex(args->ssid_hex, ssid, sizeof(ssid))) {
+        return AT_RET_CMD_PARA_ERROR;
+    }
+    if ((args->args_map & 2U) != 0U && args->key_hex != NULL && args->key_hex[0] != '\0' &&
+        !ascii_eq_nocase(args->key_hex, "OPEN") && !ascii_eq_nocase(args->key_hex, "SAVE")) {
+        if (!decode_wifi_hex(args->key_hex, key, sizeof(key))) {
+            (void)memset_s(key, sizeof(key), 0, sizeof(key));
+            return AT_RET_CMD_PARA_ERROR;
+        }
+    }
+    bool configured = e528h_dap_wifi_configure(ssid, key, persist);
     (void)memset_s(key, sizeof(key), 0, sizeof(key));
     return configured ? AT_RET_OK : AT_RET_CMD_PARA_ERROR;
 }
@@ -678,10 +676,9 @@ static at_ret_t wifi_read_command(void)
     return AT_RET_OK;
 }
 
-static at_ret_t wifi_stop_command(void)
+static at_ret_t wifi_clear_command(void)
 {
-    e528h_dap_wifi_stop();
-    return AT_RET_OK;
+    return e528h_dap_wifi_clear_saved() ? AT_RET_OK : AT_RET_CMD_PARA_ERROR;
 }
 
 static const at_para_parse_syntax_t g_dap_syntax[] = {
@@ -694,49 +691,44 @@ static const at_para_parse_syntax_t g_dap_syntax[] = {
     },
 };
 
-static const at_para_parse_syntax_t g_role_syntax[] = {
+static const at_para_parse_syntax_t g_pair_syntax[] = {
     {
         .type = AT_SYNTAX_TYPE_STRING,
         .last = 0,
         .attribute = AT_SYNTAX_ATTR_MAX_LENGTH,
-        .offset = offsetof(e528h_role_args_t, first),
-        .entry.string.max_length = DAP_ROLE_ARG_MAX_SIZE,
+        .offset = offsetof(e528h_pair_args_t, first),
+        .entry.string.max_length = DAP_ARG_MAX_SIZE,
     },
     {
         .type = AT_SYNTAX_TYPE_STRING,
         .last = 1,
         .attribute = AT_SYNTAX_ATTR_MAX_LENGTH | AT_SYNTAX_ATTR_OPTIONAL,
-        .offset = offsetof(e528h_role_args_t, second),
-        .entry.string.max_length = DAP_ROLE_ARG_MAX_SIZE,
+        .offset = offsetof(e528h_pair_args_t, second),
+        .entry.string.max_length = DAP_ARG_MAX_SIZE,
     },
 };
 
 static const at_para_parse_syntax_t g_wifi_syntax[] = {
     {
         .type = AT_SYNTAX_TYPE_STRING,
+        .last = 0,
         .attribute = AT_SYNTAX_ATTR_MAX_LENGTH,
         .offset = offsetof(e528h_wifi_args_t, ssid_hex),
         .entry.string.max_length = 2U * E528H_WIFI_SSID_MAX,
     },
     {
         .type = AT_SYNTAX_TYPE_STRING,
-        .attribute = AT_SYNTAX_ATTR_MAX_LENGTH,
+        .last = 0,
+        .attribute = AT_SYNTAX_ATTR_MAX_LENGTH | AT_SYNTAX_ATTR_OPTIONAL,
         .offset = offsetof(e528h_wifi_args_t, key_hex),
         .entry.string.max_length = 2U * E528H_WIFI_KEY_MAX,
-    },
-    {
-        .type = AT_SYNTAX_TYPE_STRING,
-        .last = 0,
-        .attribute = AT_SYNTAX_ATTR_MAX_LENGTH,
-        .offset = offsetof(e528h_wifi_args_t, peer_ipv4),
-        .entry.string.max_length = E528H_WIFI_IPV4_MAX,
     },
     {
         .type = AT_SYNTAX_TYPE_STRING,
         .last = 1,
         .attribute = AT_SYNTAX_ATTR_MAX_LENGTH | AT_SYNTAX_ATTR_OPTIONAL,
         .offset = offsetof(e528h_wifi_args_t, save),
-        .entry.string.max_length = DAP_ROLE_ARG_MAX_SIZE,
+        .entry.string.max_length = DAP_ARG_MAX_SIZE,
     },
 };
 
@@ -745,7 +737,7 @@ static const at_cmd_entry_t g_dap_commands[] = {
     {
         .name = "E5PWR",
         .cmd_id = DAP_PWR_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
+        .syntax = g_pair_syntax,
         .set = power_set_command,
         .read = power_read_command,
     },
@@ -763,23 +755,28 @@ static const at_cmd_entry_t g_dap_commands[] = {
         .set = wireless_command,
     },
     {
-        .name = "E5ROLE",
-        .cmd_id = DAP_ROLE_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
-        .set = role_set_command,
-        .read = role_read_command,
+        .name = "E5STAT",
+        .cmd_id = DAP_STAT_AT_COMMAND_ID,
+        .read = stat_read_command,
+    },
+    {
+        .name = "E5MODE",
+        .cmd_id = DAP_MODE_AT_COMMAND_ID,
+        .syntax = g_pair_syntax,
+        .set = mode_set_command,
+        .read = mode_read_command,
     },
     {
         .name = "E5PEER",
         .cmd_id = DAP_PEER_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
+        .syntax = g_pair_syntax,
         .set = peer_set_command,
         .read = peer_read_command,
     },
     {
         .name = "E5BIN",
         .cmd_id = DAP_BIN_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
+        .syntax = g_pair_syntax,
         .cmd = bin_cmd_command,
         .set = bin_set_command,
         .read = bin_read_command,
@@ -788,14 +785,14 @@ static const at_cmd_entry_t g_dap_commands[] = {
         .name = "E5WIFI",
         .cmd_id = DAP_WIFI_AT_COMMAND_ID,
         .syntax = g_wifi_syntax,
-        .cmd = wifi_stop_command,
+        .cmd = wifi_clear_command,
         .set = wifi_set_command,
         .read = wifi_read_command,
     },
     {
         .name = "E5SCAN",
         .cmd_id = DAP_SCAN_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
+        .syntax = g_pair_syntax,
         .cmd = scan_cmd_command,
         .set = scan_set_command,
         .read = scan_read_command,
@@ -803,7 +800,7 @@ static const at_cmd_entry_t g_dap_commands[] = {
     {
         .name = "E5ID",
         .cmd_id = DAP_ID_AT_COMMAND_ID,
-        .syntax = g_role_syntax,
+        .syntax = g_pair_syntax,
         .cmd = id_cmd_command,
         .set = id_set_command,
     },
@@ -818,6 +815,6 @@ void e528h_dap_at_start(void)
 {
     if (uapi_at_cmd_table_register(g_dap_commands, sizeof(g_dap_commands) / sizeof(g_dap_commands[0]),
                                   sizeof(e528h_wifi_args_t)) == 0) {
-        osal_printk("E528H Near-DAP unified ready: SWDIO RX1, SWCLK IO12, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);
+        osal_printk("E528H Near-DAP ready: 4-mode symmetric SLE, BOOT=IO03, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);
     }
 }

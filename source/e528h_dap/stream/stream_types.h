@@ -21,6 +21,8 @@
 #define E528H_STREAM_FLAG_KEEP_CONNECTED (1U << 2U)
 #define E528H_STREAM_FLAG_SYNTHETIC (1U << 3U)
 #define E528H_STREAM_FLAG_SKIP_SWD_ERR (1U << 4U)
+#define E528H_STREAM_FLAG_AUTO_MAX_RATE (1U << 5U)
+#define E528H_STREAM_FLAG_ISOLATE_FAULT (1U << 6U)
 
 /* Per-variable flags */
 #define E528H_STREAM_VAR_FLAG_DP_REG (1U << 0U)
@@ -31,13 +33,17 @@
 #define E528H_STREAM_BATCH_FLAG_OVERRUN (1U << 2U)
 #define E528H_STREAM_BATCH_FLAG_SWD_ERR (1U << 3U)
 #define E528H_STREAM_BATCH_FLAG_RING_DROP (1U << 4U)
+#define E528H_STREAM_BATCH_FLAG_FAULT_ISOLATED (1U << 5U)
+#define E528H_STREAM_BATCH_FLAG_FAULT_MASK (1U << 6U)
+#define E528H_STREAM_FAULT_TRAILER_SIZE 10U
 
 #define E528H_STREAM_START_REQ_HDR_SIZE 24U
 #define E528H_STREAM_VAR_DESC_SIZE 8U
 #define E528H_STREAM_START_RSP_SIZE 32U
 #define E528H_STREAM_STATS_RSP_SIZE 64U
 #define E528H_STREAM_STATS_STG1_SIZE 24U
-#define E528H_STREAM_STATS_EXT_RSP_SIZE (E528H_STREAM_STATS_RSP_SIZE + E528H_STREAM_STATS_STG1_SIZE)
+#define E528H_STREAM_STATS_STG2_SIZE 32U
+#define E528H_STREAM_STATS_EXT_RSP_SIZE (E528H_STREAM_STATS_RSP_SIZE + E528H_STREAM_STATS_STG2_SIZE)
 #define E528H_STREAM_BATCH_HDR_SIZE 24U
 #define E528H_STREAM_MEM_OP_REQ_SIZE 12U
 #define E528H_STREAM_MEM_OP_RSP_SIZE 12U
@@ -155,6 +161,7 @@ typedef struct {
     uint8_t single_mem_shift;
     uint8_t bus_val_count;
     uint8_t run_count;
+    uint64_t faulted_var_mask;
     uint8_t var_bus_slot[E528H_STREAM_MAX_VARS];
     uint8_t var_bit_shift[E528H_STREAM_MAX_VARS];
     uint8_t bus_first_var[E528H_STREAM_MAX_VARS];
@@ -180,6 +187,7 @@ typedef struct {
     uint64_t last_ts_us;
     uint8_t last_err_var_idx;
     uint8_t last_err_ack;
+    uint64_t faulted_var_mask;
 } e528h_stream_stats_t;
 
 typedef enum {

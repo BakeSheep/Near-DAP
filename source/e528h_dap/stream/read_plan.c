@@ -37,7 +37,8 @@ void e528h_stream_compile_read_plan(e528h_stream_cfg_t *cfg)
         return;
     }
 
-    if (cfg->var_count == 1U && (cfg->vars[0].flags & E528H_STREAM_VAR_FLAG_DP_REG) == 0U) {
+    if (cfg->var_count == 1U && (cfg->vars[0].flags & E528H_STREAM_VAR_FLAG_DP_REG) == 0U &&
+        (cfg->faulted_var_mask & 1ULL) == 0ULL) {
         cfg->single_mem_fast = true;
         cfg->single_mem_addr = cfg->vars[0].addr;
         cfg->single_mem_size = cfg->vars[0].size;
@@ -57,6 +58,11 @@ void e528h_stream_compile_read_plan(e528h_stream_cfg_t *cfg)
     uint8_t fixed_cnt = 0U;
 
     for (uint8_t i = 0U; i < cfg->var_count; i++) {
+        if ((cfg->faulted_var_mask & (1ULL << i)) != 0ULL) {
+            cfg->var_bus_slot[i] = 0xFFU;
+            cfg->var_bit_shift[i] = 0U;
+            continue;
+        }
         const e528h_stream_var_t *v = &cfg->vars[i];
         bool is_dp = (v->flags & E528H_STREAM_VAR_FLAG_DP_REG) != 0U;
         if (is_sram_reorderable(v)) {
@@ -156,4 +162,44 @@ void e528h_stream_compile_read_plan(e528h_stream_cfg_t *cfg)
     }
 
     cfg->bus_val_count = bus_slot;
+}
+
+uint32_t e528h_stream_compute_auto_rate_hz(e528h_stream_sink_t sink, uint32_t uart_baudrate, uint8_t record_bytes,
+                                           uint8_t bus_val_count, bool single_mem_fast, uint32_t requested_cap_hz)
+{
+    uint32_t cap = (requested_cap_hz > 0U && requested_cap_hz < E528H_STREAM_MAX_RATE_HZ)
+                       ? requested_cap_hz
+                       : E528H_STREAM_MAX_RATE_HZ;
+    if (record_bytes == 0U) {
+        return cap;
+    }
+
+    /* Wire payload budget leaving headroom for framing, radio scheduling, and control traffic. */
+    uint32_t wire_bps = 168000U;
+    if (sink == E528H_STREAM_SINK_WIFI) {
+        wire_bps = 240000U;
+    } else if (sink == E528H_STREAM_SINK_UART && uart_baudrate > 0U && uart_baudrate < 2000000U) {
+        uint64_t scaled = ((uint64_t)168000U * (uint64_t)uart_baudrate) / 2000000ULL;
+        wire_bps = (scaled > 1000ULL) ? (uint32_t)scaled : 1000U;
+    }
+    uint32_t wire_hz = wire_bps / (uint32_t)record_bytes;
+    if (wire_hz < 1U) {
+        wire_hz = 1U;
+    }
+
+    /* WS63 SWD + CPU budget (~750 ms/s) reserving ~25% headroom for SLE/Wi-Fi/UART control. */
+    uint32_t swd_us = single_mem_fast ? 24U : (18U + 16U * (uint32_t)(bus_val_count > 0U ? bus_val_count : 1U));
+    uint32_t swd_hz = 750000U / swd_us;
+    if (swd_hz < 1U) {
+        swd_hz = 1U;
+    }
+
+    uint32_t effective = cap;
+    if (wire_hz < effective) {
+        effective = wire_hz;
+    }
+    if (swd_hz < effective) {
+        effective = swd_hz;
+    }
+    return (effective < 1U) ? 1U : effective;
 }

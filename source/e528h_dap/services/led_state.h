@@ -10,20 +10,21 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "core/session.h"
+#include "transport/sle_state.h"
 
 /* WS2812 pixel encoding is 24-bit GRB (bits 23..16 = G, 15..8 = R, 7..0 = B). */
 #define E528H_LED_COLOR_OFF        0x000000U
-#define E528H_LED_COLOR_READY      0x060000U /* Soft green: idle and ready. */
+#define E528H_LED_COLOR_READY      0x060000U /* Soft green: IDLE mode. */
 #define E528H_LED_COLOR_ERROR      0x001600U /* Red: Wi-Fi, SWD, or UART error. */
-#define E528H_LED_COLOR_SWD_UART   0x0A000CU /* Bright cyan: wired SWD active / streaming. */
-#define E528H_LED_COLOR_SWD_SLE    0x000010U /* Bright blue: SLE SWD active / streaming. */
-#define E528H_LED_COLOR_SWD_WIFI   0x050E00U /* Warm amber: Wi-Fi SWD active / streaming. */
-#define E528H_LED_COLOR_SLE_ADV    0x000006U /* Dim blue: SLE target advertising. */
-#define E528H_LED_COLOR_SLE_SCAN   0x00000AU /* Medium blue: SLE host scanning. */
+#define E528H_LED_COLOR_SWD_UART   0x0A000CU /* Bright cyan: WIRED mode / wired SWD active. */
+#define E528H_LED_COLOR_SWD_SLE    0x000010U /* Bright blue: SLE ready / SLE SWD active. */
+#define E528H_LED_COLOR_SWD_WIFI   0x050E00U /* Warm amber: Wi-Fi ready / Wi-Fi SWD active. */
+#define E528H_LED_COLOR_SLE_ADV    0x000006U /* Dim blue: SLE advertising / idle wait. */
+#define E528H_LED_COLOR_SLE_SCAN   0x00000AU /* Medium blue: SLE searching. */
 #define E528H_LED_COLOR_SLE_CONN   0x000010U /* Blue: SLE connecting / handshake. */
-#define E528H_LED_COLOR_WIFI_CONN  0x040B00U /* Amber: Wi-Fi joining / DHCP. */
+#define E528H_LED_COLOR_WIFI_CONN  0x040B00U /* Amber: Wi-Fi joining / DHCP / unconfigured wait. */
 #define E528H_LED_COLOR_BOOT       0x0E0E0EU /* Soft white: 300 ms boot alive pulse. */
-#define E528H_LED_COLOR_IDENTIFY   0x282828U /* Bright white: board identify locate. */
+#define E528H_LED_COLOR_IDENTIFY   0x282828U /* Bright white: board identify / BOOT button confirm. */
 
 typedef enum {
     E528H_LED_PAT_OFF = 0,
@@ -46,21 +47,17 @@ typedef struct {
     uint64_t boot_until_us;
     uint64_t identify_until_us;
     uint64_t error_until_us;
+    e528h_mode_t board_mode;
     e528h_stream_sink_t port_owner;
     e528h_stream_sink_t stream_sink;
     uint64_t activity_until_us[E528H_STREAM_SINK_WIFI + 1];
-    bool sle_stream_host_active;
+    bool sle_stream_rx_active;
     bool sle_link_ready;
-    bool sle_enabled;
-    bool sle_advertising;
-    bool sle_scanning;
     bool sle_connecting;
     bool sle_connected;
     bool wifi_ready;
     bool wifi_connecting;
     bool wifi_alert;
-    bool bin_active;
-    bool bin_wired_active;
 } e528h_led_inputs_t;
 
 typedef struct {

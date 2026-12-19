@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include "core/arbiter.h"
 #include "core/session.h"
+#include "transport/sle_state.h"
 #include "DAP_config.h"
 
 #define DAP_AT_MAX_PACKET_SIZE 64U
@@ -31,13 +32,13 @@
 #define E528H_FW_VERSION_MAJOR 0U
 #endif
 #ifndef E528H_FW_VERSION_MINOR
-#define E528H_FW_VERSION_MINOR 3U
+#define E528H_FW_VERSION_MINOR 4U
 #endif
 #ifndef E528H_FW_VERSION_PATCH
-#define E528H_FW_VERSION_PATCH 1U
+#define E528H_FW_VERSION_PATCH 0U
 #endif
 #ifndef E528H_FW_VERSION_STR
-#define E528H_FW_VERSION_STR "0.3.1"
+#define E528H_FW_VERSION_STR "0.4.0"
 #endif
 #ifndef E528H_FW_GIT_SHA
 #define E528H_FW_GIT_SHA "unknown"
@@ -54,11 +55,23 @@
 #define E528H_FEAT_STREAM_MEM_BATCH (1U << 8U)
 #define E528H_FEAT_SLE_RX_DMA (1U << 9U)
 #define E528H_FEAT_SLE_RX_DMA_ACTIVE (1U << 10U) /* runtime status only */
+#define E528H_FEAT_SESSION_PROFILE (1U << 11U)
+#define E528H_FEAT_STREAM_AUTO_RATE (1U << 12U)
+#define E528H_FEAT_WIFI_STATUS_FRAME (1U << 13U)
+#define E528H_FEAT_MODE_SELECT (1U << 14U)
+#define E528H_FEAT_SYMMETRIC_SLE (1U << 15U)
 #define E528H_FW_FEATURES \
     (E528H_FEAT_NRESET | E528H_FEAT_TIMESTAMP | E528H_FEAT_ATOMIC_CMD | \
      E528H_FEAT_STREAM_MEM_OP | E528H_FEAT_WIFI_SAVE_DISC | E528H_FEAT_BIN_SELF_RECOVERY | \
      E528H_FEAT_WIRED_SESSION_PAUSE | E528H_FEAT_HIGH_RATE_STOP_SAFE | E528H_FEAT_STREAM_MEM_BATCH | \
-     E528H_FEAT_SLE_RX_DMA)
+     E528H_FEAT_SLE_RX_DMA | E528H_FEAT_SESSION_PROFILE | E528H_FEAT_STREAM_AUTO_RATE | \
+     E528H_FEAT_WIFI_STATUS_FRAME | E528H_FEAT_MODE_SELECT | E528H_FEAT_SYMMETRIC_SLE)
+
+#define E528H_SESSION_PROFILE_DEFAULT 0U
+#define E528H_SESSION_PROFILE_FLASH 1U
+#define E528H_SESSION_PROFILE_DEBUG_RTT 2U
+#define E528H_SESSION_PROFILE_STREAM 3U
+#define E528H_SESSION_PROFILE_MAX E528H_SESSION_PROFILE_STREAM
 
 #define STREAM_SUBCMD_START 0x01U
 #define STREAM_SUBCMD_STOP 0x02U
@@ -75,12 +88,18 @@
 #define STREAM_STATUS_UNAVAILABLE 6U
 #define STREAM_STATUS_VALUE_MISMATCH 7U
 
-#define SLE_TAG_MASK 0xFFFF0000U
-#define SLE_TAG_STREAM_CTRL 0x53430000U /* "SC" */
-#define SLE_TAG_STREAM_DATA 0x53440000U /* "SD" */
-#define SLE_TAG_BINARY_DAP 0x80000000U
-#define SLE_TAG_NATIVE_DAP 0xC0000000U
-#define SLE_TAG_DAP_SEQUENCE_MASK 0x3FFFFFFFU
+/* Symmetric SLE air-frame tags: top nibble defines direction & message class. */
+#define SLE_TAG_KIND_MASK       0xF0000000U
+#define SLE_TAG_DAP_REQ         0x10000000U
+#define SLE_TAG_DAP_RSP         0x20000000U
+#define SLE_TAG_STREAM_CTRL_REQ 0x30000000U
+#define SLE_TAG_STREAM_CTRL_RSP 0x40000000U
+#define SLE_TAG_STREAM_DATA     0x50000000U
+#define SLE_TAG_LINK_CTRL       0x60000000U
+
+#define SLE_TAG_FLAG_NATIVE_DAP 0x08000000U
+#define SLE_TAG_SEQ_MASK        0x00FFFFFFU
+#define SLE_LINK_CTRL_READY     0x00000001U
 
 #define E528H_WIFI_SSID_MAX 32U
 #define E528H_WIFI_KEY_MAX 64U
@@ -111,27 +130,14 @@ typedef struct {
     uint32_t age_ms;
 } e528h_scan_entry_t;
 
-typedef enum {
-    E528H_BOOT_AUTO = 0,
-    E528H_BOOT_HOST = 1,
-    E528H_BOOT_TARGET = 2,
-} e528h_boot_mode_t;
-
-typedef enum {
-    E528H_ROLE_TARGET = 0,
-    E528H_ROLE_HOST = 1,
-} e528h_active_role_t;
-
 typedef struct {
-    e528h_boot_mode_t saved_mode;
-    e528h_boot_mode_t runtime_mode;
-    e528h_active_role_t active_role;
+    e528h_sle_link_side_t link_side;
     bool sle_enabled;
     bool advertising;
     bool scanning;
     bool connecting;
     bool connected;
-    bool host_ready;
+    bool link_ready;
     bool peer_pinned;
     uint8_t tx_phy;
     uint8_t mcs;
@@ -149,12 +155,16 @@ uint16_t e528h_dap_execute_capped(uint8_t *packet, size_t size, uint8_t response
                                  size_t max_rsp_capacity, e528h_dap_session_t session, bool native);
 void e528h_dap_abort_transfer(e528h_dap_session_t session);
 void e528h_dap_release_session(e528h_dap_session_t session);
+void e528h_dap_release_all(void);
 bool e528h_dap_session_is_current(e528h_dap_session_t session);
 e528h_stream_sink_t e528h_dap_port_owner(void);
 void e528h_dap_get_arbiter_snapshot(e528h_arbiter_snapshot_t *snap_out);
 bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session);
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted);
 void e528h_dap_abort_stream_start(e528h_dap_session_t session);
+
+void e528h_dap_gpio_init_boot_button(void);
+bool e528h_dap_gpio_read_boot_button(void);
 
 bool e528h_dap_led_init(void);
 void e528h_dap_led_poll(void);
@@ -168,11 +178,24 @@ void e528h_dap_led_identify(uint32_t duration_ms);
 
 void e528h_dap_reboot_now(void);
 
+e528h_mode_t e528h_dap_mode(void);
+bool e528h_dap_apply_mode(e528h_mode_t mode, bool persist);
+/* Hold a reservation across configuration writes and radio changes. */
+bool e528h_dap_begin_mode_change(void);
+void e528h_dap_end_mode_change(void);
+bool e528h_dap_apply_reserved_mode(e528h_mode_t mode, bool persist);
+bool e528h_dap_mode_changing(void);
+bool e528h_dap_stream_busy(void);
+bool e528h_dap_bin_mode_busy(void);
+void e528h_dap_enter_idle_from_button(void);
+
 void e528h_dap_wifi_start(void);
-bool e528h_dap_wifi_configure(const char *ssid, const char *key, const char *peer_ipv4, bool persist);
-void e528h_dap_wifi_stop(void);
+void e528h_dap_wifi_set_enabled(bool enable);
+bool e528h_dap_wifi_configure(const char *ssid, const char *key, bool persist);
+bool e528h_dap_wifi_clear_saved(void);
 void e528h_dap_wifi_report(void);
-void e528h_dap_wifi_get_summary(uint8_t *state_out, int8_t *rssi_out);
+void e528h_dap_wifi_get_snapshot(uint8_t *state_out, int8_t *rssi_out, bool *saved_out, uint8_t ip_out[4],
+                                 char *ssid_out, size_t ssid_cap);
 bool e528h_dap_wifi_ready(void);
 e528h_wifi_led_state_t e528h_dap_wifi_led_state(void);
 uint64_t e528h_dap_wifi_last_rx_us(void);
@@ -184,16 +207,15 @@ bool e528h_dap_wifi_send_stream_batch(uint32_t generation, uint8_t *const *paylo
 void e528h_dap_sle_start(void);
 bool e528h_dap_sle_enable_step(void);
 void e528h_dap_sle_watchdog_poll(void);
-void e528h_dap_sle_set_wired_busy(bool busy);
-void e528h_dap_sle_set_wired_dap_busy(bool busy);
-void e528h_dap_sle_set_wired_session_busy(bool busy);
-void e528h_dap_sle_set_wifi_busy(bool busy);
+bool e528h_dap_sle_set_enabled(bool enable);
+bool e528h_dap_sle_load_nv_config(e528h_nv_config_t *cfg_out);
+bool e528h_dap_sle_save_nv_mode(e528h_mode_t mode);
 bool e528h_dap_sle_link_ready(void);
-bool e528h_dap_sle_target_session_is_current(uint32_t generation);
+bool e528h_dap_sle_peer_session_is_current(uint32_t generation);
 uint64_t e528h_dap_sle_last_rx_us(void);
 uint16_t e528h_dap_sle_exchange(const uint8_t *packet, size_t size, uint8_t response[DAP_PACKET_SIZE]);
 void e528h_dap_sle_set_async_mode(bool enable);
-void e528h_dap_sle_restart_host_link(void);
+void e528h_dap_sle_restart_link(void);
 uint32_t e528h_dap_sle_link_generation(void);
 uint16_t e528h_dap_sle_stream_limit(uint32_t generation);
 bool e528h_dap_sle_send_async(uint32_t seq, const uint8_t *packet, size_t size);
@@ -207,10 +229,10 @@ void e528h_dap_sle_set_stream_interval_boost_for(bool active, uint32_t link_gen,
 void e528h_dap_sle_ensure_param_settled(bool force_restore_now);
 bool e528h_dap_sle_set_rate_policy(uint8_t mode, uint8_t fixed_tier);
 bool e528h_dap_sle_set_flash_freeze(bool frozen);
+void e528h_dap_sle_set_session_profile(uint8_t profile, bool rx_dma_active);
 void e528h_dap_sle_set_active_stream_sid(uint16_t sid, uint32_t link_gen);
 void e528h_dap_sle_on_stream_stop_confirmed(uint32_t link_gen);
 void e528h_dap_sle_ensure_rate_recovered(void);
-bool e528h_dap_sle_set_mode(e528h_boot_mode_t mode, bool persist);
 bool e528h_dap_sle_set_peer(const uint8_t *addr, bool persist);
 bool e528h_dap_sle_unpair_all(void);
 void e528h_dap_sle_get_status(e528h_sle_status_t *status);
@@ -222,6 +244,7 @@ typedef void (*e528h_at_job_fn_t)(void);
 void e528h_dap_bin_start(void);
 bool e528h_dap_bin_submit_at_job(e528h_at_job_fn_t fn);
 bool e528h_dap_bin_schedule_enter(uint32_t baudrate);
+void e528h_dap_bin_force_exit(void);
 bool e528h_dap_bin_is_active(void);
 bool e528h_dap_bin_wired_active(void);
 bool e528h_dap_bin_wired_session_is_current(uint32_t generation);
@@ -235,6 +258,7 @@ bool e528h_dap_bin_stream_tx_idle(void);
 bool e528h_dap_bin_stream_available(void);
 bool e528h_dap_bin_rx_pending(void);
 void e528h_dap_bin_sle_disconnected(void);
+uint16_t e528h_dap_build_live_status(uint8_t *out);
 
 void e528h_dap_stream_start_tasks(void);
 uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
@@ -242,6 +266,7 @@ uint16_t e528h_dap_stream_handle_ctrl(const uint8_t *req, uint16_t req_len,
 void e528h_dap_stream_request_stop(e528h_dap_session_t session);
 void e528h_dap_stream_request_graceful_stop(e528h_dap_session_t session);
 bool e528h_dap_stream_force_stop(e528h_dap_session_t session);
+void e528h_dap_stream_force_stop_all(void);
 bool e528h_dap_stream_is_ready(void);
 bool e528h_dap_stream_session_active(e528h_dap_session_t session);
 e528h_stream_sink_t e528h_dap_stream_running_sink(void);

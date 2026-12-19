@@ -18,6 +18,7 @@
 #include "platform_core.h"
 #include "tcxo.h"
 #include "timer.h"
+#include "stream/read_plan.h"
 #include "stream/swd_wait.h"
 
 _Static_assert(E528H_BOARD_TIMER_SAMPLER_INDEX == 2U, "Stream sampler must own TIMER_2");
@@ -921,7 +922,8 @@ STREAM_HOT_FUNC static void append_sample_to_batch(uint8_t *dst, const e528h_str
         p += 4U;
     }
     for (uint8_t i = 0U; i < cfg->var_count; i++) {
-        uint32_t v = vals[cfg->var_bus_slot[i]] >> cfg->var_bit_shift[i];
+        uint8_t slot = cfg->var_bus_slot[i];
+        uint32_t v = (slot == 0xFFU) ? 0U : (vals[slot] >> cfg->var_bit_shift[i]);
         uint8_t sz = cfg->vars[i].size;
         if (sz == 4U) {
             e528h_stream_wr_u32_le(p, v);
@@ -1001,6 +1003,43 @@ STREAM_HOT_FUNC static bool record_sample(stream_batch_state_t *bs, const e528h_
     return false;
 }
 
+/* Synthetic stress streams do not perform an SWD transaction, so a short
+ * SLE-stack scheduling stall can be caught up without losing the requested
+ * sample cadence. Real SWD streams keep the overrun counter as an honest
+ * signal that the target read itself could not keep up. */
+STREAM_HOT_FUNC static uint32_t catch_up_synthetic_ticks(stream_batch_state_t *bs, const e528h_stream_cfg_t *cfg,
+                                                        uint32_t pending, uint32_t *synth_seq,
+                                                        uint64_t *last_sample_ts)
+{
+    if (bs == NULL || cfg == NULL || synth_seq == NULL || last_sample_ts == NULL ||
+        (cfg->flags & E528H_STREAM_FLAG_SYNTHETIC) == 0U || cfg->transport.sink != E528H_STREAM_SINK_SLE ||
+        pending <= 1U) {
+        return 0U;
+    }
+    uint32_t missed = pending - 1U;
+    if (missed > 8U) {
+        missed = 8U;
+    }
+    uint64_t period_us = cfg->sample_rate_hz > 0U ? (1000000ULL / cfg->sample_rate_hz) : 0ULL;
+    if (period_us == 0ULL) {
+        return 0U;
+    }
+    uint64_t ts = *last_sample_ts;
+    if (ts == 0ULL) {
+        ts = uapi_tcxo_get_us() - (uint64_t)missed * period_us;
+    }
+    for (uint32_t n = 0U; n < missed; n++) {
+        ts += period_us;
+        for (uint8_t i = 0U; i < cfg->var_count; i++) {
+            g_sample_vals[i] = *synth_seq + ((uint32_t)i << 24U);
+        }
+        (void)record_sample(bs, cfg, ts, 1U, g_sample_vals);
+        (*synth_seq)++;
+    }
+    *last_sample_ts = ts;
+    return missed;
+}
+
 static bool stream_keepalive_expired(uint64_t now)
 {
     uint64_t ka_us = g_stream_rt.cfg.keepalive_us;
@@ -1020,6 +1059,84 @@ static bool stream_keepalive_expired(uint64_t now)
         transport_rx = e528h_dap_sle_last_rx_us();
     }
     return e528h_stream_keepalive_is_expired(now, ka_us, latest, transport_rx);
+}
+
+static bool probe_stream_var_swd(const e528h_stream_cfg_t *cfg, const e528h_stream_var_t *v, uint8_t *ack_out)
+{
+    uint8_t ack = DAP_TRANSFER_OK;
+    if ((v->flags & E528H_STREAM_VAR_FLAG_DP_REG) != 0U) {
+        uint32_t raw = 0U;
+        ack = swd_xfer_retry((v->addr & 0x0CU) | DAP_TRANSFER_RnW, &raw, true);
+        if (ack_out != NULL) {
+            *ack_out = ack;
+        }
+        return ack == DAP_TRANSFER_OK;
+    }
+    uint32_t csw = (cfg->csw_base & ~0x3FU) | E528H_AP_CSW_ADDRINC_OFF | e528h_stream_csw_size_code(v->size);
+    uint32_t addr = v->addr;
+    uint32_t raw = 0U;
+    ack = swd_xfer_retry(SWD_REQ_AP_CSW_WR, &csw, true);
+    if (ack == DAP_TRANSFER_OK) {
+        g_swd_last_csw = csw;
+        ack = swd_xfer_retry(SWD_REQ_AP_TAR_WR, &addr, true);
+    }
+    if (ack == DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_AP_DRW_RD, NULL, true);
+    }
+    if (ack == DAP_TRANSFER_OK) {
+        ack = swd_xfer_retry(SWD_REQ_DP_RDBUFF_RD, &raw, true);
+    }
+    if (ack == DAP_TRANSFER_OK && !swd_check_stickyerr(&ack)) {
+        swd_handle_error_cleanup();
+        if (ack_out != NULL) {
+            *ack_out = ack;
+        }
+        return false;
+    }
+    if (ack != DAP_TRANSFER_OK) {
+        swd_handle_error_cleanup();
+        if (ack_out != NULL) {
+            *ack_out = ack;
+        }
+        return false;
+    }
+    if (ack_out != NULL) {
+        *ack_out = DAP_TRANSFER_OK;
+    }
+    return true;
+}
+
+static bool isolate_faulted_stream_vars(e528h_stream_cfg_t *cfg)
+{
+    if (cfg == NULL || cfg->single_mem_fast || cfg->var_count <= 1U) {
+        return false;
+    }
+    uint64_t new_mask = cfg->faulted_var_mask;
+    uint8_t healthy = 0U;
+    for (uint8_t i = 0U; i < cfg->var_count; i++) {
+        if ((new_mask & (1ULL << i)) != 0ULL) {
+            continue;
+        }
+        uint8_t ack = DAP_TRANSFER_OK;
+        if (!probe_stream_var_swd(cfg, &cfg->vars[i], &ack)) {
+            if (ack == DAP_TRANSFER_FAULT) {
+                new_mask |= (1ULL << i);
+            } else {
+                return false;
+            }
+        } else {
+            healthy++;
+        }
+    }
+    if (new_mask == cfg->faulted_var_mask || healthy == 0U) {
+        return false;
+    }
+    cfg->faulted_var_mask = new_mask;
+    e528h_stream_compile_read_plan(cfg);
+    unsigned int irq = osal_irq_lock();
+    g_stream_rt.stats.faulted_var_mask = new_mask;
+    osal_irq_restore(irq);
+    return true;
 }
 
 static void note_swd_flush_error(uint8_t ack)
@@ -1201,6 +1318,9 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
             }
 
         have_tick:
+            ;
+            uint32_t caught_up = catch_up_synthetic_ticks(&bs, cfg, pending, &synth_seq, &last_t0_us);
+            pending -= caught_up;
             if (pending > 1U) {
                 g_stream_rt.stats.samples_dropped_overrun += (pending - 1U);
                 bs.batch_flags |= E528H_STREAM_BATCH_FLAG_OVERRUN;
@@ -1274,6 +1394,12 @@ STREAM_HOT_FUNC int e528h_stream_sampler_task(void *arg)
                 g_stream_rt.stats.last_err_var_idx = err_var_idx;
                 g_stream_rt.stats.last_err_ack = err_ack;
                 bs.batch_flags |= E528H_STREAM_BATCH_FLAG_SWD_ERR;
+                if ((cfg->flags & E528H_STREAM_FLAG_ISOLATE_FAULT) != 0U && err_ack == DAP_TRANSFER_FAULT &&
+                    !cfg->single_mem_fast && isolate_faulted_stream_vars(&g_stream_rt.cfg)) {
+                    bs.batch_flags |= E528H_STREAM_BATCH_FLAG_FAULT_ISOLATED;
+                    consec_swd_err = 0U;
+                    continue;
+                }
                 if (consec_swd_err < UINT32_MAX) {
                     consec_swd_err++;
                 }

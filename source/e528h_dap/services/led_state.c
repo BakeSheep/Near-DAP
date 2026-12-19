@@ -120,30 +120,30 @@ e528h_led_target_t e528h_led_eval(const e528h_led_inputs_t *in)
         return out;
     }
 
-    bool streaming = e528h_dap_sink_is_valid(in->stream_sink) || in->sle_stream_host_active;
+    bool streaming = e528h_dap_sink_is_valid(in->stream_sink) || in->sle_stream_rx_active;
 
-    /* 1. Identify locate: fast white pulse when idle, steady white while streaming to avoid IRQ-off jitter. */
+    /* 1. Identify locate or BOOT button confirmation: fast white pulse (solid while streaming). */
     if (in->identify_until_us != 0ULL && in->now_us < in->identify_until_us) {
         out.base_color = E528H_LED_COLOR_IDENTIFY;
         out.pattern = streaming ? E528H_LED_PAT_SOLID : E528H_LED_PAT_IDENTIFY;
         return out;
     }
 
-    /* 2. Power-up alive pulse (300 ms). */
-    if (in->now_us < in->boot_until_us) {
+    /* 2. Startup alive pulse during first 300 ms unless an alert is already active. */
+    if (in->now_us < in->boot_until_us && !in->wifi_alert) {
         out.base_color = E528H_LED_COLOR_BOOT;
         out.pattern = E528H_LED_PAT_BOOT;
         return out;
     }
 
-    /* 3. Error / alert: steady red (overrides ready/idle and active SWD; zero IRQ-off writes once lit). */
+    /* 3. Error / alert: steady red (zero IRQ-off jitter once lit). */
     if (in->wifi_alert || (in->error_until_us != 0ULL && in->now_us < in->error_until_us)) {
         out.base_color = E528H_LED_COLOR_ERROR;
         out.pattern = E528H_LED_PAT_SOLID;
         return out;
     }
 
-    /* 4. Active SWD access or autonomous streaming: steady bright mode color (cyan / blue / amber). */
+    /* 4. Active SWD access or autonomous streaming: steady transport hue. */
     e528h_stream_sink_t active_sink = pick_active_swd_sink(in);
     if (e528h_dap_sink_is_valid(active_sink)) {
         out.base_color = g_swd_mode_colors[active_sink];
@@ -151,45 +151,42 @@ e528h_led_target_t e528h_led_eval(const e528h_led_inputs_t *in)
         return out;
     }
 
-    /* 5. Idle and ready: any ready transport or held SWD owner shows steady soft green (zero IRQ-off writes). */
-    if (in->sle_link_ready || in->wifi_ready || in->bin_wired_active || e528h_dap_sink_is_valid(in->port_owner)) {
-        out.base_color = E528H_LED_COLOR_READY;
-        out.pattern = E528H_LED_PAT_SOLID;
-        return out;
-    }
-
-    /* 6. Wireless connecting / pairing transitional states (only when no transport is ready yet). */
-    if (in->wifi_connecting) {
-        out.base_color = E528H_LED_COLOR_WIFI_CONN;
-        out.pattern = E528H_LED_PAT_WAIT_SCAN;
-        return out;
-    }
-    if (in->sle_enabled && !in->sle_link_ready) {
-        if (in->sle_connecting || in->sle_connected) {
-            out.base_color = E528H_LED_COLOR_SLE_CONN;
-            out.pattern = E528H_LED_PAT_DOUBLE;
+    /* 5. Authoritative 4-mode steady / transitional indication. */
+    switch (in->board_mode) {
+        case E528H_MODE_WIRED:
+            out.base_color = E528H_LED_COLOR_SWD_UART;
+            out.pattern = E528H_LED_PAT_SOLID;
             return out;
-        }
-        if (in->sle_scanning) {
-            out.base_color = E528H_LED_COLOR_SLE_SCAN;
-            out.pattern = E528H_LED_PAT_WAIT_SCAN;
+        case E528H_MODE_SLE:
+            if (in->sle_link_ready) {
+                out.base_color = E528H_LED_COLOR_SWD_SLE;
+                out.pattern = E528H_LED_PAT_SOLID;
+            } else if (in->sle_connecting || in->sle_connected) {
+                out.base_color = E528H_LED_COLOR_SLE_CONN;
+                out.pattern = E528H_LED_PAT_DOUBLE;
+            } else {
+                out.base_color = E528H_LED_COLOR_SLE_SCAN;
+                out.pattern = E528H_LED_PAT_WAIT_SCAN;
+            }
             return out;
-        }
-        if (in->sle_advertising) {
-            out.base_color = E528H_LED_COLOR_SLE_ADV;
-            out.pattern = E528H_LED_PAT_WAIT_ADV;
+        case E528H_MODE_WIFI:
+            if (in->wifi_ready) {
+                out.base_color = E528H_LED_COLOR_SWD_WIFI;
+                out.pattern = E528H_LED_PAT_SOLID;
+            } else if (in->wifi_connecting) {
+                out.base_color = E528H_LED_COLOR_WIFI_CONN;
+                out.pattern = E528H_LED_PAT_WAIT_SCAN;
+            } else {
+                out.base_color = E528H_LED_COLOR_WIFI_CONN;
+                out.pattern = E528H_LED_PAT_WAIT_ADV;
+            }
             return out;
-        }
+        case E528H_MODE_IDLE:
+        default:
+            out.base_color = E528H_LED_COLOR_READY;
+            out.pattern = E528H_LED_PAT_SOLID;
+            return out;
     }
-
-    /* 7. Binary UART fallback ready when wireless radios are idle/disabled. */
-    if (in->bin_active) {
-        out.base_color = E528H_LED_COLOR_READY;
-        out.pattern = E528H_LED_PAT_SOLID;
-        return out;
-    }
-
-    return out;
 }
 
 bool e528h_led_render_step(e528h_led_renderer_t *renderer, uint64_t now_us, e528h_led_target_t target,
@@ -213,7 +210,6 @@ bool e528h_led_render_step(e528h_led_renderer_t *renderer, uint64_t now_us, e528
         return *color_out != renderer->shown;
     }
 
-    /* Snap immediately for steady states so SWD/stream/ready/error perform at most 1 pixel write. */
     if (target.pattern == E528H_LED_PAT_SOLID) {
         renderer->cur_g = ((target.base_color >> 16U) & 0xFFU) << LED_FP_SHIFT;
         renderer->cur_r = ((target.base_color >> 8U) & 0xFFU) << LED_FP_SHIFT;
@@ -296,10 +292,8 @@ e528h_led_dap_result_t e528h_led_classify_dap_response(uint8_t command, const ui
         return E528H_LED_DAP_OK;
     }
     if (ack == LED_DAP_TRANSFER_FAULT) {
-        /* Single sticky FAULT can occur during normal debugger probing; avoid false red alerts. */
         return E528H_LED_DAP_IGNORE;
     }
-    /* WAIT timeout (0x02) or invalid/NO_ACK (e.g. 0x07) indicates an actual SWD link/target error. */
     if (ack == LED_DAP_TRANSFER_WAIT || ack != 0U) {
         return E528H_LED_DAP_ERROR;
     }

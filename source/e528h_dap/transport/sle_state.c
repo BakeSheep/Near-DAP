@@ -7,57 +7,219 @@
 #include "transport/sle_state.h"
 #include <string.h>
 
-bool e528h_sle_pause_is_paused(const e528h_sle_pause_state_t *st, bool is_target)
+_Static_assert(sizeof(e528h_nv_config_t) == 16U, "e528h_nv_config_t must remain 16 bytes");
+
+bool e528h_nv_config_valid(const e528h_nv_config_t *cfg)
 {
-    if (st == NULL) {
+    return cfg != NULL && cfg->magic == E528H_NV_MAGIC && cfg->version == E528H_NV_VERSION &&
+           e528h_mode_is_valid(cfg->mode) && cfg->peer_pinned <= 1U;
+}
+
+static e528h_mode_t migrate_v1_mode(uint8_t v1_boot_mode, uint8_t v1_mode)
+{
+    /* v1: boot_mode {0=AUTO,1=HOST,2=TARGET}; mode {0=DEFAULT,1=WIRED,2=HOST,3=TARGET,4=WIFI}. */
+    if (v1_mode == 1U) {
+        return E528H_MODE_WIRED;
+    }
+    if (v1_mode == 2U || v1_mode == 3U) {
+        return E528H_MODE_SLE;
+    }
+    if (v1_mode == 4U) {
+        return E528H_MODE_WIFI;
+    }
+    if (v1_mode == 0U && (v1_boot_mode == 1U || v1_boot_mode == 2U)) {
+        return E528H_MODE_SLE;
+    }
+    return E528H_MODE_IDLE;
+}
+
+bool e528h_nv_config_load(const uint8_t raw[16], e528h_nv_config_t *out, bool *migrated_out)
+{
+    if (migrated_out != NULL) {
+        *migrated_out = false;
+    }
+    if (out == NULL) {
         return false;
     }
-    if ((st->pause_mask & E528H_SLE_PAUSE_WIRED_STREAM) != 0U) {
+    (void)memset(out, 0, sizeof(*out));
+    out->magic = E528H_NV_MAGIC;
+    out->version = E528H_NV_VERSION;
+    out->mode = (uint8_t)E528H_MODE_IDLE;
+
+    if (raw == NULL) {
+        return false;
+    }
+    uint32_t magic = 0U;
+    (void)memcpy(&magic, raw, sizeof(magic));
+    if (magic != E528H_NV_MAGIC) {
+        return false;
+    }
+    uint8_t version = raw[4];
+    if (version == E528H_NV_VERSION) {
+        e528h_nv_config_t parsed;
+        (void)memcpy(&parsed, raw, sizeof(parsed));
+        if (!e528h_nv_config_valid(&parsed)) {
+            return false;
+        }
+        *out = parsed;
         return true;
     }
-    return is_target &&
-           (st->pause_mask & (E528H_SLE_PAUSE_WIFI_TARGET | E528H_SLE_PAUSE_WIRED_DAP |
-                              E528H_SLE_PAUSE_WIRED_SESSION)) != 0U;
-}
-
-bool e528h_sle_pause_requires_disconnect(const e528h_sle_pause_state_t *st, bool is_target)
-{
-    return st != NULL && is_target && st->disconnect_mask != 0U;
-}
-
-e528h_sle_pause_action_t e528h_sle_pause_update(e528h_sle_pause_state_t *st, bool is_target, uint8_t flag,
-                                                bool busy, bool disconnect_on_pause)
-{
-    if (st == NULL || flag == 0U) {
-        return E528H_SLE_PAUSE_ACT_NONE;
-    }
-    bool prev_paused = e528h_sle_pause_is_paused(st, is_target);
-    bool prev_disc = e528h_sle_pause_requires_disconnect(st, is_target);
-
-    if (busy) {
-        st->pause_mask |= flag;
-        if (disconnect_on_pause) {
-            st->disconnect_mask |= flag;
+    if (version == E528H_NV_VERSION_V1) {
+        uint8_t v1_boot = raw[5];
+        uint8_t v1_pinned = raw[6];
+        uint8_t v1_mode = raw[7];
+        if (v1_boot > 2U || v1_pinned > 1U || v1_mode > 4U) {
+            return false;
         }
-    } else {
-        st->pause_mask &= (uint8_t)(~flag);
-        st->disconnect_mask &= (uint8_t)(~flag);
+        out->mode = (uint8_t)migrate_v1_mode(v1_boot, v1_mode);
+        out->peer_pinned = v1_pinned;
+        if (v1_pinned != 0U) {
+            (void)memcpy(out->peer_addr, raw + 8U, E528H_SLE_ADDR_LEN);
+        }
+        if (migrated_out != NULL) {
+            *migrated_out = true;
+        }
+        return true;
     }
+    return false;
+}
 
-    bool now_paused = e528h_sle_pause_is_paused(st, is_target);
-    bool now_disc = e528h_sle_pause_requires_disconnect(st, is_target);
+void e528h_nv_config_update(e528h_nv_config_t *cfg, e528h_mode_t mode, const uint8_t *peer, bool update_peer)
+{
+    if (cfg == NULL) {
+        return;
+    }
+    cfg->magic = E528H_NV_MAGIC;
+    cfg->version = E528H_NV_VERSION;
+    cfg->mode = e528h_mode_is_valid((uint8_t)mode) ? (uint8_t)mode : (uint8_t)E528H_MODE_IDLE;
+    cfg->reserved = 0U;
+    cfg->pad[0] = 0U;
+    cfg->pad[1] = 0U;
+    if (update_peer) {
+        cfg->peer_pinned = (peer != NULL) ? 1U : 0U;
+        if (peer != NULL) {
+            (void)memcpy(cfg->peer_addr, peer, sizeof(cfg->peer_addr));
+        } else {
+            (void)memset(cfg->peer_addr, 0, sizeof(cfg->peer_addr));
+        }
+    }
+}
 
-    /* Trigger TARGET disconnect when a disconnect-requiring pause stacks onto an existing non-disconnecting pause (FW-H16). */
-    if (now_disc && !prev_disc) {
-        return E528H_SLE_PAUSE_ACT_DISCONNECT_TARGET;
+int e528h_sle_mac_compare(const uint8_t a[E528H_SLE_ADDR_LEN], const uint8_t b[E528H_SLE_ADDR_LEN])
+{
+    if (a == NULL || b == NULL) {
+        return 0;
     }
-    if (now_paused && !prev_paused) {
-        return E528H_SLE_PAUSE_ACT_STOP_IDLE_RADIO;
+    return memcmp(a, b, E528H_SLE_ADDR_LEN);
+}
+
+bool e528h_sle_should_initiate(const uint8_t local_addr[E528H_SLE_ADDR_LEN],
+                               const uint8_t remote_addr[E528H_SLE_ADDR_LEN])
+{
+    return e528h_sle_mac_compare(local_addr, remote_addr) > 0;
+}
+
+bool e528h_sle_peer_compatible(const uint8_t local_addr[E528H_SLE_ADDR_LEN], bool local_pinned,
+                               const uint8_t local_pinned_addr[E528H_SLE_ADDR_LEN],
+                               const uint8_t remote_addr[E528H_SLE_ADDR_LEN], bool remote_pinned,
+                               const uint8_t remote_pinned_addr[E528H_SLE_ADDR_LEN])
+{
+    if (local_addr == NULL || remote_addr == NULL) {
+        return false;
     }
-    if (!now_paused && prev_paused) {
-        return E528H_SLE_PAUSE_ACT_RESUME_RADIO;
+    if (memcmp(local_addr, remote_addr, E528H_SLE_ADDR_LEN) == 0) {
+        return false;
     }
-    return E528H_SLE_PAUSE_ACT_NONE;
+    if (local_pinned) {
+        if (local_pinned_addr == NULL || memcmp(remote_addr, local_pinned_addr, E528H_SLE_ADDR_LEN) != 0) {
+            return false;
+        }
+    }
+    if (remote_pinned) {
+        if (remote_pinned_addr == NULL || memcmp(local_addr, remote_pinned_addr, E528H_SLE_ADDR_LEN) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static uint32_t mac_hash32(const uint8_t addr[E528H_SLE_ADDR_LEN])
+{
+    uint32_t h = 2166136261U;
+    if (addr == NULL) {
+        return h;
+    }
+    for (size_t i = 0U; i < E528H_SLE_ADDR_LEN; i++) {
+        h ^= addr[i];
+        h *= 16777619U;
+    }
+    return h;
+}
+
+void e528h_sle_rendezvous_init(e528h_sle_rendezvous_t *rv, const uint8_t local_addr[E528H_SLE_ADDR_LEN])
+{
+    if (rv == NULL) {
+        return;
+    }
+    uint32_t h = mac_hash32(local_addr);
+    rv->phase = E528H_SLE_PHASE_STOPPED;
+    rv->phase_until_us = 0ULL;
+    rv->adv_window_ms = 450U + (h % 350U);
+    rv->scan_window_ms = 280U + ((h >> 8U) % 160U);
+    rv->start_with_scan = ((h >> 16U) & 1U) != 0U;
+    rv->yield_adv_active = false;
+}
+
+void e528h_sle_rendezvous_reset(e528h_sle_rendezvous_t *rv)
+{
+    if (rv == NULL) {
+        return;
+    }
+    rv->phase = E528H_SLE_PHASE_STOPPED;
+    rv->phase_until_us = 0ULL;
+    rv->yield_adv_active = false;
+}
+
+e528h_sle_rendezvous_phase_t e528h_sle_rendezvous_poll(e528h_sle_rendezvous_t *rv,
+                                                       const uint8_t local_addr[E528H_SLE_ADDR_LEN],
+                                                       bool peer_pinned,
+                                                       const uint8_t pinned_addr[E528H_SLE_ADDR_LEN],
+                                                       uint64_t now_us)
+{
+    if (rv == NULL) {
+        return E528H_SLE_PHASE_STOPPED;
+    }
+    if (peer_pinned && local_addr != NULL && pinned_addr != NULL) {
+        rv->yield_adv_active = false;
+        rv->phase_until_us = 0ULL;
+        rv->phase = e528h_sle_should_initiate(local_addr, pinned_addr) ? E528H_SLE_PHASE_SCAN : E528H_SLE_PHASE_ADV;
+        return rv->phase;
+    }
+    if (rv->phase == E528H_SLE_PHASE_STOPPED) {
+        rv->yield_adv_active = false;
+        rv->phase = rv->start_with_scan ? E528H_SLE_PHASE_SCAN : E528H_SLE_PHASE_ADV;
+        uint32_t win_ms = (rv->phase == E528H_SLE_PHASE_SCAN) ? rv->scan_window_ms : rv->adv_window_ms;
+        rv->phase_until_us = now_us + (uint64_t)win_ms * 1000ULL;
+        return rv->phase;
+    }
+    if (rv->phase_until_us != 0ULL && now_us >= rv->phase_until_us) {
+        rv->yield_adv_active = false;
+        rv->phase = (rv->phase == E528H_SLE_PHASE_ADV) ? E528H_SLE_PHASE_SCAN : E528H_SLE_PHASE_ADV;
+        uint32_t win_ms = (rv->phase == E528H_SLE_PHASE_SCAN) ? rv->scan_window_ms : rv->adv_window_ms;
+        rv->phase_until_us = now_us + (uint64_t)win_ms * 1000ULL;
+    }
+    return rv->phase;
+}
+
+void e528h_sle_rendezvous_yield_to_initiator(e528h_sle_rendezvous_t *rv, uint64_t now_us, uint32_t adv_ms)
+{
+    if (rv == NULL) {
+        return;
+    }
+    uint32_t win = (adv_ms >= 200U) ? adv_ms : E528H_SLE_YIELD_ADV_MS;
+    rv->phase = E528H_SLE_PHASE_ADV;
+    rv->yield_adv_active = true;
+    rv->phase_until_us = now_us + (uint64_t)win * 1000ULL;
 }
 
 bool e528h_sle_credit_begin_wait(e528h_sle_credit_state_t *st)
@@ -78,7 +240,6 @@ uint32_t e528h_sle_credit_timer_start_failed(e528h_sle_credit_state_t *st)
     if (st == NULL) {
         return 0U;
     }
-    /* Roll back this caller's own waiter count so it does not leak a semaphore token (FW-H12). */
     st->timer_armed = false;
     if (st->waiters > 0U) {
         st->waiters--;
@@ -127,15 +288,11 @@ bool e528h_sle_credit_should_yield(uint8_t credits_avail, uint64_t waited_us, ui
 
 bool e528h_sle_stream_should_yield_for_ctrl(uint32_t ctrl_reply_pending, uint8_t credits_avail)
 {
-    /* Reserve the last two SLE TX credits for pending control/DAP replies so high-priority
-     * stream TX cannot starve serve_requests_task under weak-signal air retransmissions. */
     return ctrl_reply_pending > 0U && credits_avail <= 2U;
 }
 
 e528h_sle_stream_tx_gate_t e528h_sle_stream_tx_gate(uint32_t ctrl_reply_pending, uint8_t credits_avail)
 {
-    /* Unified single-point arbitration before every stream submit, including immediately after
-     * credit recovery from 0 -> 1 or 2 while a control/DAP reply is ready to send. */
     if (e528h_sle_stream_should_yield_for_ctrl(ctrl_reply_pending, credits_avail)) {
         return E528H_SLE_STREAM_TX_YIELD_CTRL;
     }
@@ -156,18 +313,18 @@ void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs)
         return;
     }
     hs->active = false;
-    hs->is_host = false;
+    hs->is_initiator = false;
     hs->deadline_us = 0ULL;
     hs->retry_count = 0U;
 }
 
-void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_host, uint64_t now_us, uint64_t timeout_us)
+void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_initiator, uint64_t now_us, uint64_t timeout_us)
 {
     if (hs == NULL) {
         return;
     }
     hs->active = true;
-    hs->is_host = is_host;
+    hs->is_initiator = is_initiator;
     hs->deadline_us = now_us + timeout_us;
     hs->retry_count = 0U;
 }
@@ -190,7 +347,6 @@ e528h_sle_hs_action_t e528h_sle_handshake_poll(e528h_sle_handshake_t *hs, bool c
     if (hs->deadline_us == 0ULL || now_us < hs->deadline_us) {
         return E528H_SLE_HS_NONE;
     }
-    /* Keep deadline re-armed and escalate after repeated failed disconnects (FW-H13, FW-H14). */
     hs->deadline_us = now_us + E528H_SLE_HANDSHAKE_RETRY_US;
     if (hs->retry_count < UINT8_MAX) {
         hs->retry_count++;
@@ -227,13 +383,11 @@ uint16_t e528h_sle_max_stream_payload(uint16_t effective_mtu, uint16_t max_paylo
 
 bool e528h_sle_rssi_is_valid(int8_t rssi)
 {
-    /* WS63 SLE SDK defines 0x7F (+127) as unknown RSSI (FW-M18). */
     return rssi != (int8_t)E528H_SLE_RSSI_UNKNOWN && rssi <= 20;
 }
 
 int16_t e528h_sle_rssi_rank_value(int8_t rssi)
 {
-    /* Treat unknown (0x7F) or unset (0) RSSI as strictly worse than any measured negative dBm value. */
     if (!e528h_sle_rssi_is_valid(rssi) || rssi == 0) {
         return -129;
     }
@@ -270,18 +424,17 @@ bool e528h_sle_scan_candidate_better(bool a_pinned, const uint8_t a_pinned_addr[
     return a_age_ms < b_age_ms;
 }
 
-bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                                 uint16_t current_intv, uint16_t boost_intv, uint16_t default_intv,
                                 uint16_t *target_intv_out)
 {
     if (target_intv_out != NULL) {
         *target_intv_out = 0U;
     }
-    if (st == NULL || !is_host || !connected || switching || st->boosted) {
+    if (st == NULL || !link_ready || !connected || switching || st->boosted) {
         return false;
     }
     if (st->restore_pending) {
-        /* A prior stream-stop restore is still in flight; reclaim boosted state and keep pre_stream_interval. */
         if (st->pre_stream_interval < 2U) {
             st->pre_stream_interval = default_intv;
         }
@@ -308,7 +461,7 @@ bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool is_host, bool c
     return true;
 }
 
-bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                               uint16_t current_intv, uint16_t default_intv, uint16_t *target_intv_out)
 {
     if (target_intv_out != NULL) {
@@ -320,7 +473,7 @@ bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool con
     uint16_t restore = (st->pre_stream_interval >= 2U) ? st->pre_stream_interval : default_intv;
     st->boosted = false;
     st->reapply_count = 0U;
-    if (is_host && connected && !switching && (current_intv != restore || st->target_interval != restore)) {
+    if (link_ready && connected && !switching && (current_intv != restore || st->target_interval != restore)) {
         st->restore_pending = true;
         st->target_interval = restore;
         if (target_intv_out != NULL) {
@@ -334,13 +487,13 @@ bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool con
     return false;
 }
 
-bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                                      uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out)
 {
     if (reapply_intv_out != NULL) {
         *reapply_intv_out = 0U;
     }
-    if (st == NULL || !is_host || !connected || switching) {
+    if (st == NULL || !link_ready || !connected || switching) {
         return false;
     }
     if (st->boosted) {
@@ -385,8 +538,6 @@ bool e528h_sle_intv_should_restore(int8_t link_rssi, uint16_t target_restore_int
     if (target_restore_intv < 2U || target_restore_intv >= boost_intv) {
         return false;
     }
-    /* Under weak through-wall signal (< -75 dBm), keep the safer 4.00 ms interval rather than
-     * dropping back to 1.50 ms where LL param updates stall and retransmission margin shrinks. */
     if (e528h_sle_rssi_is_valid(link_rssi) && link_rssi < 0 && link_rssi < -75) {
         return false;
     }
@@ -430,13 +581,11 @@ bool e528h_sle_param_begin_request(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch,
         return false;
     }
     if (reason == E528H_SLE_PARAM_REASON_USER) {
-        /* Explicit user SET_INTV supersedes any queued STOP restore or reapply. */
         ctrl->pending_restore = false;
         ctrl->pending_reapply = false;
         ctrl->user_intv = target_slots;
         ctrl->pre_stream_intv = target_slots;
     } else if (reason == E528H_SLE_PARAM_REASON_STREAM_BOOST) {
-        /* A new STREAM_START cancels any unstarted deferred STOP restore and preserves user_intv. */
         ctrl->pending_restore = false;
         ctrl->pending_reapply = false;
         ctrl->pre_stream_intv = (ctrl->user_intv >= 2U) ? ctrl->user_intv : ctrl->default_intv;
@@ -503,7 +652,6 @@ bool e528h_sle_param_on_event(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint
         return true;
     }
     if (!param_valid || actual_intv < 2U) {
-        /* Empty or invalid parameter callback must never confirm an in-flight update. */
         return true;
     }
     ctrl->current_intv = actual_intv;
@@ -528,8 +676,6 @@ bool e528h_sle_param_on_event(e528h_sle_param_ctrl_t *ctrl, uint32_t epoch, uint
                 ctrl->boost_target_intv = 0U;
             }
         }
-        /* Wrong slot count (e.g. Target's 0x0C callback while Host requested 0x20):
-         * keep inflight=true and keep waiting for the matching callback or deadline. */
         return true;
     }
 
@@ -579,7 +725,6 @@ bool e528h_sle_param_schedule_restore(e528h_sle_param_ctrl_t *ctrl, uint32_t epo
     ctrl->boost_target_intv = 0U;
     ctrl->pending_reapply = false;
     if (!e528h_sle_intv_should_restore(link_rssi, target, boost_intv)) {
-        /* Preserve user_intv and pre_stream_intv even when weak RSSI defers restoring 1.50 ms. */
         ctrl->pending_restore = false;
         return false;
     }
@@ -638,4 +783,21 @@ bool e528h_sle_param_take_pending(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us,
         return true;
     }
     return false;
+}
+
+uint16_t e528h_sle_profile_target_interval(uint8_t profile, bool rx_dma_active, int8_t link_rssi)
+{
+    bool strong_rssi = (link_rssi == 0) || (link_rssi >= E528H_SLE_PROFILE_STRONG_RSSI_DBM);
+    if (profile == 1U /* E528H_SESSION_PROFILE_FLASH */) {
+        return (rx_dma_active && strong_rssi) ? E528H_SLE_PROFILE_FLASH_DMA_INTV : E528H_SLE_PROFILE_SAFE_INTV;
+    }
+    if (profile == 2U /* E528H_SESSION_PROFILE_DEBUG_RTT */) {
+        return (rx_dma_active && strong_rssi) ? E528H_SLE_PROFILE_DEBUG_DMA_INTV : E528H_SLE_PROFILE_SAFE_INTV;
+    }
+    return 0U;
+}
+
+bool e528h_sle_profile_wants_flash_freeze(uint8_t profile)
+{
+    return profile == 1U /* E528H_SESSION_PROFILE_FLASH */;
 }

@@ -6,8 +6,10 @@
 
 #include "DAP_config.h"
 #include "board/resources.h"
+#include "e528h_dap_transport.h"
 #include "gpio.h"
 
+_Static_assert(GPIO_03 == E528H_BOARD_PIN_BOOT_BTN, "BOOT button pin mismatch with board/resources.h");
 _Static_assert(DAP_SWDIO_PIN == E528H_BOARD_PIN_SWDIO, "SWDIO pin mismatch with board/resources.h");
 _Static_assert(DAP_SWCLK_PIN == E528H_BOARD_PIN_SWCLK, "SWCLK pin mismatch with board/resources.h");
 _Static_assert(DAP_NRESET_PIN == E528H_BOARD_PIN_NRESET, "nRESET pin mismatch with board/resources.h");
@@ -144,4 +146,18 @@ void e528h_dap_port_setup(void)
     (void)uapi_pin_set_mode(DAP_NRESET_PIN, PIN_MODE_0);
     (void)uapi_pin_set_pull(DAP_NRESET_PIN, PIN_PULL_TYPE_UP);
     enable_pad_input(DAP_NRESET_PIN);
+}
+
+void e528h_dap_gpio_init_boot_button(void)
+{
+    /* S2 (BOOT) on GPIO_03: active HIGH via 4.7k to 3.3V with external 100k pulldown. */
+    (void)uapi_pin_set_mode(GPIO_03, PIN_MODE_0);
+    (void)uapi_gpio_set_dir(GPIO_03, GPIO_DIRECTION_INPUT);
+    (void)uapi_pin_set_pull(GPIO_03, PIN_PULL_TYPE_DOWN);
+    enable_pad_input(GPIO_03);
+}
+
+bool e528h_dap_gpio_read_boot_button(void)
+{
+    return uapi_gpio_get_val(GPIO_03) == GPIO_LEVEL_HIGH;
 }

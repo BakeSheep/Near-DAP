@@ -103,8 +103,10 @@ bool e528h_bin_cmd_allows_nack(uint8_t type)
         return true;
     }
 #endif
-    return type >= E528H_BIN_CMD_PING && type <= E528H_BIN_CMD_REBOOT &&
-           type != E528H_BIN_CMD_TRANSFER_ABORT && type != E528H_BIN_CMD_STREAM_DATA;
+    return type == E528H_BIN_CMD_SET_MODE ||
+           (type >= E528H_BIN_CMD_PING && type <= E528H_BIN_CMD_REBOOT &&
+            type != E528H_BIN_CMD_RETIRED_ROLE && type != E528H_BIN_CMD_TRANSFER_ABORT &&
+            type != E528H_BIN_CMD_STREAM_DATA);
 }
 
 static uint8_t ascii_to_upper(uint8_t byte)
@@ -889,10 +891,10 @@ e528h_bin_seq_result_t e528h_bin_pipeline_accept_ctrl_seq(e528h_bin_pipeline_t *
                                                           uint16_t seq, bool any_inflight)
 {
     e528h_bin_seq_result_t res = e528h_bin_pipeline_check_ctrl_seq(pipe, seq, true, any_inflight);
-    /* Retirement resets the pipeline. SET_ROLE commits after the last
+    /* Retirement resets the pipeline. SET_MODE commits after the last
      * possible BUSY return so the same sequence can be retried. */
     if (res == E528H_BIN_SEQ_OK && type != E528H_BIN_CMD_EXIT_BIN && type != E528H_BIN_CMD_REBOOT &&
-        type != E528H_BIN_CMD_SET_ROLE) {
+        type != E528H_BIN_CMD_SET_MODE) {
         e528h_bin_pipeline_advance_seq(pipe, seq);
     }
     return res;

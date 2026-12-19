@@ -8,6 +8,21 @@
 
 #include <string.h>
 
+static bool is_save(const char *s)
+{
+    return s != NULL && (s[0] == 'S' || s[0] == 's') && (s[1] == 'A' || s[1] == 'a') &&
+           (s[2] == 'V' || s[2] == 'v') && (s[3] == 'E' || s[3] == 'e') && s[4] == '\0';
+}
+
+bool e528h_wifi_parse_save(const char *key, const char *option, bool *persist)
+{
+    if (persist == NULL || (option != NULL && (!is_save(option) || is_save(key)))) {
+        return false;
+    }
+    *persist = option != NULL || is_save(key);
+    return true;
+}
+
 void e528h_wifi_session_init(e528h_wifi_session_t *session)
 {
     if (session == NULL) {
@@ -113,20 +128,6 @@ bool e528h_wifi_send_should_continue(uint64_t now_us, uint64_t deadline_us, bool
     return (int64_t)(now_us - deadline_us) < 0;
 }
 
-bool e528h_wifi_peer_ipv4_allowed(uint32_t ipv4_host)
-{
-    if (ipv4_host == 0x00000000U || ipv4_host == 0xFFFFFFFFU) {
-        return false;
-    }
-    if ((ipv4_host & 0xFF000000U) == 0x7F000000U) {
-        return false;
-    }
-    if ((ipv4_host & 0xF0000000U) == 0xE0000000U) {
-        return false;
-    }
-    return true;
-}
-
 e528h_wifi_hdr_status_t e528h_wifi_parse_req_header(const uint8_t header[E528H_WIFI_DAP_HEADER_SIZE],
                                                     uint16_t max_packet_size, uint8_t *type_out,
                                                     uint16_t *len_out)
@@ -137,13 +138,18 @@ e528h_wifi_hdr_status_t e528h_wifi_parse_req_header(const uint8_t header[E528H_W
     }
     uint16_t length = (uint16_t)header[4] | (uint16_t)((uint16_t)header[5] << 8U);
     uint8_t type = header[6];
-    if (type != E528H_WIFI_TCP_TYPE_REQUEST && type != E528H_WIFI_TCP_TYPE_STREAM_CTRL_REQ) {
+    if (type != E528H_WIFI_TCP_TYPE_REQUEST && type != E528H_WIFI_TCP_TYPE_STREAM_CTRL_REQ &&
+        type != E528H_WIFI_TCP_TYPE_STATUS_REQ) {
         return E528H_WIFI_HDR_BAD_TYPE;
     }
     if (header[7] != 0U) {
         return E528H_WIFI_HDR_BAD_FLAGS;
     }
-    if (length == 0U || length > max_packet_size) {
+    if (type == E528H_WIFI_TCP_TYPE_STATUS_REQ) {
+        if (length != 0U) {
+            return E528H_WIFI_HDR_BAD_LEN;
+        }
+    } else if (length == 0U || length > max_packet_size) {
         return E528H_WIFI_HDR_BAD_LEN;
     }
     if (type_out != NULL) {
@@ -158,10 +164,15 @@ e528h_wifi_hdr_status_t e528h_wifi_parse_req_header(const uint8_t header[E528H_W
 bool e528h_wifi_validate_cmd_msg(size_t msg_size, size_t hdr_size, uint8_t type, uint16_t length,
                                  uint16_t max_packet_size)
 {
-    if (type != E528H_WIFI_TCP_TYPE_REQUEST && type != E528H_WIFI_TCP_TYPE_STREAM_CTRL_REQ) {
+    if (type != E528H_WIFI_TCP_TYPE_REQUEST && type != E528H_WIFI_TCP_TYPE_STREAM_CTRL_REQ &&
+        type != E528H_WIFI_TCP_TYPE_STATUS_REQ) {
         return false;
     }
-    if (length == 0U || length > max_packet_size) {
+    if (type == E528H_WIFI_TCP_TYPE_STATUS_REQ) {
+        if (length != 0U) {
+            return false;
+        }
+    } else if (length == 0U || length > max_packet_size) {
         return false;
     }
     if (msg_size < hdr_size || (msg_size - hdr_size) < (size_t)length) {

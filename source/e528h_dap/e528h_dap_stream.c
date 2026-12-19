@@ -76,9 +76,6 @@ static bool finish_stream_locked(void)
     if (g_stream_rt.cfg.port_acquired) {
         e528h_dap_release_port_for_stream(g_stream_rt.cfg.transport, plan.keep_connected, plan.aborted);
     }
-    if (g_stream_rt.cfg.wired_sle_paused) {
-        e528h_dap_sle_set_wired_busy(false);
-    }
     return true;
 }
 
@@ -177,9 +174,6 @@ static uint16_t fail_stream_start(const e528h_stream_cfg_t *cfg, uint8_t *rsp, u
         /* Preserve pre-existing DAP_Connect ownership when stream start fails (FW-M21). */
         e528h_dap_abort_stream_start(cfg->transport);
     }
-    if (cfg->wired_sle_paused) {
-        e528h_dap_sle_set_wired_busy(false);
-    }
     rsp[1] = status;
     return E528H_STREAM_START_RSP_SIZE;
 }
@@ -189,6 +183,10 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
 {
     (void)memset(rsp, 0, E528H_STREAM_START_RSP_SIZE);
     rsp[0] = STREAM_SUBCMD_START;
+    if (e528h_dap_mode_changing()) {
+        rsp[1] = STREAM_STATUS_BUSY;
+        return E528H_STREAM_START_RSP_SIZE;
+    }
 
     if (req_len < E528H_STREAM_START_REQ_HDR_SIZE) {
         rsp[1] = STREAM_STATUS_PARAM_ERR;
@@ -206,8 +204,9 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     uint16_t keepalive_ms = e528h_stream_rd_u16_le(req + 18U);
     uint32_t csw_base = e528h_stream_rd_u32_le(req + 20U);
 
+    bool auto_max_rate = (flags & E528H_STREAM_FLAG_AUTO_MAX_RATE) != 0U;
     if (version != E528H_STREAM_PROTO_VERSION || var_count == 0U || var_count > E528H_STREAM_MAX_VARS ||
-        sample_rate_hz == 0U || sample_rate_hz > E528H_STREAM_MAX_RATE_HZ ||
+        (!auto_max_rate && sample_rate_hz == 0U) || sample_rate_hz > E528H_STREAM_MAX_RATE_HZ ||
         (swd_clock_hz != 0U && (swd_clock_hz < E528H_STREAM_MIN_SWD_HZ || swd_clock_hz > E528H_STREAM_MAX_SWD_HZ))) {
         rsp[1] = STREAM_STATUS_PARAM_ERR;
         return E528H_STREAM_START_RSP_SIZE;
@@ -285,6 +284,9 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     }
     cfg->record_bytes = (uint8_t)(ts_bytes + data_bytes);
     uint16_t avail = (uint16_t)(max_batch_bytes - E528H_STREAM_BATCH_HDR_SIZE);
+    if ((flags & E528H_STREAM_FLAG_ISOLATE_FAULT) != 0U && var_count > 1U) {
+        avail -= E528H_STREAM_FAULT_TRAILER_SIZE;
+    }
     cfg->samples_per_batch = (uint16_t)(avail / cfg->record_bytes);
     if (cfg->samples_per_batch == 0U) {
         rsp[1] = STREAM_STATUS_PARAM_ERR;
@@ -311,6 +313,13 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     e528h_stream_calibrate_cycles_per_us();
     e528h_stream_compile_read_plan(cfg);
 
+    if (auto_max_rate) {
+        sample_rate_hz = e528h_stream_compute_auto_rate_hz(
+            session.sink, e528h_dap_bin_get_baudrate(), cfg->record_bytes, cfg->bus_val_count, cfg->single_mem_fast,
+            sample_rate_hz);
+        cfg->sample_rate_hz = sample_rate_hz;
+    }
+
     uint32_t dpidr = 0U;
     if (!e528h_stream_swd_prepare_target(cfg, &dpidr)) {
         e528h_dap_led_note_error();
@@ -329,10 +338,6 @@ static uint16_t handle_start_locked(const uint8_t *req, uint16_t req_len,
     cfg->timer_clock_hz = timer_clk;
     cfg->timer_load_ticks = load_ticks;
 
-    if (session.sink == E528H_STREAM_SINK_UART && cfg->port_acquired) {
-        e528h_dap_sle_set_wired_busy(true);
-        cfg->wired_sle_paused = true;
-    }
     if (!e528h_stream_hw_timer2_start(load_ticks)) {
         e528h_dap_led_note_error();
         return fail_stream_start(cfg, rsp, STREAM_STATUS_TIMER_FAIL);
@@ -620,6 +625,31 @@ bool e528h_dap_stream_force_stop(e528h_dap_session_t session)
     return stopped;
 }
 
+bool e528h_dap_stream_busy(void)
+{
+    if (!g_stream_ready) {
+        return false;
+    }
+    if (!osal_mutex_trylock(&g_stream_ctrl_mutex)) {
+        return true;
+    }
+    bool busy = g_stream_rt.session_active;
+    osal_mutex_unlock(&g_stream_ctrl_mutex);
+    return busy;
+}
+
+void e528h_dap_stream_force_stop_all(void)
+{
+    if (!g_stream_ready) {
+        return;
+    }
+    (void)osal_mutex_lock(&g_stream_ctrl_mutex);
+    if (g_stream_rt.session_active) {
+        (void)stop_stream_locked(true);
+    }
+    osal_mutex_unlock(&g_stream_ctrl_mutex);
+}
+
 bool e528h_dap_stream_is_ready(void)
 {
     return g_stream_ready;
@@ -668,7 +698,9 @@ void e528h_dap_stream_start_tasks(void)
     osal_task *tx_task = osal_kthread_create(stream_tx_task, NULL, "E528hStrmTx", 0x1400);
     if (samp_task != NULL && tx_task != NULL) {
         osal_kthread_set_priority(samp_task, 10);
-        /* Drain TX batches right below E528hSamp and above bt_sdk(12)/bth_sdk(13)/interactive DAP(14). */
+        /* UART streaming shares this sender with SLE and requires the existing
+         * priority to keep its high-speed frame cadence. SLE backpressure is
+         * handled by its credit wait and stream interval policy. */
         osal_kthread_set_priority(tx_task, 11);
         g_stream_ready = true;
         osal_kfree(samp_task);

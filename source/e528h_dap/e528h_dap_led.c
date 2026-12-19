@@ -239,14 +239,13 @@ void e528h_dap_led_poll(void)
     e528h_led_inputs_t in = {0};
     in.now_us = now;
     in.boot_until_us = g_boot_until;
+    in.board_mode = e528h_dap_mode();
     in.port_owner = arb_snap.owner.sink;
     in.stream_sink = e528h_dap_stream_running_sink();
     in.sle_link_ready = e528h_dap_sle_link_ready();
     in.wifi_ready = e528h_dap_wifi_ready() && wifi_led != E528H_WIFI_LED_ALERT;
     in.wifi_connecting = (wifi_led == E528H_WIFI_LED_CONNECTING);
     in.wifi_alert = (wifi_led == E528H_WIFI_LED_ALERT);
-    in.bin_active = e528h_dap_bin_is_active();
-    in.bin_wired_active = e528h_dap_bin_wired_active();
 
     unsigned int irq = osal_irq_lock();
     in.identify_until_us = g_identify_until_us;
@@ -260,14 +259,11 @@ void e528h_dap_led_poll(void)
     in.activity_until_us[E528H_STREAM_SINK_WIFI] = g_activity_until_us[E528H_STREAM_SINK_WIFI];
     uint64_t sle_stream_until = g_stream_until_us[E528H_STREAM_SINK_SLE];
     osal_irq_restore(irq);
-    in.sle_stream_host_active = (sle_stream_until != 0ULL && now < sle_stream_until);
+    in.sle_stream_rx_active = (sle_stream_until != 0ULL && now < sle_stream_until);
 
-    if (!in.sle_link_ready) {
+    if (in.board_mode == E528H_MODE_SLE && !in.sle_link_ready) {
         e528h_sle_status_t sle;
         e528h_dap_sle_get_status(&sle);
-        in.sle_enabled = sle.sle_enabled;
-        in.sle_advertising = sle.advertising;
-        in.sle_scanning = sle.scanning;
         in.sle_connecting = sle.connecting;
         in.sle_connected = sle.connected;
     }

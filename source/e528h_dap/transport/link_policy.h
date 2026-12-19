@@ -125,7 +125,7 @@ typedef struct {
     uint32_t sid_rejected;
 } e528h_sle_air_seq_t;
 
-bool e528h_wifi_security_type_allowed(int32_t sec_type);
+bool e528h_wifi_security_type_allowed(int32_t sec_type, bool open);
 bool e528h_sle_should_remove_bond(e528h_sle_fail_stage_t stage, bool is_host, bool peer_pinned, uint32_t status_code);
 
 uint8_t e528h_sle_mcs_for_phy_pilot(uint8_t phy, uint8_t pilot_density);

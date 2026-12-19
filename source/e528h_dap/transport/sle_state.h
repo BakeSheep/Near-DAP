@@ -11,28 +11,98 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define E528H_SLE_PAUSE_WIRED_STREAM  (1U << 0U)
-#define E528H_SLE_PAUSE_WIFI_TARGET   (1U << 1U)
-#define E528H_SLE_PAUSE_WIRED_DAP     (1U << 2U)
-#define E528H_SLE_PAUSE_WIRED_SESSION (1U << 3U)
-
 #define E528H_SLE_RSSI_UNKNOWN 0x7F
 #define E528H_SLE_ADDR_LEN 6U
+#define E528H_NV_MAGIC 0x4E444150U /* "NDAP" */
+#define E528H_NV_VERSION_V1 1U
+#define E528H_NV_VERSION 2U
+
+/* Unified 4-mode board model: persisted in NV 0x5280 and authoritative everywhere. */
+typedef enum {
+    E528H_MODE_IDLE = 0,
+    E528H_MODE_WIRED = 1,
+    E528H_MODE_SLE = 2,
+    E528H_MODE_WIFI = 3,
+} e528h_mode_t;
+
+static inline bool e528h_mode_is_valid(uint8_t mode)
+{
+    return mode <= (uint8_t)E528H_MODE_WIFI;
+}
+
+static inline bool e528h_mode_uses_sle(e528h_mode_t mode)
+{
+    return mode == E528H_MODE_SLE;
+}
+
+static inline bool e528h_mode_uses_wifi(e528h_mode_t mode)
+{
+    return mode == E528H_MODE_WIFI;
+}
+
+static inline bool e528h_mode_uses_wired(e528h_mode_t mode)
+{
+    return mode == E528H_MODE_WIRED;
+}
+
+/* 16-byte NV 0x5280 v2 record (peer_pinned/peer_addr preserved across mode switches). */
+typedef struct {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t mode;
+    uint8_t peer_pinned;
+    uint8_t reserved;
+    uint8_t peer_addr[E528H_SLE_ADDR_LEN];
+    uint8_t pad[2];
+} e528h_nv_config_t;
+
+bool e528h_nv_config_valid(const e528h_nv_config_t *cfg);
+bool e528h_nv_config_load(const uint8_t raw[16], e528h_nv_config_t *out, bool *migrated_out);
+void e528h_nv_config_update(e528h_nv_config_t *cfg, e528h_mode_t mode, const uint8_t *peer, bool update_peer);
+
+/* Link-layer side is strictly internal to SLE radio/SSAP transport; application is symmetric. */
+typedef enum {
+    E528H_SLE_SIDE_NONE = 0,
+    E528H_SLE_SIDE_INITIATOR = 1, /* SSAP Client (ssapc_write_cmd) */
+    E528H_SLE_SIDE_RESPONDER = 2, /* SSAP Server (ssaps_notify_indicate) */
+} e528h_sle_link_side_t;
+
+typedef enum {
+    E528H_SLE_PHASE_STOPPED = 0,
+    E528H_SLE_PHASE_ADV = 1,
+    E528H_SLE_PHASE_SCAN = 2,
+} e528h_sle_rendezvous_phase_t;
+
+#define E528H_SLE_YIELD_ADV_MS 1500U
+
+typedef struct {
+    e528h_sle_rendezvous_phase_t phase;
+    uint64_t phase_until_us;
+    uint32_t adv_window_ms;
+    uint32_t scan_window_ms;
+    bool start_with_scan;
+    bool yield_adv_active;
+} e528h_sle_rendezvous_t;
+
+int e528h_sle_mac_compare(const uint8_t a[E528H_SLE_ADDR_LEN], const uint8_t b[E528H_SLE_ADDR_LEN]);
+bool e528h_sle_should_initiate(const uint8_t local_addr[E528H_SLE_ADDR_LEN],
+                               const uint8_t remote_addr[E528H_SLE_ADDR_LEN]);
+bool e528h_sle_peer_compatible(const uint8_t local_addr[E528H_SLE_ADDR_LEN], bool local_pinned,
+                               const uint8_t local_pinned_addr[E528H_SLE_ADDR_LEN],
+                               const uint8_t remote_addr[E528H_SLE_ADDR_LEN], bool remote_pinned,
+                               const uint8_t remote_pinned_addr[E528H_SLE_ADDR_LEN]);
+void e528h_sle_rendezvous_init(e528h_sle_rendezvous_t *rv, const uint8_t local_addr[E528H_SLE_ADDR_LEN]);
+void e528h_sle_rendezvous_reset(e528h_sle_rendezvous_t *rv);
+e528h_sle_rendezvous_phase_t e528h_sle_rendezvous_poll(e528h_sle_rendezvous_t *rv,
+                                                       const uint8_t local_addr[E528H_SLE_ADDR_LEN],
+                                                       bool peer_pinned,
+                                                       const uint8_t pinned_addr[E528H_SLE_ADDR_LEN],
+                                                       uint64_t now_us);
+void e528h_sle_rendezvous_yield_to_initiator(e528h_sle_rendezvous_t *rv, uint64_t now_us, uint32_t adv_ms);
+
 #define E528H_SLE_STREAM_MTU_OVERHEAD 12U /* 4 B stream tag + 8 B SSAP/L2CAP header headroom */
 #define E528H_SLE_HANDSHAKE_RETRY_US 500000ULL
 #define E528H_SLE_HANDSHAKE_ESCALATE_RETRIES 2U
-
-typedef enum {
-    E528H_SLE_PAUSE_ACT_NONE = 0,
-    E528H_SLE_PAUSE_ACT_STOP_IDLE_RADIO = 1,
-    E528H_SLE_PAUSE_ACT_DISCONNECT_TARGET = 2,
-    E528H_SLE_PAUSE_ACT_RESUME_RADIO = 3,
-} e528h_sle_pause_action_t;
-
-typedef struct {
-    uint8_t pause_mask;
-    uint8_t disconnect_mask;
-} e528h_sle_pause_state_t;
 
 typedef struct {
     bool timer_armed;
@@ -47,7 +117,7 @@ typedef enum {
 
 typedef struct {
     bool active;
-    bool is_host;
+    bool is_initiator;
     uint64_t deadline_us;
     uint8_t retry_count;
 } e528h_sle_handshake_t;
@@ -105,11 +175,6 @@ typedef struct {
     uint16_t target_interval;
 } e528h_sle_intv_boost_t;
 
-bool e528h_sle_pause_is_paused(const e528h_sle_pause_state_t *st, bool is_target);
-bool e528h_sle_pause_requires_disconnect(const e528h_sle_pause_state_t *st, bool is_target);
-e528h_sle_pause_action_t e528h_sle_pause_update(e528h_sle_pause_state_t *st, bool is_target, uint8_t flag,
-                                                bool busy, bool disconnect_on_pause);
-
 bool e528h_sle_credit_begin_wait(e528h_sle_credit_state_t *st);
 uint32_t e528h_sle_credit_timer_start_failed(e528h_sle_credit_state_t *st);
 uint32_t e528h_sle_credit_wake_all(e528h_sle_credit_state_t *st, bool from_timer);
@@ -120,7 +185,7 @@ e528h_sle_stream_tx_gate_t e528h_sle_stream_tx_gate(uint32_t ctrl_reply_pending,
 bool e528h_sle_ctrl_reply_should_retry(bool connected, bool switching, uint64_t now_us, uint64_t deadline_us);
 
 void e528h_sle_handshake_reset(e528h_sle_handshake_t *hs);
-void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_host, uint64_t now_us, uint64_t timeout_us);
+void e528h_sle_handshake_arm(e528h_sle_handshake_t *hs, bool is_initiator, uint64_t now_us, uint64_t timeout_us);
 void e528h_sle_handshake_complete(e528h_sle_handshake_t *hs);
 e528h_sle_hs_action_t e528h_sle_handshake_poll(e528h_sle_handshake_t *hs, bool connected, bool ready,
                                                uint64_t now_us);
@@ -135,12 +200,12 @@ bool e528h_sle_scan_candidate_better(bool a_pinned, const uint8_t a_pinned_addr[
                                      const uint8_t b_pinned_addr[E528H_SLE_ADDR_LEN], int8_t b_rssi,
                                      uint32_t b_age_ms, const uint8_t local_addr[E528H_SLE_ADDR_LEN]);
 
-bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_begin(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                                 uint16_t current_intv, uint16_t boost_intv, uint16_t default_intv,
                                 uint16_t *target_intv_out);
-bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_end(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                               uint16_t current_intv, uint16_t default_intv, uint16_t *target_intv_out);
-bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool is_host, bool connected, bool switching,
+bool e528h_sle_intv_boost_on_updated(e528h_sle_intv_boost_t *st, bool link_ready, bool connected, bool switching,
                                      uint16_t actual_intv, uint16_t default_intv, uint16_t *reapply_intv_out);
 bool e528h_sle_intv_should_restore(int8_t link_rssi, uint16_t target_restore_intv, uint16_t boost_intv);
 void e528h_sle_intv_boost_clear(e528h_sle_intv_boost_t *st, uint16_t default_intv);
@@ -159,5 +224,13 @@ bool e528h_sle_param_schedule_restore(e528h_sle_param_ctrl_t *ctrl, uint32_t epo
                                       uint64_t defer_us);
 bool e528h_sle_param_take_pending(e528h_sle_param_ctrl_t *ctrl, uint64_t now_us, bool force_restore_now,
                                   uint16_t *target_out, e528h_sle_param_reason_t *reason_out, uint32_t *token_out);
+
+#define E528H_SLE_PROFILE_FLASH_DMA_INTV 0x0CU
+#define E528H_SLE_PROFILE_DEBUG_DMA_INTV 0x14U
+#define E528H_SLE_PROFILE_SAFE_INTV 0x20U
+#define E528H_SLE_PROFILE_STRONG_RSSI_DBM (-75)
+
+uint16_t e528h_sle_profile_target_interval(uint8_t profile, bool rx_dma_active, int8_t link_rssi);
+bool e528h_sle_profile_wants_flash_freeze(uint8_t profile);
 
 #endif

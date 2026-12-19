@@ -14,12 +14,12 @@
 
 #define E528H_BIN_MAGIC_0 0xA5U
 #define E528H_BIN_MAGIC_1 0x5AU
-#define E528H_BIN_PROTO_VERSION 2U
+#define E528H_BIN_PROTO_VERSION 4U
 
 #define E528H_BIN_CMD_PING 0x01U
 #define E528H_BIN_CMD_DAP_WIRED 0x02U
 #define E528H_BIN_CMD_DAP_SLE 0x03U
-#define E528H_BIN_CMD_SET_ROLE 0x04U
+#define E528H_BIN_CMD_RETIRED_ROLE 0x04U
 #define E528H_BIN_CMD_EXIT_BIN 0x05U
 #define E528H_BIN_CMD_SET_PEER 0x06U
 #define E528H_BIN_CMD_SET_INTV 0x07U
@@ -33,6 +33,14 @@
 #define E528H_BIN_CMD_IDENTIFY 0x0FU
 #define E528H_BIN_CMD_REBOOT 0x10U
 
+/* 0x04 accepted both one- and two-byte role writes. 0x11 belongs to the RF lab image. */
+#define E528H_BIN_CMD_SET_MODE 0x12U
+
+static inline bool e528h_bin_valid_mode_request(const uint8_t *payload, uint16_t len)
+{
+    return len == 1U && payload != NULL && payload[0] <= 4U;
+}
+
 #define E528H_BIN_STATUS_OK 0x00U
 #define E528H_BIN_STATUS_SLE_LINK 0x01U
 #define E528H_BIN_STATUS_PARAM_ERR 0x02U
@@ -41,6 +49,9 @@
 #define E528H_BIN_STATUS_BUSY 0x05U
 
 #define E528H_BIN_FLAG_NATIVE_DAP 0x01U
+
+#define E528H_BIN_SESSION_FLAG_WIRED 0x01U
+#define E528H_BIN_SESSION_FLAG_SLE_RX_DMA 0x02U
 
 #define E528H_BIN_HEADER_SIZE 8U
 #define E528H_BIN_CRC_SIZE 2U

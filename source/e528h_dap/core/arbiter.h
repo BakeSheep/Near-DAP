@@ -69,6 +69,12 @@ typedef struct {
     void *user_ctx;
 } e528h_arbiter_t;
 
+static inline bool e528h_arbiter_mode_busy(const e528h_arbiter_t *arb)
+{
+    return arb->owner.sink != E528H_DAP_NONE || arb->active_transfer.sink != E528H_DAP_NONE ||
+           arb->stream_owns_port || arb->takeover.active;
+}
+
 void e528h_arbiter_init(e528h_arbiter_t *arb, e528h_arb_session_current_fn_t is_current, void *user_ctx);
 
 e528h_arb_status_t e528h_arbiter_request(e528h_arbiter_t *arb, e528h_dap_session_t session,
