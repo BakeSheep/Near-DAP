@@ -137,9 +137,9 @@ stateDiagram-v2
 
 ### 无线安全策略与信任边界（`transport/link_policy.c`）
 
-- **Wi-Fi 加密白名单（`CRIT-02`）**：STA 关联强制开启 `strengthen_verify = 1`；关联成功后、启动 DHCP 之前校验 `wifi_sta_get_last_conn_security_type()`，仅放行 `WPA2PSK`、`SAE`、`WPA3_WPA2_PSK_MIX`，遇到同名 `OPEN`/`WEP`/`WPA1` 降级 AP 立即断开并上报 `AUTH_FAIL`。
+- **Wi-Fi 加密白名单（`CRIT-02`）**：局域网内的设备可免认证读写调试器。明确指定开放热点时允许 OPEN 或 OWE。使用密码连接时，STA 开启 `strengthen_verify = 1`；关联成功后、启动 DHCP 之前校验 `wifi_sta_get_last_conn_security_type()`，仅放行 `WPA2PSK`、`SAE`、`WPA3_WPA2_PSK_MIX`，遇到同名 `OPEN`/`WEP`/`WPA1` 降级 AP 立即断开并上报 `AUTH_FAIL`。
 - **Wi-Fi 凭据清理（`FW-M12`–`FW-M14`）**：`AT+E5WIFI` 与非持久化配置一律向 NV Key `0x5281` 写入全零记录，且仅在写入成功时清除 `g_config_saved`；工作线程栈上的 `pre_shared_key` 在调用 `wifi_sta_connect()` 后立即通过 `memset_s` 清零（SDK 内部残留副本边界详见 [SECURITY.md](../SECURITY.md)）。
-- **SLE 配对保护（`CRIT-03`）**：MTU/属性发现超时或瞬态干扰仅触发断连与退避，不再自动清除 NV 配对记录；无论是否固定对端，配对或鉴权失败回调均保留绑定。用户通过 `AT+E5ROLE=UNPAIR` 或二进制 `SET_ROLE` 的 UNPAIR 操作显式清除绑定。
+- **SLE 配对保护（`CRIT-03`）**：MTU/属性发现超时或瞬态干扰仅触发断连与退避，不再自动清除 NV 配对记录；无论是否固定对端，配对或鉴权失败回调均保留绑定。用户通过 `AT+E5PEER=UNPAIR` 或二进制 `SET_MODE` 的 UNPAIR 操作显式清除绑定。
 
 ---
 
