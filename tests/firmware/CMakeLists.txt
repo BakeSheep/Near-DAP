@@ -146,6 +146,21 @@ near_dap_add_fw_test(test_wifi_session
     "${NEAR_DAP_FW_DIR}/transport/wifi_session.c"
 )
 
+near_dap_add_fw_test(test_status_payload
+    "${CMAKE_CURRENT_LIST_DIR}/test_status_payload.c"
+    "${NEAR_DAP_FW_DIR}/protocol/status_payload.c"
+)
+
+near_dap_add_fw_test(test_boot_button
+    "${CMAKE_CURRENT_LIST_DIR}/test_boot_button.c"
+    "${NEAR_DAP_FW_DIR}/services/boot_button.c"
+)
+
+near_dap_add_fw_test(test_wifi_mdns
+    "${CMAKE_CURRENT_LIST_DIR}/test_wifi_mdns.c"
+    "${NEAR_DAP_FW_DIR}/transport/wifi_mdns.c"
+)
+
 near_dap_add_fw_test(test_service_resources
     "${CMAKE_CURRENT_LIST_DIR}/test_service_resources.c"
     "${NEAR_DAP_FAKES_DIR}/serial_service.c"

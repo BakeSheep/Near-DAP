@@ -23,18 +23,19 @@ from near_dap.constants import (
     BIN_CMD_SCAN,
     BIN_CMD_SET_INTV,
     BIN_CMD_SET_PEER,
-    BIN_CMD_SET_ROLE,
+    BIN_CMD_SET_MODE,
     BIN_CMD_STREAM_HOST_CTRL,
     BIN_HOST_CTRL_GET_STATS,
     BIN_HOST_CTRL_RESET_STATS,
     BIN_SESSION_FLAG_WIRED,
+    BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
     BIN_STATUS_OK,
     BIN_STATUS_PARAM_ERR,
     BIN_STATUS_SLE_LINK,
     BIN_STATUS_UNKNOWN_CMD,
 )
-from near_dap.protocol import encode_bin_frame, parse_bin_status
+from near_dap.protocol import encode_bin_frame, parse_at_stat_line, parse_bin_status
 from near_dap.serial_win32 import Win32SerialPort
 
 from .common import (
@@ -55,13 +56,8 @@ from .common import (
 )
 
 
-def _parse_role_line(lines: list[str]) -> tuple[str, str, str, str, str]:
-    for ln in lines:
-        if ln.startswith("+E5ROLE:"):
-            parts = ln[len("+E5ROLE:") :].split(",")
-            if len(parts) >= 5:
-                return parts[0], parts[1], parts[2], parts[3], parts[4]
-    return "", "", "", "", ""
+def _board_status(lines: list[str]) -> dict:
+    return next((st for ln in lines if (st := parse_at_stat_line(ln))), {})
 
 
 def _parse_peer_line(lines: list[str]) -> str:
@@ -106,7 +102,7 @@ def run_wired_protocol_suite(
 ) -> None:
     """Run wired AT control plane, multi-baud binary framing, self-recovery, and reboot stress."""
     sp = Win32SerialPort(port, 115200)
-    orig_boot_role = "AUTO"
+    orig_mode = None
     orig_peer = "ANY"
     local_mac = ""
     try:
@@ -116,14 +112,18 @@ def run_wired_protocol_suite(
 
         # 1. Core AT query commands (dynamic snapshot of current board NV settings)
         ver = at_cmd(sp, "AT+E5VER?")
-        role = at_cmd(sp, "AT+E5ROLE?")
+        stat = at_cmd(sp, "AT+E5STAT?")
         peer = at_cmd(sp, "AT+E5PEER?")
         binq = at_cmd(sp, "AT+E5BIN?")
         wifi = at_cmd(sp, "AT+E5WIFI?")
         scanq = at_cmd(sp, "AT+E5SCAN?")
-        boot_role, active_role, _link_state, local_mac, _peer_mac = _parse_role_line(role)
-        orig_boot_role = boot_role or "AUTO"
-        orig_peer = _parse_peer_line(peer) or "ANY"
+        status = _board_status(stat)
+        if not status or not _parse_peer_line(peer) or (status["board_mode"] == "WIFI" and not status["wifi_saved"]):
+            suite.record("Initial v4 status", False, "Cannot safely restore board configuration", phase="protocol")
+            return
+        orig_mode = status["board_mode"]
+        local_mac = status["local_mac"]
+        orig_peer = _parse_peer_line(peer)
         ver_str = next((ln for ln in ver if ln.startswith("+E5VER:")), "")
         ok_queries = (
             bool(ver_str)
@@ -135,9 +135,9 @@ def run_wired_protocol_suite(
             and any("+E5SCAN:" in ln for ln in scanq)
         )
         suite.record(
-            "AT queries (VER/ROLE/PEER/BIN/WIFI/SCAN)",
+            "AT queries (VER/STAT/PEER/BIN/WIFI/SCAN)",
             ok_queries,
-            f"{ver_str}, role={boot_role}/{active_role}, local={local_mac}, peer={orig_peer}",
+            f"{ver_str}, mode={orig_mode}, local={local_mac}, peer={orig_peer}",
             phase="protocol",
         )
 
@@ -160,37 +160,30 @@ def run_wired_protocol_suite(
         sc_bad1 = "ERROR" in at_cmd(sp, "AT+E5SCAN=199")
         sc_bad2 = "ERROR" in at_cmd(sp, "AT+E5SCAN=3001")
         time.sleep(0.15)
-        role_after = at_cmd(sp, "AT+E5ROLE?")
-        restored = any(f"+E5ROLE:{orig_boot_role},{active_role}," in ln for ln in role_after)
+        stat_after = at_cmd(sp, "AT+E5STAT?")
+        restored = _board_status(stat_after).get("board_mode") == orig_mode
         suite.record(
-            "AT+E5SCAN active & bounds & role restore",
+            "AT+E5SCAN active & bounds & mode restore",
             ("OK" in sc_ok_lines) and sc_bad1 and sc_bad2 and restored,
             f"scan_250ms={sc_ms:.0f}ms, bad1={sc_bad1}, bad2={sc_bad2}, restored={restored}",
             phase="protocol",
         )
 
-        # 4. AT+E5ROLE RAM-only switching
-        r1 = at_cmd(sp, "AT+E5ROLE=HOST")
-        r2 = at_cmd(sp, "AT+E5ROLE=TARGET")
-        r3 = at_cmd(sp, f"AT+E5ROLE={orig_boot_role}")
-        r_bad = at_cmd(sp, "AT+E5ROLE=BOGUS")
-        time.sleep(0.15)
-        rq = at_cmd(sp, "AT+E5ROLE?")
-        ok_role = (
-            any(",HOST," in ln for ln in r1)
-            and any(",TARGET," in ln for ln in r2)
-            and ("OK" in r3)
-            and ("ERROR" in r_bad)
-            and any("+E5ROLE:" in ln for ln in rq)
-        )
+        # 4. Mode changes persist, so verify the initial mode after restoring it.
+        r1 = at_cmd(sp, "AT+E5MODE=SLE")
+        r2 = at_cmd(sp, "AT+E5MODE=WIRED")
+        r3 = at_cmd(sp, f"AT+E5MODE={orig_mode}")
+        r_bad = at_cmd(sp, "AT+E5MODE=BOGUS")
+        rq = at_cmd(sp, "AT+E5STAT?")
         suite.record(
-            "AT+E5ROLE RAM switches (HOST/TARGET/restore) & invalid",
-            ok_role,
+            "AT+E5MODE SLE/WIRED/restore and invalid mode",
+            "+E5MODE:SLE" in r1 and "+E5MODE:WIRED" in r2 and "OK" in r3 and "ERROR" in r_bad
+            and _board_status(rq).get("board_mode") == orig_mode,
             f"final={rq[-2] if len(rq) >= 2 else rq}",
             phase="protocol",
         )
 
-        # 5. AT+E5PEER RAM-only & invalid MAC rejections
+        # 5. Check persistent peer selection and reject invalid MACs.
         p_any = at_cmd(sp, "AT+E5PEER=ANY")
         p_z = at_cmd(sp, "AT+E5PEER=000000000000")
         p_mc = at_cmd(sp, "AT+E5PEER=010000000000")
@@ -208,7 +201,7 @@ def run_wired_protocol_suite(
             and any(f"+E5PEER:{orig_peer}" in ln for ln in p_q)
         )
         suite.record(
-            "AT+E5PEER RAM switch & invalid MAC rejection",
+            "AT+E5PEER switch & invalid MAC rejection",
             ok_peer,
             f"zero={'ERROR' in p_z}, mcast={'ERROR' in p_mc}, bcast={'ERROR' in p_bc}, self={'ERROR' in p_self}",
             phase="protocol",
@@ -352,12 +345,12 @@ def run_wired_protocol_suite(
             else:
                 ensure_at_mode(sp)
         time.sleep(0.15)
-        role_lines = at_cmd(sp, "AT+E5ROLE?")
-        adv_restored = any(f"+E5ROLE:{orig_boot_role}," in ln for ln in role_lines)
+        stat_lines = at_cmd(sp, "AT+E5STAT?")
+        adv_restored = _board_status(stat_lines).get("board_mode") == orig_mode
         suite.record(
             f"Rapid {cycles}x binary enter/session/exit cycles @ {high_baud} baud",
             passed_cycles == cycles and adv_restored,
-            f"passed={passed_cycles}/{cycles}, avg_ms={sum(latencies_ms)/max(1, len(latencies_ms)):.1f}, role_restored={adv_restored}",
+            f"passed={passed_cycles}/{cycles}, avg_ms={sum(latencies_ms)/max(1, len(latencies_ms)):.1f}, mode_restored={adv_restored}",
             {"latencies_ms": latencies_ms},
             phase="protocol",
         )
@@ -438,10 +431,10 @@ def run_wired_protocol_suite(
                     if up:
                         break
                     time.sleep(0.2)
-                role_lines = at_cmd(sp, "AT+E5ROLE?") if up else []
+                stat_lines = at_cmd(sp, "AT+E5STAT?") if up else []
                 peer_lines = at_cmd(sp, "AT+E5PEER?") if up else []
                 nv_intact = (
-                    any(f"+E5ROLE:{orig_boot_role}," in ln and local_mac in ln for ln in role_lines)
+                    any(f"+E5STAT:{orig_mode}," in ln and local_mac in ln for ln in stat_lines)
                     and any(f"+E5PEER:{orig_peer}" in ln for ln in peer_lines)
                 )
                 ok_re, buf2 = enter_binary(sp, high_baud) if up else (False, bytearray())
@@ -458,10 +451,16 @@ def run_wired_protocol_suite(
                     phase="protocol",
                 )
     finally:
-        ensure_at_mode(sp)
-        at_cmd(sp, f"AT+E5ROLE={orig_boot_role}")
-        at_cmd(sp, f"AT+E5PEER={orig_peer}")
-        sp.close()
+        try:
+            if orig_mode and ensure_at_mode(sp):
+                current = _board_status(at_cmd(sp, "AT+E5STAT?"))
+                if current.get("local_mac") == local_mac:
+                    if (current.get("pinned_mac") or "ANY") != orig_peer:
+                        at_cmd(sp, f"AT+E5PEER={orig_peer}")
+                    if current["board_mode"] != orig_mode:
+                        at_cmd(sp, f"AT+E5MODE={orig_mode}")
+        finally:
+            sp.close()
 
 
 def _run_binary_edge_cases(sp: Win32SerialPort, suite: Suite, *, high_baud: int, local_mac: str) -> None:
@@ -505,7 +504,7 @@ def _run_binary_edge_cases(sp: Win32SerialPort, suite: Suite, *, high_baud: int,
         for name, cmd, payload in [
             ("IDENTIFY", BIN_CMD_IDENTIFY, struct.pack("<H", 200)),
             ("SCAN", BIN_CMD_SCAN, b"\x00"),
-            ("SET_ROLE", BIN_CMD_SET_ROLE, bytes([0, 0])),
+            ("SET_MODE", BIN_CMD_SET_MODE, bytes([0])),
             ("SET_PEER", BIN_CMD_SET_PEER, bytes([0, 0]) + b"\x00" * 6),
             ("SET_INTV", BIN_CMD_SET_INTV, struct.pack("<H", 0x0C)),
             ("HOST_CTRL", BIN_CMD_STREAM_HOST_CTRL, bytes([BIN_HOST_CTRL_GET_STATS])),
@@ -584,6 +583,27 @@ def _run_binary_edge_cases(sp: Win32SerialPort, suite: Suite, *, high_baud: int,
             "5x truncated frame (>50ms) parser timeout NACK + recovery",
             trunc_nack == 5 and trunc_ok == 5,
             f"nacks={trunc_nack}/5, ok={trunc_ok}/5",
+            phase="protocol",
+        )
+
+        # Rejected mutations must leave both the mode and expected sequence unchanged.
+        before = bin_txrx(sp, buf, BIN_CMD_PING, 0, b"")
+        mode = parse_bin_status(before[3])["board_mode"] if before else None
+        connect = bin_txrx(sp, buf, BIN_CMD_DAP_WIRED, seq, b"\x02\x01")
+        seq += 1
+        retired = bin_txrx(sp, buf, 0x04, seq, bytes([1]))
+        bad_mode = bin_txrx(sp, buf, BIN_CMD_SET_MODE, seq, bytes([3, 0]))
+        busy = bin_txrx(sp, buf, BIN_CMD_SET_MODE, seq, bytes([1 if mode == "IDLE" else 0]))
+        disconnect = bin_txrx(sp, buf, BIN_CMD_DAP_WIRED, seq, b"\x03")
+        seq += 1
+        after = bin_txrx(sp, buf, BIN_CMD_PING, 0, b"")
+        suite.record(
+            "SET_MODE rejects role payloads and preserves an active SWD owner",
+            bool(connect and connect[3] == b"\x02\x01" and bad_mode and bad_mode[1] == BIN_STATUS_PARAM_ERR
+                 and retired and retired[1] == BIN_STATUS_UNKNOWN_CMD
+                 and busy and busy[1] == BIN_STATUS_BUSY and disconnect and disconnect[3] == b"\x03\x00"
+                 and after and parse_bin_status(after[3])["board_mode"] == mode),
+            f"mode={mode}, invalid={bad_mode and bad_mode[1]}, busy={busy and busy[1]}",
             phase="protocol",
         )
 
@@ -752,8 +772,8 @@ def run_sle_link_suite(
         sp = Win32SerialPort(port, 115200)
         try:
             sp.flush_input()
-            lines = at_cmd(sp, "AT+E5ROLE=TARGET", timeout_s=2.0)
-            if not any(",TARGET," in ln for ln in lines):
+            lines = at_cmd(sp, "AT+E5MODE=IDLE", timeout_s=2.0)
+            if "+E5MODE:IDLE" not in lines:
                 continue
             time.sleep(0.4)
         finally:

@@ -72,7 +72,7 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     e528h_stream_tx_queue_finish_send(&q, 6U, tail_snapshot, 1U, true, false, &st);
     TEST_CHECK(q.tail == tail_snapshot && st.batches_sent == 4U);
 
-    /* Wire 64-byte STREAM_STATS prefix + 24-byte STG1 segmented stage breakdown. */
+    /* Wire 64-byte STREAM_STATS prefix + 32-byte STG2 segmented stage breakdown. */
     st.samples_captured = 100U;
     st.swd_read_cyc_min = 2400U;
     st.swd_read_cyc_max = 7200U;
@@ -81,6 +81,7 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     st.sle_credit_wait_us = 2850U;
     st.start_ts_us = 0x1122334455667788ULL;
     st.last_ts_us = 0x1122334455668899ULL;
+    st.faulted_var_mask = 0x000000050000000AULL;
 
     uint8_t rsp[DAP_PACKET_SIZE];
     uint16_t rsp_len = e528h_stream_stats_encode(0x03U, 0U, true, 2U, 0x0042U, 240U, &st, rsp);
@@ -100,13 +101,15 @@ static void test_tx_queue_backlog_coalesce_and_preempt_stats(void)
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 52U) == 0x11223344U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 56U) == 0x55668899U);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 60U) == 0x11223344U);
-    /* Verify STG1 extension fields. */
-    TEST_CHECK(memcmp(rsp + 64U, "STG1", 4U) == 0);
+    /* Verify STG2 extension fields including faulted_var_mask. */
+    TEST_CHECK(memcmp(rsp + 64U, "STG2", 4U) == 0);
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 68U) == 1U);    /* batches_dropped_ring */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 72U) == 2U);    /* batches_dropped_tx */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 76U) == 3U);    /* batches_dropped_preempt */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 80U) == 2850U); /* sle_credit_wait_us */
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 84U) == 4U);    /* sle_tx_submit_ok */
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 88U) == 0x0000000AU);
+    TEST_CHECK(e528h_stream_rd_u32_le(rsp + 92U) == 0x00000005U);
 }
 
 static uint32_t mock_target_read(uint32_t addr, uint8_t size, bool is_dp)
@@ -246,8 +249,29 @@ static void test_row300_samples_captured_32bit_wraparound(void)
     TEST_CHECK(e528h_stream_rd_u32_le(rsp + 40U) == 20U);
 }
 
+static void test_fault_mask_survives_dropped_notification(void)
+{
+    e528h_stream_tx_queue_t q = {0};
+    e528h_stream_stats_t st = { .faulted_var_mask = 2ULL, .last_err_var_idx = 1U, .last_err_ack = 4U };
+    e528h_stream_tx_queue_reset(&q, 1U);
+    TEST_CHECK(!e528h_stream_tx_queue_commit(&q, 1U, 0U, 0U, 0ULL, 1U, 8U, 3U, 0U,
+                                              E528H_STREAM_MAX_PAYLOAD, &st));
+    for (uint32_t i = 0U; i < 3U; ++i) {
+        if (i == 2U) {
+            st.faulted_var_mask |= 4ULL;
+        }
+        TEST_CHECK(e528h_stream_tx_queue_commit(&q, 1U, i, i, 0ULL, 1U, 8U, 3U, 0U, 32U, &st));
+        uint8_t *p = e528h_stream_slot_payload(&q.slots[i]);
+        TEST_CHECK(q.slots[i].len == 42U && p[32] == st.faulted_var_mask);
+        TEST_CHECK((p[1] & E528H_STREAM_BATCH_FLAG_FAULT_ISOLATED) == 0U);
+        TEST_CHECK((p[1] & E528H_STREAM_BATCH_FLAG_FAULT_MASK) != 0U);
+        TEST_CHECK(p[40] == 1U && p[41] == 4U);
+    }
+}
+
 int main(void)
 {
+    test_fault_mask_survives_dropped_notification();
     TEST_CHECK(e528h_stream_batch_limit(0U, 1024U) == 1024U);
     TEST_CHECK(e528h_stream_batch_limit(1452U, 1199U) == 1199U);
     TEST_CHECK(e528h_stream_batch_limit(512U, 1024U) == 512U);
@@ -258,6 +282,30 @@ int main(void)
     test_tx_queue_backlog_coalesce_and_preempt_stats();
     test_fw_m20_read_plan_equivalence();
     test_row300_samples_captured_32bit_wraparound();
+
+    /* V3: faulted_var_mask skips bad variables cleanly and auto-max-rate respects transport budgets. */
+    e528h_stream_cfg_t fcfg;
+    (void)memset(&fcfg, 0, sizeof(fcfg));
+    fcfg.var_count = 2U;
+    fcfg.csw_base = E528H_AP_CSW_DEFAULT_BASE;
+    fcfg.vars[0] = (e528h_stream_var_t){ .addr = 0x20000000U, .size = 4U, .flags = 0U };
+    fcfg.vars[1] = (e528h_stream_var_t){ .addr = 0x20000004U, .size = 4U, .flags = 0U };
+    fcfg.faulted_var_mask = (1ULL << 1U);
+    e528h_stream_compile_read_plan(&fcfg);
+    TEST_CHECK(fcfg.bus_val_count == 1U);
+    TEST_CHECK(fcfg.var_bus_slot[0] == 0U && fcfg.var_bus_slot[1] == 0xFFU);
+
+    uint32_t single_2m = e528h_stream_compute_auto_rate_hz(E528H_STREAM_SINK_SLE, 2000000U, 6U, 1U, true, 0U);
+    uint32_t sle_idle_uart = e528h_stream_compute_auto_rate_hz(E528H_STREAM_SINK_SLE, 115200U, 6U, 1U, true, 0U);
+    uint32_t capped = e528h_stream_compute_auto_rate_hz(E528H_STREAM_SINK_SLE, 2000000U, 6U, 1U, true, 10000U);
+    uint32_t slow_baud = e528h_stream_compute_auto_rate_hz(E528H_STREAM_SINK_UART, 115200U, 6U, 1U, true, 0U);
+    uint32_t wifi_rate = e528h_stream_compute_auto_rate_hz(E528H_STREAM_SINK_WIFI, 0U, 6U, 1U, true, 0U);
+    TEST_CHECK(single_2m == 28000U);
+    TEST_CHECK(sle_idle_uart == single_2m);
+    TEST_CHECK(capped == 10000U);
+    TEST_CHECK(slow_baud < single_2m && slow_baud >= 1000U);
+    TEST_CHECK(wifi_rate >= single_2m);
+
     (void)printf("test_stream_queue: PASS\n");
     return 0;
 }

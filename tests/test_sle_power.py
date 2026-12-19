@@ -76,8 +76,8 @@ class TestSlePower(unittest.TestCase):
             if cmd == "E5PWR=DEFAULT":
                 self.levels[name] = self.boot
             return {
-                "E5ROLE?": f"AUTO,TARGET,ADV,{mac},000000000000",
-                "E5VER?": f"0.3.0,2,1024,48,{self.owner},-47,03FF,OFF,0,50c7c49",
+                "E5STAT?": f"SLE,{mac},0.4.0,50c7c49,ADV,NONE,{self.peers[name]},-47,OFF,0.0.0.0,0,0,{self.owner},C3FF,NONE",
+                "E5VER?": f"0.4.0,4,1024,48,{self.owner},-47,C3FF,OFF,0,50c7c49",
                 "E5PEER?": self.peers[name],
             }.get(cmd, self.levels[name])
 
@@ -95,6 +95,48 @@ class TestSlePower(unittest.TestCase):
             power.capture(self.args, self.out)
         self.assertFalse(any("=" in cmd for _, cmd in self.commands))
         self.run.assert_not_called()
+
+    def test_hil_never_overwrites_an_unknown_initial_mode(self):
+        from firmware.hil.stress import protocol_suite as hil
+
+        suite = Mock()
+        with patch.object(hil, "Win32SerialPort"), patch.object(hil, "ensure_at_mode", return_value=True), \
+                patch.object(hil, "at_cmd", return_value=["ERROR"]) as at:
+            hil.run_wired_protocol_suite("dummy", suite, Mock())
+        self.assertFalse(suite.record.call_args.args[1])
+        self.assertTrue(all(c.args[1].endswith("?") for c in at.call_args_list))
+
+    def test_hil_restores_v4_mode_and_peer_after_interruption(self):
+        from firmware.hil.stress import protocol_suite as hil
+
+        sent = []
+        snapshot = "+E5STAT:SLE,112233445566,0.4.0,sha,ADV,NONE,776655443322,0,OFF,0.0.0.0,0,0,NONE,C000,NONE"
+
+        def command(_port, cmd, **kwargs):
+            sent.append(cmd)
+            if cmd == "AT+E5STAT?":
+                return [snapshot if len(sent) < 7 else snapshot.replace("SLE", "IDLE").replace("776655443322", "ANY")]
+            if cmd == "AT+E5PEER?":
+                return ["+E5PEER:776655443322"]
+            if cmd == "AT+E5ID=200":
+                raise TimeoutError
+            return ["OK"]
+
+        with patch.object(hil, "Win32SerialPort"), patch.object(hil, "ensure_at_mode", return_value=True), \
+                patch.object(hil, "at_cmd", side_effect=command), self.assertRaises(TimeoutError):
+            hil.run_wired_protocol_suite("dummy", Mock(), Mock())
+        self.assertEqual(sent[-2:], ["AT+E5PEER=776655443322", "AT+E5MODE=SLE"])
+
+    def test_v4_status_checks_mode_and_identity(self):
+        slot = self.uart("h")
+        self.assertEqual(power.read_board(slot, self.args.host_mac)["link_state"], "ADV")
+        self.assertEqual(self.commands, [("h", "E5STAT?")])
+        with self.assertRaises(RuntimeError):
+            power.read_board(slot, self.args.target_mac)
+        slot.at.side_effect = None
+        slot.at.return_value = "IDLE,112233445566,0.4.0,sha,OFF,NONE,ANY,0,OFF,0.0.0.0,0,0,NONE,C000,NONE"
+        with self.assertRaises(RuntimeError):
+            power.read_board(slot, self.args.host_mac)
 
     def test_busy_no_changes(self):
         self.owner = "SLE"

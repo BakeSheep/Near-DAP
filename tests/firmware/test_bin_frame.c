@@ -153,11 +153,11 @@ static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
 
     /* Reply cache stores and replays exact payload/status. */
     const uint8_t reply[3] = { 0x01U, 0x02U, 0x03U };
-    e528h_bin_pipeline_store_cache(&pipe, E528H_BIN_CMD_SET_ROLE, 1U, E528H_BIN_STATUS_OK, reply, sizeof(reply));
+    e528h_bin_pipeline_store_cache(&pipe, E528H_BIN_CMD_SET_MODE, 1U, E528H_BIN_STATUS_OK, reply, sizeof(reply));
     uint8_t c_status = 0xFFU;
     uint16_t c_len = 0U;
     uint8_t c_buf[8] = { 0 };
-    TEST_CHECK(e528h_bin_pipeline_lookup_cache(&pipe, E528H_BIN_CMD_SET_ROLE, 1U, &c_status, &c_len, c_buf));
+    TEST_CHECK(e528h_bin_pipeline_lookup_cache(&pipe, E528H_BIN_CMD_SET_MODE, 1U, &c_status, &c_len, c_buf));
     TEST_CHECK(c_status == E528H_BIN_STATUS_OK && c_len == 3U && memcmp(c_buf, reply, 3U) == 0);
 
     /* Sequence wraparound 0xFFFF -> 1. */
@@ -165,13 +165,13 @@ static void test_fw_h5_and_fw_m7_pipeline_seq_and_inflight(void)
     TEST_CHECK(e528h_bin_next_seq(0xFFFFU) == 1U);
     TEST_CHECK(e528h_bin_next_seq(1U) == 2U);
 
-    /* A busy RX transition does not cache a reply or advance SET_ROLE. */
+    /* A busy RX transition does not cache a reply or advance SET_MODE. */
     e528h_bin_pipeline_advance_seq(&pipe, 6U);
-    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_OK);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_MODE, 7U, false) == E528H_BIN_SEQ_OK);
     TEST_CHECK(pipe.expected_seq == 7U);
-    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_OK);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_MODE, 7U, false) == E528H_BIN_SEQ_OK);
     e528h_bin_pipeline_advance_seq(&pipe, 7U);
-    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_ROLE, 7U, false) == E528H_BIN_SEQ_MISMATCH);
+    TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_MODE, 7U, false) == E528H_BIN_SEQ_MISMATCH);
     TEST_CHECK(e528h_bin_pipeline_accept_ctrl_seq(&pipe, E528H_BIN_CMD_SET_PEER, 8U, false) == E528H_BIN_SEQ_OK);
     TEST_CHECK(pipe.expected_seq == 9U);
 
@@ -446,6 +446,16 @@ static void test_p1_3_cache_eviction_and_seq_wraparound(void)
 
 int main(void)
 {
+    TEST_CHECK(E528H_BIN_CMD_SET_MODE == 0x12U);
+    TEST_CHECK(!e528h_bin_cmd_allows_nack(0x04U));
+    TEST_CHECK(e528h_bin_cmd_allows_nack(E528H_BIN_CMD_SET_MODE));
+    uint8_t mode[2] = {0U, 0U};
+    for (uint8_t op = 0U; op <= 5U; op++) {
+        mode[0] = op;
+        TEST_CHECK(!e528h_bin_valid_mode_request(mode, 2U));
+        TEST_CHECK(e528h_bin_valid_mode_request(mode, 1U) == (op <= 4U));
+    }
+    TEST_CHECK(!e528h_bin_valid_mode_request(NULL, 0U));
     test_sle_reply_lifetime();
     test_encode_decode_and_inplace_stream();
     test_fw_m6_nack_policy_resync_and_timeout();

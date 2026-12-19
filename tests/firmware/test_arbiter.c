@@ -285,8 +285,27 @@ static void test_direct_uart_stream_retains_pause(void)
     TEST_CHECK(fx.wired_owner_changed && !fx.wired_owner_active);
 }
 
+static void test_mode_change_exclusion(void)
+{
+    e528h_arbiter_t arb;
+    e528h_arbiter_init(&arb, NULL, NULL);
+    TEST_CHECK(!e528h_arbiter_mode_busy(&arb));
+    arb.owner.sink = E528H_STREAM_SINK_WIFI;
+    TEST_CHECK(e528h_arbiter_mode_busy(&arb));
+    arb.owner.sink = E528H_DAP_NONE;
+    arb.active_transfer.sink = E528H_STREAM_SINK_UART;
+    TEST_CHECK(e528h_arbiter_mode_busy(&arb));
+    arb.active_transfer.sink = E528H_DAP_NONE;
+    arb.takeover.active = true;
+    TEST_CHECK(e528h_arbiter_mode_busy(&arb));
+    arb.takeover.active = false;
+    arb.stream_owns_port = true;
+    TEST_CHECK(e528h_arbiter_mode_busy(&arb));
+}
+
 int main(void)
 {
+    test_mode_change_exclusion();
     test_direct_uart_stream_retains_pause();
     test_priority_preemption_and_stale_release();
     test_fw_h8_takeover_supersede_while_stream_active();

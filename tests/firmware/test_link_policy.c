@@ -10,24 +10,16 @@
 
 static void test_wifi_security_whitelist(void)
 {
-    /* Allowed personal WPA2/WPA3 security types. */
-    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA2PSK));
-    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_SAE));
-    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA3_WPA2_PSK_MIX));
-
-    /* Rejected downgraded, open, WEP, legacy WPA, enterprise, or unknown modes. */
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_INVALID));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_OPEN));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WEP));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WEP_OPEN));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPAPSK));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA2_WPA_PSK_MIX));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA2));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA3));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_OWE));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_UNKNOWN));
-    TEST_CHECK(!e528h_wifi_security_type_allowed(99));
+    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_OPEN, true));
+    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_OWE, true));
+    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA2PSK, true));
+    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA2PSK, false));
+    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_SAE, false));
+    TEST_CHECK(e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPA3_WPA2_PSK_MIX, false));
+    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_OPEN, false));
+    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WEP, false));
+    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_WPAPSK, false));
+    TEST_CHECK(!e528h_wifi_security_type_allowed(E528H_WIFI_SEC_INVALID, false));
 }
 
 static void test_sle_bond_preservation_policy(void)

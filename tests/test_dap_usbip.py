@@ -592,14 +592,17 @@ class TestNearDapUsbip(unittest.TestCase):
                 if not cmd:
                     return
                 self.written.append(cmd)
-                if cmd == "AT+E5ROLE?":
+                if cmd == "AT+E5STAT?":
                     self.lines.append("E528H SLE DAP debug noise")
-                    self.lines.append(f"+E5ROLE:AUTO,{self.role},{self.link},E21122334455,E266778899AA")
+                    mode = "SLE" if self.role == "HOST" else "IDLE"
+                    self.lines.append(
+                        f"+E5STAT:{mode},E21122334455,0.4.0,dev,{self.link},E266778899AA,ANY,-45,OFF,0.0.0.0,0,0,NONE,FFFF,NONE"
+                    )
                     self.lines.append("OK")
-                elif cmd == "AT+E5ROLE=HOST":
+                elif cmd == "AT+E5MODE=SLE":
                     self.role = "HOST"
                     self.link = "READY"
-                    self.lines.append("+E5ROLE:AUTO,HOST,READY,E21122334455,E266778899AA")
+                    self.lines.append("+E5MODE:SLE")
                     self.lines.append("OK")
                 elif cmd.startswith("AT+E5BIN"):
                     self.lines.append("ERROR")
@@ -679,12 +682,17 @@ class TestNearDapUsbip(unittest.TestCase):
                     if self.baud != 115200:
                         return
                     cmd = data.decode("ascii", errors="ignore").strip()
-                    if cmd == "AT+E5ROLE?":
-                        self.lines.append("+E5ROLE:AUTO,TARGET,ADV,E20000000001,000000000000")
+                    if cmd == "AT+E5STAT?":
+                        mode = "SLE" if self.role == 1 else "IDLE"
+                        link = "READY" if self.role == 1 else "OFF"
+                        peer = "E20000000002" if self.role == 1 else "NONE"
+                        self.lines.append(
+                            f"+E5STAT:{mode},E20000000001,0.4.0,dev,{link},{peer},ANY,0,OFF,0.0.0.0,0,0,NONE,FFFF,NONE"
+                        )
                         self.lines.append("OK")
-                    elif cmd == "AT+E5ROLE=HOST":
+                    elif cmd == "AT+E5MODE=SLE":
                         self.role = 1
-                        self.lines.append("+E5ROLE:AUTO,HOST,READY,E20000000001,E20000000002")
+                        self.lines.append("+E5MODE:SLE")
                         self.lines.append("OK")
                     elif cmd.startswith("AT+E5BIN="):
                         req_baud = int(cmd.split("=", 1)[1])
@@ -779,7 +787,7 @@ class TestNearDapUsbip(unittest.TestCase):
         self.assertFalse(backend.binary_mode)
         self.assertEqual(backend.packet_size, 64)
         self.assertEqual(backend.get_serial_number(), "NEARDAP-E21122334455")
-        self.assertIn("AT+E5ROLE=HOST", legacy.written)
+        self.assertIn("AT+E5MODE=SLE", legacy.written)
         self.assertEqual(backend.exchange(bytes([0x02, 0x01]) + b"\x00" * 62), bytes([0x02, 0x01]))
         legacy.sle_up = False
         self.assertEqual(backend.exchange(bytes([0x00, 0x04])), b"\x00\x062.1.2\x00")
@@ -2309,11 +2317,11 @@ class TestNearDapUsbip(unittest.TestCase):
                 return (
                     struct.pack(
                         "<BBHIBBBBBHH",
-                        2,
+                        4,
                         flags,
                         512,
                         self.baud,
-                        0,
+                        2,
                         1,
                         self.link_state,
                         2 if ready else 0,
@@ -2324,6 +2332,7 @@ class TestNearDapUsbip(unittest.TestCase):
                     + bytes.fromhex(self.local_mac)
                     + peer_bytes
                     + pin_bytes
+                    + struct.pack("<BBBBBbH", 0, 4, 0, 48, 0, -50, 0xC000) + bytes(15)
                 )
 
             def set_baudrate(self, baud: int) -> None:
@@ -2351,8 +2360,8 @@ class TestNearDapUsbip(unittest.TestCase):
                         if self.pings_after_pin >= 2:
                             self.link_state = 5  # READY
                         self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
-                    elif msg_type == near_dap.BIN_CMD_SET_ROLE:
-                        if payload[:2] == b"\x03\x00":
+                    elif msg_type == near_dap.BIN_CMD_SET_MODE:
+                        if payload[:1] == b"\x04":
                             self.link_state = 3  # SCAN
                             self.pings_after_pin = 0
                         self._push_out(near_dap.encode_bin_frame(msg_type, seq, self._status_payload()))
@@ -2394,7 +2403,7 @@ class TestNearDapUsbip(unittest.TestCase):
             unpair=True,
         )
         try:
-            self.assertIn((near_dap.BIN_CMD_SET_ROLE, b"\x03\x00"), fake_ok.commands)
+            self.assertIn((near_dap.BIN_CMD_SET_MODE, b"\x04"), fake_ok.commands)
             self.assertIn(
                 (near_dap.BIN_CMD_SET_PEER, b"\x01\x01" + bytes.fromhex("E2826BF1714E")),
                 fake_ok.commands,
@@ -2458,10 +2467,15 @@ class TestNearDapUsbip(unittest.TestCase):
                 if not cmd:
                     return
                 self.cmds.append(cmd)
-                if cmd == "AT+E5ROLE?":
-                    self.lines.extend([f"+E5ROLE:AUTO,HOST,READY,E21122334455,{self.connected_peer}", "OK"])
-                elif cmd == "AT+E5ROLE=UNPAIR":
-                    self.lines.extend(["+E5ROLE:AUTO,HOST,SCAN,E21122334455,000000000000", "OK"])
+                if cmd == "AT+E5STAT?":
+                    self.lines.extend(
+                        [
+                            f"+E5STAT:SLE,E21122334455,0.4.0,dev,READY,{self.connected_peer},ANY,-42,OFF,0.0.0.0,0,0,NONE,FFFF,NONE",
+                            "OK",
+                        ]
+                    )
+                elif cmd == "AT+E5PEER=UNPAIR":
+                    self.lines.extend(["+E5PEER:ANY", "OK"])
                 elif cmd.startswith("AT+E5PEER="):
                     val = cmd.split("=", 1)[1].split(",", 1)[0]
                     self.lines.extend([f"+E5PEER:{val}", "OK"])
@@ -2486,7 +2500,7 @@ class TestNearDapUsbip(unittest.TestCase):
             unpair=True,
         )
         try:
-            self.assertIn("AT+E5ROLE=UNPAIR", fake_at.cmds)
+            self.assertIn("AT+E5PEER=UNPAIR", fake_at.cmds)
             self.assertIn("AT+E5PEER=E266778899AA,SAVE", fake_at.cmds)
         finally:
             at_backend.close()
@@ -2667,10 +2681,15 @@ class TestNearDapUsbip(unittest.TestCase):
                 if not cmd:
                     return
                 self.cmds.append(cmd)
-                if cmd == "AT+E5ROLE?":
+                if cmd == "AT+E5STAT?":
                     self.role_queries += 1
                     if self.role_queries >= 2:
-                        self.lines.extend(["+E5ROLE:AUTO,HOST,READY,E20000000001,E20000000011", "OK"])
+                        self.lines.extend(
+                            [
+                                "+E5STAT:SLE,E20000000001,0.4.0,dev,READY,E20000000011,ANY,-40,OFF,0.0.0.0,0,0,NONE,FFFF,NONE",
+                                "OK",
+                            ]
+                        )
                 elif cmd == "AT+E5SCAN=600":
                     self.lines.extend(
                         [
@@ -3068,8 +3087,13 @@ class TestNearDapUsbip(unittest.TestCase):
             def write(self, data: bytes) -> None:
                 if not self.bin_mode:
                     cmd = data.decode("ascii", errors="ignore").strip()
-                    if cmd == "AT+E5ROLE?":
-                        self.at_lines.extend(["+E5ROLE:AUTO,HOST,READY,E21122334455,E266778899AA", "OK"])
+                    if cmd == "AT+E5STAT?":
+                        self.at_lines.extend(
+                            [
+                                "+E5STAT:SLE,E21122334455,0.4.0,dev,READY,E266778899AA,ANY,-42,OFF,0.0.0.0,0,0,NONE,FFFF,NONE",
+                                "OK",
+                            ]
+                        )
                     elif cmd.startswith("AT+E5BIN="):
                         req_baud = int(cmd.split("=", 1)[1])
                         attempted_bauds.append(req_baud)
@@ -3122,6 +3146,61 @@ class TestNearDapUsbip(unittest.TestCase):
         finally:
             backend.close()
 
+    def test_legacy_opcode_is_never_sent_for_mode_or_unpair(self) -> None:
+        self.assertEqual(near_dap.BIN_CMD_SET_MODE, 0x12)
+        backend = object.__new__(near_dap.SerialDapBackend)
+        backend._binary_mode = True
+        backend._binary_version = 2
+        backend._mode_select = False
+        backend._bin_command_active = Mock()
+        self.assertEqual(backend.set_mode("WIFI"), (False, None))
+        self.assertEqual(backend.unpair(), (False, None))
+        backend._bin_command_active.assert_not_called()
+
+    def test_v4_batch_isolation_mask_is_required(self) -> None:
+        flags = dap_constants.STREAM_BATCH_FLAG_FAULT_ISOLATED | dap_constants.STREAM_BATCH_FLAG_FAULT_MASK
+        data = struct.pack("<BBHIIQHBBIII", 1, flags, 1, 1, 0, 0, 1, 12, 2, 1, 42, 0)
+        with self.assertRaises(ValueError):
+            near_dap.parse_stream_batch(data)
+        batch = near_dap.parse_stream_batch(data + struct.pack("<QBB", 2, 1, 4))
+        self.assertEqual((batch.faulted_var_mask, batch.last_err_var_idx, batch.last_err_ack), (2, 1, 4))
+        # The first notification was dropped. A later delta-timestamp batch still carries the mask.
+        flags = dap_constants.STREAM_BATCH_FLAG_FAULT_MASK | dap_constants.STREAM_BATCH_FLAG_DELTA_TS
+        data = struct.pack("<BBHIIQHBBHII", 1, flags, 1, 2, 1, 5, 1, 10, 2, 0, 42, 0)
+        batch = near_dap.parse_stream_batch(data + struct.pack("<QBB", 2, 1, 4))
+        self.assertEqual((batch.faulted_var_mask, batch.last_err_var_idx), (2, 1))
+
+    def test_v4_status_payload_and_at_stat_parser(self) -> None:
+        raw = (
+            struct.pack("<BBHIBBBBBHH", 4, 0xC7, 1024, 2000000, 3, 0x05, 5, 2, 10, 12, 1500)
+            + bytes.fromhex("E21122334455")
+            + bytes.fromhex("E266778899AA")
+            + bytes.fromhex("E266778899AA")
+            + struct.pack("<BBBBBbH", 0, 4, 0, 48, 3, -44, 0xC000)
+            + struct.pack("<Bb", 3, -55)
+            + b"abc1234\x00"
+            + bytes([3, 192, 168, 1, 88])
+        )
+        self.assertEqual(len(raw), near_dap.BIN_STATUS_V4_PAYLOAD_SIZE)
+        st = near_dap.parse_bin_status(raw)
+        self.assertEqual(st["proto_ver"], 4)
+        self.assertEqual(st["board_mode"], "WIFI")
+        self.assertEqual(st["sle_link_side"], "INITIATOR")
+        self.assertTrue(st["wifi_saved"])
+        self.assertTrue(st["link_ready"])
+        self.assertEqual(st["wifi_ip"], "192.168.1.88")
+        stat = near_dap.parse_at_stat_line(
+            "+E5STAT:WIFI,E21122334455,0.4.0,abc1234,OFF,NONE,ANY,0,READY,192.168.1.88,1,-55,WIFI,FFFF,4C61625F4150"
+        )
+        assert stat is not None
+        self.assertEqual(stat["board_mode"], "WIFI")
+        self.assertEqual(stat["local_mac"], "E21122334455")
+        self.assertIsNone(stat["peer_mac"])
+        self.assertIsNone(stat["pinned_mac"])
+        self.assertEqual(stat["wifi_ip"], "192.168.1.88")
+        self.assertTrue(stat["wifi_saved"])
+        self.assertEqual(stat["wifi_ssid"], "Lab_AP")
+
     def test_binary_frame_1024_byte_limit(self) -> None:
         payload_1024 = bytes((i * 7) & 0xFF for i in range(1024))
         frame_1024 = near_dap.encode_bin_frame(near_dap.BIN_CMD_DAP_SLE, 0x0042, payload_1024)
@@ -3155,10 +3234,10 @@ class TestNearDapUsbip(unittest.TestCase):
             usbip.stop()
             t_usbip.join(timeout=2.0)
 
-    def test_binary_target_restarts_dma_session_after_switching_to_host(self) -> None:
+    def test_v4_wired_restarts_dma_session_after_switching_to_sle(self) -> None:
         serial = near_dap.SerialDapBackend
-        features = dap_constants.FW_FEAT_SLE_RX_DMA
-        target = dict(proto_ver=2, active_role="TARGET", packet_size=1024, pipelined=True,
+        features = dap_constants.FW_FEAT_SLE_RX_DMA | dap_constants.FW_FEAT_MODE_SELECT
+        target = dict(proto_ver=4, board_mode="WIRED", packet_size=1024, pipelined=True,
                       baudrate=2000000, features=features, local_mac="E21122334455")
         sessions = []
 
@@ -3175,12 +3254,14 @@ class TestNearDapUsbip(unittest.TestCase):
                 if len(sessions) == 2:
                     return near_dap.BIN_STATUS_BUSY, b""
                 return near_dap.BIN_STATUS_OK, payload[:8]
-            self.assertIn(command, (near_dap.BIN_CMD_SET_ROLE, near_dap.BIN_CMD_PING))
+            self.assertIn(command, (near_dap.BIN_CMD_SET_MODE, near_dap.BIN_CMD_PING))
+            if command == near_dap.BIN_CMD_SET_MODE:
+                self.assertEqual(payload, bytes([2]))
             mask = features
             if command == near_dap.BIN_CMD_PING:
                 mask |= dap_constants.FW_FEAT_SLE_RX_DMA_ACTIVE
-            status = (struct.pack("<BBHIBBBBBHH", 2, 0xC7, 1024, 2000000, 0, 1, 5, 2, 10, 12, 1500)
-                      + bytes(18) + struct.pack("<BBBBBbH", 0, 3, 0, 0, 0, -50, mask))
+            status = (struct.pack("<BBHIBBBBBHH", 4, 0xC7, 1024, 2000000, 2, 1, 5, 2, 10, 12, 1500)
+                      + bytes(18) + struct.pack("<BBBBBbH", 0, 4, 0, 48, 0, -50, mask) + bytes(15))
             return near_dap.BIN_STATUS_OK, status
 
         with ExitStack() as stack:

@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from typing import Callable, Deque, Optional, Sequence
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -63,6 +64,7 @@ from near_dap.suite_benchmark import (  # noqa: E402
     merge_step_reports,
     probe_router_runtime,
     render_markdown_report,
+    provision_wifi_via_serial,
     resolve_router_client_ip,
     run_serial_mode_suite,
 )
@@ -817,6 +819,15 @@ class BenchmarkSuiteOfflineTests(unittest.TestCase):
         self.assertIn("单板 Wi-Fi (板卡↔路由器)", md)
         self.assertIn("SSH 隧道 RTT 占比", md)
         self.assertIn("H750_RTOS_CPP_Test.elf", md)
+
+    def test_wifi_provisioning_without_client_ip(self) -> None:
+        with patch("near_dap.suite_benchmark.Win32SerialPort"), patch("near_dap.suite_benchmark.time.sleep"), \
+                patch("near_dap.suite_benchmark._send_at_wifi_cmd") as send:
+            send.return_value = {"state": "READY", "ipv4": "192.168.1.189"}
+            for client in (None, "192.0.2.3"):
+                send.reset_mock()
+                provision_wifi_via_serial("COM1", "Lab", "test-only", client_ipv4=client)
+                self.assertEqual(send.call_args_list[1].args[1], "AT+E5WIFI=4C6162,746573742D6F6E6C79")
 
     def test_wifi_utf8_hex_and_router_client_ip_separation(self) -> None:
         utf8_ssid = "测试热点-2.4G"

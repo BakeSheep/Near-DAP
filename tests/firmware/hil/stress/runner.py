@@ -76,10 +76,10 @@ def run_verify_phase(
     try:
         at_ok = ensure_at_mode(sp)
         ver = at_cmd(sp, "AT+E5VER?") if at_ok else []
-        role = at_cmd(sp, "AT+E5ROLE?") if at_ok else []
+        stat = at_cmd(sp, "AT+E5STAT?") if at_ok else []
         peer = at_cmd(sp, "AT+E5PEER?") if at_ok else []
         ver_line = next((ln for ln in ver if ln.startswith("+E5VER:")), "")
-        role_line = next((ln for ln in role if ln.startswith("+E5ROLE:")), "")
+        stat_line = next((ln for ln in stat if ln.startswith("+E5STAT:")), "")
         peer_line = next((ln for ln in peer if ln.startswith("+E5PEER:")), "")
     finally:
         sp.close()
@@ -109,11 +109,11 @@ def run_verify_phase(
     dp_ok = dpidr == layout.expected_dpidr if layout.expected_dpidr is not None else dpidr not in (0, 0xFFFFFFFF)
     suite.record(
         f"{'SLE ' if wireless else ''}Final board AT/NV & live target MCU health check",
-        at_ok and bool(ver_line) and bool(role_line) and dp_ok and tick_ok,
-        f"{role_line}, {peer_line}, DPIDR=0x{dpidr:08X}, {layout.tick_name}_250ms=+{tick_delta}",
+        at_ok and bool(ver_line) and bool(stat_line) and dp_ok and tick_ok,
+        f"{stat_line}, {peer_line}, DPIDR=0x{dpidr:08X}, {layout.tick_name}_250ms=+{tick_delta}",
         {
             "ver": ver_line,
-            "role": role_line,
+            "status": stat_line,
             "peer": peer_line,
             "dpidr": f"0x{dpidr:08X}",
             "tick_delta_250ms": tick_delta,

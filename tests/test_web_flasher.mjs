@@ -156,11 +156,11 @@ class MockBoard {
         if (frame.length === 18 && frame[6] === 0xf0 && this.state === "loader") return;
         if (this.state === "handshake") {
             const command = frame.toString("ascii");
-            if (command === "\r\nAT+E5ROLE?\r\n") {
+            if (command === "\r\nAT+E5STAT?\r\n") {
                 this.roleQueries++;
                 if (this.runningNearDap && this.roleQueries > 1) {
-                    this.reply("\r\n+E5RO");
-                    this.reply("LE:AUTO,TARGET,ADV,000000000001,000000000000\r\nOK\r\n");
+                    this.reply("\r\n+E5ST");
+                    this.reply("AT:IDLE,000000000001,0.3.1,dev,OFF,NONE,ANY,0,OFF,0.0.0.0,0,0,NONE,FFFF,NONE\r\nOK\r\n");
                 } else if (!this.silent) {
                     this.reply("ERROR\r\n");
                 }

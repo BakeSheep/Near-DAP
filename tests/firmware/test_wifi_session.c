@@ -164,6 +164,15 @@ static void test_framing_and_worker_validation(void)
     TEST_CHECK(!e528h_wifi_validate_cmd_msg(4U + 0U, 4U, E528H_WIFI_TCP_TYPE_REQUEST, 0U, 1024U));
     TEST_CHECK(!e528h_wifi_validate_cmd_msg(4U + 1025U, 4U, E528H_WIFI_TCP_TYPE_REQUEST, 1025U, 1024U));
     TEST_CHECK(!e528h_wifi_validate_cmd_msg(4U + 8U, 4U, E528H_WIFI_TCP_TYPE_STREAM_DATA, 8U, 1024U));
+
+    /* V3 STATUS_REQ (type=6) requires zero-length payload. */
+    uint8_t status_hdr[8] = {'D', 'A', 'P', 0U, 0x00U, 0x00U, E528H_WIFI_TCP_TYPE_STATUS_REQ, 0U};
+    TEST_CHECK(e528h_wifi_parse_req_header(status_hdr, 1024U, &type, &len) == E528H_WIFI_HDR_OK);
+    TEST_CHECK(type == E528H_WIFI_TCP_TYPE_STATUS_REQ && len == 0U);
+    status_hdr[4] = 1U;
+    TEST_CHECK(e528h_wifi_parse_req_header(status_hdr, 1024U, NULL, NULL) == E528H_WIFI_HDR_BAD_LEN);
+    TEST_CHECK(e528h_wifi_validate_cmd_msg(4U, 4U, E528H_WIFI_TCP_TYPE_STATUS_REQ, 0U, 1024U));
+    TEST_CHECK(!e528h_wifi_validate_cmd_msg(5U, 4U, E528H_WIFI_TCP_TYPE_STATUS_REQ, 1U, 1024U));
 }
 
 static void test_nv_clear_failure_preserves_saved_flag(void)
@@ -175,30 +184,20 @@ static void test_nv_clear_failure_preserves_saved_flag(void)
     TEST_CHECK(!e528h_wifi_nv_apply_clear_result(false, false));
 }
 
-static void test_peer_ipv4_allowlist(void)
-{
-    /* Reject unspecified, loopback, multicast, and broadcast. */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0x00000000U)); /* 0.0.0.0 */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0x7F000001U)); /* 127.0.0.1 */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0x7FFFFFFEU)); /* 127.255.255.254 */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0xE0000001U)); /* 224.0.0.1 */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0xEFFFFFFFU)); /* 239.255.255.255 */
-    TEST_CHECK(!e528h_wifi_peer_ipv4_allowed(0xFFFFFFFFU)); /* 255.255.255.255 */
-
-    /* Allow valid unicast LAN/WAN host addresses. */
-    TEST_CHECK(e528h_wifi_peer_ipv4_allowed(0xC0A80164U)); /* 192.168.1.100 */
-    TEST_CHECK(e528h_wifi_peer_ipv4_allowed(0x0A000002U)); /* 10.0.0.2 */
-    TEST_CHECK(e528h_wifi_peer_ipv4_allowed(0xAC100001U)); /* 172.16.0.1 */
-}
-
 int main(void)
 {
+    bool save = true;
+    TEST_CHECK(e528h_wifi_parse_save("OPEN", NULL, &save) && !save);
+    TEST_CHECK(e528h_wifi_parse_save("1234ABCD", NULL, &save) && !save);
+    TEST_CHECK(e528h_wifi_parse_save("1234ABCD", "SAVE", &save) && save);
+    TEST_CHECK(e528h_wifi_parse_save("save", NULL, &save) && save);
+    TEST_CHECK(e528h_wifi_parse_save("OPEN", "SAVE", &save) && save);
+    TEST_CHECK(!e528h_wifi_parse_save("OPEN", "invalid", &save));
     test_session_lifecycle_and_shutdown_before_detach();
     test_partial_send_deadline_and_abort();
     test_continuous_load_select_plan_no_starvation();
     test_stale_takeover_and_partial_rx_timeout();
     test_framing_and_worker_validation();
     test_nv_clear_failure_preserves_saved_flag();
-    test_peer_ipv4_allowlist();
     return 0;
 }
