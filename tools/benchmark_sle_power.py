@@ -17,7 +17,7 @@ from datetime import datetime
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "host"))
 from near_dap.backends import SerialDapBackend  # noqa: E402
 from near_dap.constants import BIN_STREAM_MAX_PAYLOAD  # noqa: E402
-from near_dap.protocol import StreamVar  # noqa: E402
+from near_dap.protocol import StreamVar, parse_at_stat_line  # noqa: E402
 from near_dap.stream_benchmark import run_stream_case  # noqa: E402
 
 
@@ -97,6 +97,17 @@ class Uart:
         pass
 
 
+def read_board(slot, mac):
+    status = parse_at_stat_line("+E5STAT:" + slot.at("E5STAT?"))
+    if not status or status["local_mac"] != mac or status["board_mode"] != "SLE":
+        raise RuntimeError(f"Expected SLE board {mac}, got {status}")
+    if status["swd_owner"] != "NONE":
+        raise RuntimeError("SWD already in use")
+    if status["link_state"] not in ("IDLE", "ADV"):
+        raise RuntimeError(f"Board busy: {status}")
+    return status
+
+
 def capture(args, out):
     with ExitStack() as stack:
         host = Uart(args.host)
@@ -108,12 +119,10 @@ def capture(args, out):
             ("target", target, args.target_mac, args.target_power),
             ("host", host, args.host_mac, args.host_power),
         ):
-            role = slot.at("E5ROLE?").split(",")
-            if role[3] != mac or role[2] not in ("IDLE", "ADV"):
-                raise RuntimeError(f"Unexpected {name} identity or link state: {role}")
+            status = read_board(slot, mac)
             info = out[name] = {
                 "port": slot.io.port,
-                "role": role,
+                "status": status,
                 "version": slot.at("E5VER?"),
                 "peer": slot.at("E5PEER?"),
                 "requested": dbm,

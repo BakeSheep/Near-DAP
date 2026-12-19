@@ -22,7 +22,7 @@ param(
 
     [switch]$PeerSave,
 
-    [ValidateSet('', 'Status', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair', 'PeerStatus', 'PeerSet', 'PeerAny', 'PeerAnySave', 'Scan', 'ActiveScan', 'Identify')]
+    [ValidateSet('', 'Status', 'Idle', 'Wired', 'Sle', 'Wifi', 'Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave', 'Unpair', 'PeerStatus', 'PeerSet', 'PeerAny', 'PeerAnySave', 'Scan', 'ActiveScan', 'Identify')]
     [string]$RoleAction = '',
 
     [ValidateRange(0, 10000)]
@@ -60,7 +60,9 @@ function Format-SlePeer([string]$Value) {
     return $clean
 }
 
-function Invoke-RoleCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine, [int]$TimeoutMs = 1500) {
+function Get-BoardStatus([System.IO.Ports.SerialPort]$Serial, [int]$TimeoutMs = 1500) {
+    $AtLine = 'AT+E5STAT?'
+
     $Serial.Write("$AtLine`r`n")
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     while ($deadline.ElapsedMilliseconds -lt $TimeoutMs) {
@@ -69,13 +71,12 @@ function Invoke-RoleCommand([System.IO.Ports.SerialPort]$Serial, [string]$AtLine
         } catch [TimeoutException] {
             continue
         }
-        if ($line -match '^\+E5ROLE:([A-Z]+),([A-Z]+),([A-Z]+),([0-9A-F]{12}),([0-9A-F]{12})$') {
+        if ($line -match '^\+E5STAT:(IDLE|WIRED|SLE|WIFI),([0-9A-F]{12}),[^,]*,[^,]*,([A-Z_]+),(NONE|[0-9A-F]{12}),') {
             return [PSCustomObject]@{
-                BootMode   = $Matches[1]
-                ActiveRole = $Matches[2]
-                LinkState  = $Matches[3]
-                LocalMac   = $Matches[4]
-                PeerMac    = $Matches[5]
+                Mode      = $Matches[1]
+                LocalMac  = $Matches[2]
+                LinkState = $Matches[3]
+                PeerMac   = $Matches[4]
             }
         }
         if ($line -eq 'ERROR') {
@@ -192,25 +193,37 @@ function Invoke-VersionCommand([System.IO.Ports.SerialPort]$Serial, [int]$Timeou
     return $null
 }
 
-function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [string]$ExpectedPeer = '', [int]$WaitMs = 6000) {
-    $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
-    if ($null -eq $status) {
-        return
+function Set-BoardMode([System.IO.Ports.SerialPort]$Serial, [string]$Mode) {
+    $Serial.Write("AT+E5MODE=$Mode`r`n")
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($timer.ElapsedMilliseconds -lt 2500) {
+        try { $line = $Serial.ReadLine().Trim() } catch [TimeoutException] { continue }
+        if ($line -eq 'ERROR') { throw "$Port rejected mode $Mode." }
+        if ($line -eq "+E5MODE:$Mode") {
+            $status = Get-BoardStatus $Serial
+            if ($status.Mode -ne $Mode) { throw "$Port did not confirm mode $Mode." }
+            return $status
+        }
     }
-    if ($status.ActiveRole -ne 'HOST') {
-        Write-Host "Switching $Port from $($status.ActiveRole) to HOST..."
-        $status = Invoke-RoleCommand $Serial 'AT+E5ROLE=HOST' 1500
+    throw "$Port did not acknowledge mode $Mode."
+}
+
+function Ensure-WirelessHost([System.IO.Ports.SerialPort]$Serial, [string]$ExpectedPeer = '', [int]$WaitMs = 6000) {
+    $status = Get-BoardStatus $Serial
+    if ($null -eq $status) { throw "$Port did not report Near-DAP v4 status." }
+    if ($status.Mode -ne 'SLE') {
+        $status = Set-BoardMode $Serial 'SLE'
     }
     $deadline = [Diagnostics.Stopwatch]::StartNew()
     while ($null -ne $status -and $status.LinkState -ne 'READY' -and $deadline.ElapsedMilliseconds -lt $WaitMs) {
         Start-Sleep -Milliseconds 200
-        $status = Invoke-RoleCommand $Serial 'AT+E5ROLE?' 800
+        $status = Get-BoardStatus $Serial 800
     }
     if ($null -ne $status) {
         if ($ExpectedPeer -and $ExpectedPeer -ne 'ANY' -and $status.LinkState -eq 'READY' -and $status.PeerMac -ne $ExpectedPeer) {
             throw "$Port connected to unexpected SLE target $($status.PeerMac) (expected $ExpectedPeer)."
         }
-        Write-Host "Unified Near-DAP [$($status.BootMode)/$($status.ActiveRole)] link=$($status.LinkState) local=$($status.LocalMac) peer=$($status.PeerMac)"
+        Write-Host "Unified Near-DAP [$($status.Mode)] link=$($status.LinkState) local=$($status.LocalMac) peer=$($status.PeerMac)"
     }
 }
 
@@ -407,21 +420,21 @@ try {
             Write-Host "Peer: $peerRes"
             return
         }
-        $cmdMap = @{
-            Status     = 'AT+E5ROLE?'
-            Auto       = 'AT+E5ROLE=AUTO'
-            Host       = 'AT+E5ROLE=HOST'
-            Target     = 'AT+E5ROLE=TARGET'
-            AutoSave   = 'AT+E5ROLE=AUTO,SAVE'
-            HostSave   = 'AT+E5ROLE=HOST,SAVE'
-            TargetSave = 'AT+E5ROLE=TARGET,SAVE'
-            Unpair     = 'AT+E5ROLE=UNPAIR'
+        if ($RoleAction -eq 'Unpair') {
+            $peerRes = Invoke-PeerCommand $serial 'AT+E5PEER=UNPAIR'
+            if ($null -eq $peerRes) { throw "$Port did not acknowledge UNPAIR." }
+            $res = Get-BoardStatus $serial
+        } elseif ($RoleAction -eq 'Status') {
+            $res = Get-BoardStatus $serial
+        } else {
+            $mode = $RoleAction.ToUpperInvariant()
+            if ($RoleAction -in @('Auto', 'Host', 'Target', 'AutoSave', 'HostSave', 'TargetSave')) {
+                $mode = 'SLE'
+            }
+            $res = Set-BoardMode $serial $mode
         }
-        $res = Invoke-RoleCommand $serial $cmdMap[$RoleAction] 2500
-        if ($null -eq $res) {
-            throw "$Port did not reply to $($cmdMap[$RoleAction]). Make sure the unified Near-DAP firmware is flashed."
-        }
-        Write-Host "Role: boot=$($res.BootMode) active=$($res.ActiveRole) link=$($res.LinkState) local=$($res.LocalMac) peer=$($res.PeerMac)"
+        if ($null -eq $res) { throw "$Port did not report Near-DAP v4 status." }
+        Write-Host "Mode=$($res.Mode) link=$($res.LinkState) local=$($res.LocalMac) peer=$($res.PeerMac)"
         if ($RoleAction -eq 'Status') {
             $verRes = Invoke-VersionCommand $serial 600
             if ($null -ne $verRes) {

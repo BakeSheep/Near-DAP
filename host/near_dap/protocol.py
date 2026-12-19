@@ -16,6 +16,7 @@ from .constants import (
     BIN_CRC_SIZE,
     BIN_HEADER_SIZE,
     BIN_HOST_STATS_PAYLOAD_SIZE,
+    BIN_LEGACY_LINK_STATES,
     BIN_LINK_STATES,
     BIN_MAGIC,
     BIN_PHY_NAMES,
@@ -26,13 +27,19 @@ from .constants import (
     BIN_STATUS_V2_EXT_PAYLOAD_SIZE,
     BIN_STATUS_V2_FULL_PAYLOAD_SIZE,
     BIN_STATUS_V2_WIFI_PAYLOAD_SIZE,
+    BIN_STATUS_V3_PAYLOAD_SIZE,
+    BIN_STATUS_V4_PAYLOAD_SIZE,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
     BIN_STREAM_MAX_PAYLOAD,
+    BOARD_MODES,
     DAP_PACKET_SIZE,
+    SLE_LINK_SIDES,
     STREAM_BATCH_FLAG_DELTA_TS,
     STREAM_BATCH_FLAG_FINAL,
     STREAM_BATCH_FLAG_OVERRUN,
     STREAM_BATCH_FLAG_RING_DROP,
+    STREAM_BATCH_FLAG_FAULT_ISOLATED,
+    STREAM_BATCH_FLAG_FAULT_MASK,
     STREAM_BATCH_FLAG_SWD_ERR,
     STREAM_BATCH_HDR_SIZE,
     STREAM_MAX_VARS,
@@ -162,6 +169,8 @@ def parse_bin_status(payload: bytes) -> dict:
     wifi_state: Optional[str] = None
     wifi_rssi: Optional[int] = None
     git_sha: Optional[str] = None
+    recommended_pipeline: int = 1
+    wifi_ip: Optional[str] = None
     if len(payload) >= BIN_STATUS_V2_EXT_PAYLOAD_SIZE:
         fw_maj, fw_min, fw_pat, max_vars, owner_code, rssi_val, feat_mask = struct.unpack_from("<BBBBBbH", payload, 35)
         fw_version = f"{fw_maj}.{fw_min}.{fw_pat}"
@@ -176,12 +185,25 @@ def parse_bin_status(payload: bytes) -> dict:
     if len(payload) >= BIN_STATUS_V2_FULL_PAYLOAD_SIZE:
         raw_sha = payload[45:53].split(b"\x00", 1)[0].decode("ascii", errors="ignore").strip()
         git_sha = raw_sha or None
+    if len(payload) >= BIN_STATUS_V3_PAYLOAD_SIZE:
+        recommended_pipeline = max(1, payload[53])
+    if len(payload) >= BIN_STATUS_V4_PAYLOAD_SIZE:
+        ip_bytes = payload[54:58]
+        if ip_bytes != b"\x00\x00\x00\x00":
+            wifi_ip = socket.inet_ntoa(ip_bytes)
+    is_v4 = proto_ver >= 4 or len(payload) >= BIN_STATUS_V4_PAYLOAD_SIZE
+    board_mode: Optional[str] = BOARD_MODES.get(saved_mode, str(saved_mode)) if is_v4 else None
+    sle_link_side: Optional[str] = SLE_LINK_SIDES.get(active_role & 0x03, str(active_role & 0x03)) if is_v4 else None
+    wifi_saved = bool(active_role & 0x04) if is_v4 else False
+    link_ready = bool(flags & 0x04)
+    link_map = BIN_LINK_STATES if is_v4 else BIN_LEGACY_LINK_STATES
     return {
         "proto_ver": proto_ver,
         "flags": flags,
         "sle_enabled": bool(flags & 0x01),
         "connected": bool(flags & 0x02),
-        "host_ready": bool(flags & 0x04),
+        "link_ready": link_ready,
+        "host_ready": link_ready,
         "peer_pinned": peer_pinned,
         "advertising": bool(flags & 0x10),
         "scanning": bool(flags & 0x20),
@@ -189,9 +211,12 @@ def parse_bin_status(payload: bytes) -> dict:
         "stream_supported": bool(flags & 0x80),
         "packet_size": packet_size,
         "baudrate": baudrate,
-        "saved_mode": BIN_BOOT_MODES.get(saved_mode, str(saved_mode)),
-        "active_role": BIN_ROLES.get(active_role, str(active_role)),
-        "link_state": BIN_LINK_STATES.get(link_state, str(link_state)),
+        "board_mode": board_mode,
+        "sle_link_side": sle_link_side,
+        "wifi_saved": wifi_saved,
+        "saved_mode": board_mode if is_v4 else BIN_BOOT_MODES.get(saved_mode, str(saved_mode)),
+        "active_role": sle_link_side if is_v4 else BIN_ROLES.get(active_role, str(active_role)),
+        "link_state": link_map.get(link_state, str(link_state)),
         "tx_phy": BIN_PHY_NAMES.get(tx_phy, f"PHY{tx_phy}"),
         "mcs": mcs,
         "conn_interval": conn_interval,
@@ -207,7 +232,85 @@ def parse_bin_status(payload: bytes) -> dict:
         "features": features,
         "wifi_state": wifi_state,
         "wifi_rssi": wifi_rssi,
+        "wifi_ip": wifi_ip,
         "git_sha": git_sha,
+        "recommended_pipeline": recommended_pipeline,
+    }
+
+
+def parse_at_stat_line(line: str) -> Optional[dict]:
+    """Parse +E5STAT:<MODE>,<MAC12>,<FW>,<SHA>,<SLE_STATE>,<PEER|NONE>,<PIN|ANY>,
+    <SLERSSI>,<WIFI_STATE>,<WIFI_IP>,<WIFI_SAVED>,<WIFIRSSI>,<SWD_OWNER>,<FEATURES_HEX>,<SSID_HEX>.
+    """
+    text = line.strip()
+    if not text.startswith("+E5STAT:"):
+        return None
+    parts = text[len("+E5STAT:") :].split(",")
+    if len(parts) != 15:
+        return None
+    (
+        mode,
+        mac,
+        fw_version,
+        git_sha,
+        sle_state,
+        peer,
+        pinned,
+        sle_rssi_s,
+        wifi_state,
+        wifi_ip_s,
+        wifi_saved_s,
+        wifi_rssi_s,
+        swd_owner,
+        features_hex,
+        ssid_hex,
+    ) = parts
+    if mode not in ("IDLE", "WIRED", "SLE", "WIFI"):
+        return None
+    if len(mac) != 12 or any(c not in "0123456789ABCDEFabcdef" for c in mac):
+        return None
+    try:
+        sle_rssi = int(sle_rssi_s)
+        wifi_saved = int(wifi_saved_s) != 0
+        wifi_rssi = int(wifi_rssi_s)
+        features = int(features_hex, 16)
+    except ValueError:
+        return None
+    peer_mac: Optional[str] = None
+    if peer != "NONE" and len(peer) == 12 and all(c in "0123456789ABCDEFabcdef" for c in peer):
+        peer_mac = peer.upper()
+    pinned_mac: Optional[str] = None
+    if pinned != "ANY" and len(pinned) == 12 and all(c in "0123456789ABCDEFabcdef" for c in pinned):
+        pinned_mac = pinned.upper()
+    wifi_ip: Optional[str] = None
+    if wifi_ip_s and wifi_ip_s != "0.0.0.0":
+        try:
+            socket.inet_aton(wifi_ip_s)
+            wifi_ip = wifi_ip_s
+        except OSError:
+            wifi_ip = None
+    wifi_ssid: Optional[str] = None
+    if ssid_hex and ssid_hex != "NONE" and len(ssid_hex) % 2 == 0:
+        try:
+            wifi_ssid = bytes.fromhex(ssid_hex).decode("utf-8", errors="replace")
+        except ValueError:
+            wifi_ssid = None
+    return {
+        "board_mode": mode,
+        "local_mac": mac.upper(),
+        "fw_version": fw_version or None,
+        "git_sha": git_sha if git_sha and git_sha != "unknown" else None,
+        "link_state": sle_state,
+        "peer_mac": peer_mac,
+        "pinned_mac": pinned_mac,
+        "sle_rssi": sle_rssi,
+        "wifi_state": wifi_state,
+        "wifi_ip": wifi_ip,
+        "wifi_saved": wifi_saved,
+        "wifi_rssi": wifi_rssi,
+        "swd_owner": swd_owner,
+        "features": features,
+        "wifi_ssid": wifi_ssid,
     }
 
 
@@ -389,6 +492,9 @@ class StreamBatch:
     raw_len: int
     samples: list[Tuple[int, Tuple[int, ...]]]
     received_ns: int = 0
+    faulted_var_mask: int = 0
+    last_err_var_idx: int = 255
+    last_err_ack: int = 0
 
     @property
     def delta_ts(self) -> bool:
@@ -582,13 +688,15 @@ def parse_stream_target_stats(payload: bytes) -> dict:
         "start_ts_us": start_ts_us,
         "last_ts_us": last_ts_us,
     }
-    if len(payload) >= STREAM_STATS_RSP_SIZE + 24 and payload[64:68] == b"STG1":
+    if len(payload) >= STREAM_STATS_RSP_SIZE + 24 and payload[64:68] in (b"STG1", b"STG2"):
         drop_ring, drop_tx_submit, drop_preempt, credit_wait_us, tx_submit_ok = struct.unpack_from("<5I", payload, 68)
         stats["batches_dropped_ring"] = drop_ring
         stats["batches_dropped_tx_submit"] = drop_tx_submit
         stats["batches_dropped_preempt"] = drop_preempt
         stats["sle_credit_wait_us"] = credit_wait_us
         stats["sle_tx_submit_ok"] = tx_submit_ok
+        if payload[64:68] == b"STG2" and len(payload) >= STREAM_STATS_RSP_SIZE + 32:
+            stats["faulted_var_mask"] = struct.unpack_from("<Q", payload, 88)[0]
     return stats
 
 
@@ -652,9 +760,13 @@ def parse_stream_batch(
         record_bytes,
         var_count,
     ) = _STREAM_BATCH_HDR.unpack_from(payload, 0)
-    expected_len = STREAM_BATCH_HDR_SIZE + sample_count * record_bytes
+    has_mask = bool(flags & STREAM_BATCH_FLAG_FAULT_MASK)
+    expected_len = STREAM_BATCH_HDR_SIZE + sample_count * record_bytes + (10 if has_mask else 0)
     if len(payload) < expected_len:
         raise ValueError(f"Truncated stream batch: {len(payload)} < {expected_len}")
+    mask, err_idx, ack = struct.unpack_from("<QBB", payload, expected_len - 10) if has_mask else (0, 255, 0)
+    if (flags & STREAM_BATCH_FLAG_FAULT_ISOLATED and not has_mask) or (has_mask and (not mask or mask >> var_count)):
+        raise ValueError("Invalid stream fault mask")
 
     delta_ts = bool(flags & STREAM_BATCH_FLAG_DELTA_TS)
     if var_sizes is None:
@@ -702,6 +814,9 @@ def parse_stream_batch(
         record_bytes=record_bytes,
         var_count=var_count,
         raw_len=expected_len,
+        faulted_var_mask=mask,
+        last_err_var_idx=err_idx,
+        last_err_ack=ack,
         samples=samples,
         received_ns=received_ns,
     )

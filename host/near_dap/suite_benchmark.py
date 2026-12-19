@@ -249,13 +249,14 @@ def provision_wifi_via_serial(
     port: str,
     ssid: Optional[str],
     password: Optional[str],
-    client_ipv4: str,
+    client_ipv4: Optional[str] = None,
     *,
     ssid_hex: Optional[str] = None,
     password_hex: Optional[str] = None,
     timeout_s: float = 35.0,
 ) -> dict:
-    """Configure RAM-only Wi-Fi STA on E528H-WS63 allowlisting `client_ipv4` and time until READY."""
+    """Time v4 RAM-only provisioning. The legacy client argument is ignored on the LAN."""
+    del client_ipv4
     ssid_hex_upper = encode_wifi_credential_hex(
         text=ssid, hex_str=ssid_hex, min_bytes=1, max_bytes=32, label="Wi-Fi SSID"
     )
@@ -274,7 +275,7 @@ def provision_wifi_via_serial(
             _send_at_wifi_cmd(serial_port, "AT+E5WIFI?", timeout_s=2.0)
 
         t0 = time.perf_counter_ns()
-        cmd = f"AT+E5WIFI={ssid_hex_upper},{key_hex_upper},{client_ipv4}"
+        cmd = f"AT+E5WIFI={ssid_hex_upper},{key_hex_upper}"
         _send_at_wifi_cmd(serial_port, cmd, timeout_s=3.0)
 
         deadline = time.monotonic() + timeout_s
@@ -1124,11 +1125,7 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
         probe_port = args.wifi_probe_port
         try:
             if not probe_ip:
-                client_ipv4 = resolve_router_client_ip(
-                    args.router_host,
-                    getattr(args, "router_client_ip", None),
-                    ssh_port=args.ssh_port,
-                )
+                client_ipv4 = getattr(args, "router_client_ip", None)
                 ssid_hex = getattr(args, "wifi_ssid_hex", None) or os.environ.get("NEARDAP_WIFI_SSID_HEX")
                 ssid = (
                     None
@@ -1141,7 +1138,7 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                     if password_hex
                     else (os.environ.get("NEARDAP_WIFI_PASSWORD") or getpass.getpass("2.4 GHz Wi-Fi Password: "))
                 )
-                _log(f"[wifi] provisioning board on {args.port} with ClientIPv4={client_ipv4} (RAM-only)...")
+                _log(f"[wifi] provisioning board on {args.port} (RAM-only)...")
                 prov = provision_wifi_via_serial(
                     args.port,
                     ssid,
@@ -1159,7 +1156,7 @@ def cmd_step2_single(args: argparse.Namespace) -> int:
                     "probe_port": probe_port,
                     "initial_rssi": prov.get("rssi"),
                     "channel": prov.get("channel"),
-                    "allowlisted_client": client_ipv4,
+                    "legacy_client_ipv4": client_ipv4,
                 }
                 _log(f"[wifi] READY at {probe_ip}:{probe_port} in {prov.get('provision_ready_s')}s")
 
@@ -1349,7 +1346,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Router SSH host/alias or IP for board<->router Wi-Fi scope (required unless --skip wifi)",
     )
-    p2.add_argument("--router-client-ip", default=None, help="Explicit router LAN IPv4 for AT+E5WIFI allowlist (auto-resolved from `ssh -G` when --router-host is an SSH alias)")
+    p2.add_argument("--router-client-ip", default=None, help="Deprecated, ignored for LAN access")
     p2.add_argument("--router-user", default="root", help="SSH username for router (default: root)")
     p2.add_argument("--ssh-port", type=int, default=22, help="Router SSH port (default: 22)")
     p2.add_argument("--router-runtime", choices=("auto", "python3", "lua_nixio"), default="auto", help="Router script runtime (default: auto)")

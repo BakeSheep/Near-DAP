@@ -43,6 +43,7 @@ STREAM_FLAG_DELTA_TS = 1 << 0
 STREAM_FLAG_AUTO_ATTACH = 1 << 1
 STREAM_FLAG_SYNTHETIC = 1 << 3
 STREAM_BATCH_FLAG_DELTA_TS = 1 << 0
+STREAM_BATCH_FLAG_FAULT_MASK = 1 << 6
 STREAM_STATUS_OK = 0
 
 DHCSR_ADDR = 0xE000EDF0
@@ -292,8 +293,9 @@ def _parse_stream_batch(payload: bytes, var_count: int, rx_ns: int) -> dict:
     )
     delta_ts = bool(flags & STREAM_BATCH_FLAG_DELTA_TS)
     rec_fmt = struct.Struct("<" + ("H" if delta_ts else "I") + "I" * var_count)
+    trailer = 10 if flags & STREAM_BATCH_FLAG_FAULT_MASK else 0
     if (version != STREAM_PROTO_VER or hdr_vars != var_count or record_bytes != rec_fmt.size
-            or len(payload) != _STREAM_BATCH_HDR.size + sample_count * record_bytes):
+            or len(payload) != _STREAM_BATCH_HDR.size + sample_count * record_bytes + trailer):
         raise ValueError("Invalid Wi-Fi stream batch")
     samples: list[tuple[int, tuple[int, ...]]] = []
     off = _STREAM_BATCH_HDR.size
@@ -321,7 +323,8 @@ def _parse_stream_batch(payload: bytes, var_count: int, rx_ns: int) -> dict:
         "frame_seq": frame_seq,
         "first_sample_idx": first_idx,
         "sample_count": sample_count,
-        "raw_len": _STREAM_BATCH_HDR.size + sample_count * record_bytes,
+        "raw_len": len(payload),
+        "faulted_var_mask": struct.unpack_from("<Q", payload, len(payload) - trailer)[0] if trailer else 0,
         "var_count": hdr_vars,
         "samples": samples,
         "received_ns": rx_ns,

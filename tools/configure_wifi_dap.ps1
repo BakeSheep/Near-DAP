@@ -12,8 +12,6 @@ param(
 
     [Security.SecureString]$Password,
 
-    [string]$ClientIPv4,
-
     [switch]$Save,
 
     [string]$BroadcastAddress = '255.255.255.255',
@@ -150,13 +148,8 @@ if (-not $Port) {
 }
 
 if ($Action -eq 'Connect') {
-    $address = $null
-    if (-not [Net.IPAddress]::TryParse($ClientIPv4, [ref]$address) -or
-        $address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork -or $address.ToString() -cne $ClientIPv4) {
-        throw 'Set -ClientIPv4 to the IPv4 address of the computer that will connect to the probe.'
-    }
-    if (-not $Ssid) { $Ssid = Read-Host '2.4 GHz WPA2 SSID' }
-    if ($null -eq $Password) { $Password = Read-Host 'WPA2 passphrase' -AsSecureString }
+    if (-not $Ssid) { $Ssid = Read-Host '2.4 GHz Wi-Fi SSID' }
+    if ($null -eq $Password) { $Password = Read-Host 'Wi-Fi passphrase (leave empty for Open AP)' -AsSecureString }
     $ssidBytes = [Text.Encoding]::UTF8.GetBytes($Ssid)
     if ($ssidBytes.Length -lt 1 -or $ssidBytes.Length -gt 32 -or $ssidBytes -contains 0) {
         throw 'The SSID must be 1 to 32 UTF-8 bytes.'
@@ -185,13 +178,13 @@ try {
     $keyBytes = $null
     try {
         $keyBytes = [Text.Encoding]::UTF8.GetBytes([Runtime.InteropServices.Marshal]::PtrToStringBSTR($keyPointer))
-        if ($keyBytes.Length -lt 8 -or $keyBytes.Length -gt 64 -or $keyBytes -contains 0) {
-            throw 'The key must be an 8 to 63 byte passphrase or a 64-character hex PSK.'
+        if ($keyBytes -contains 0 -or $keyBytes.Length -gt 64) {
+            throw 'The key must be empty (Open AP) or 1 to 64 bytes.'
         }
         $ssidHex = [BitConverter]::ToString($ssidBytes).Replace('-', '')
-        $keyHex = [BitConverter]::ToString($keyBytes).Replace('-', '')
-        $saveSuffix = if ($Save) { ',SAVE' } else { '' }
-        $null = Invoke-WifiAt $serial "AT+E5WIFI=$ssidHex,$keyHex,$ClientIPv4$saveSuffix" -AllowWakeRetry
+        $keyArg = if ($keyBytes.Length -eq 0) { 'OPEN' } else { [BitConverter]::ToString($keyBytes).Replace('-', '') }
+        $suffix = if ($Save) { ',SAVE' } else { '' }
+        $null = Invoke-WifiAt $serial "AT+E5WIFI=$ssidHex,$keyArg$suffix" -AllowWakeRetry
     } finally {
         $keyHex = $null
         if ($null -ne $keyBytes) { [Array]::Clear($keyBytes, 0, $keyBytes.Length) }

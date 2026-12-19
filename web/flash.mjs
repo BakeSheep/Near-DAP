@@ -45,7 +45,7 @@ const YMODEM_BLOCK_SIZE = 1024;
 const YMODEM_APP_BLOCK_SIZE = 8192;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
-const NEAR_DAP_ROLE_REPLY = /^\+E5ROLE:[A-Z]+,[A-Z]+,[A-Z]+,[0-9A-F]{12},[0-9A-F]{12}$/;
+const NEAR_DAP_STAT_REPLY = /^\+E5STAT:(IDLE|WIRED|SLE|WIFI),[0-9A-F]{12},/;
 
 export function crc16Xmodem(bytes) {
     let crc = 0;
@@ -332,7 +332,7 @@ class SerialLink {
 
 async function isRunningNearDap(link) {
     // The application may still be booting after releasing the reset lines.
-    const query = encoder.encode("\r\nAT+E5ROLE?\r\n");
+    const query = encoder.encode("\r\nAT+E5STAT?\r\n");
     let line = "";
     for (let attempt = 0; attempt < 3; attempt++) {
         await link.write(query);
@@ -341,9 +341,9 @@ async function isRunningNearDap(link) {
             while (performance.now() < deadline) {
                 const byte = await link.readByte(deadline, "等待 Near-DAP 响应超时。");
                 if (byte === 0x0d || byte === 0x0a) {
-                    if (NEAR_DAP_ROLE_REPLY.test(line)) return true;
+                    if (NEAR_DAP_STAT_REPLY.test(line)) return true;
                     line = "";
-                } else if (line.length < 96) {
+                } else if (line.length < 220) {
                     line += String.fromCharCode(byte);
                 }
             }

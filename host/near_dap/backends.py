@@ -26,8 +26,8 @@ from .constants import (
     BIN_CMD_REBOOT,
     BIN_CMD_SCAN,
     BIN_CMD_SET_INTV,
+    BIN_CMD_SET_MODE,
     BIN_CMD_SET_PEER,
-    BIN_CMD_SET_ROLE,
     BIN_CMD_STREAM_CTRL_SLE,
     BIN_CMD_STREAM_CTRL_WIRED,
     BIN_CMD_STREAM_DATA,
@@ -39,6 +39,7 @@ from .constants import (
     BIN_HOST_CTRL_SET_SINK_ONLY,
     BIN_SESSION_FLAG_SLE_RX_DMA,
     BIN_SESSION_FLAG_WIRED,
+    BIN_SET_MODE_OP_UNPAIR,
     BIN_STATUS_BUSY,
     BIN_STATUS_CRC_ERR,
     BIN_STATUS_OK,
@@ -47,6 +48,7 @@ from .constants import (
     BIN_STATUS_SLE_LINK,
     BIN_STREAM_DEFAULT_BATCH_BYTES,
     BIN_STREAM_MAX_PAYLOAD,
+    BOARD_MODE_VALUES,
     DAP_DEFAULT_PACKET_COUNT,
     DAP_HID_PACKET_SIZE,
     DAP_PACKET_SIZE,
@@ -55,6 +57,7 @@ from .constants import (
     DEFAULT_HIGH_BAUD,
     DEFAULT_SLE_INTERVAL,
     DEFAULT_WIRED_HIGH_BAUD,
+    FW_FEAT_MODE_SELECT,
     FW_FEAT_SLE_RX_DMA,
     FW_FEAT_WIRED_SESSION_PAUSE,
     STREAM_BATCH_FLAG_DELTA_TS,
@@ -93,6 +96,7 @@ from .protocol import (
     encode_stream_mem_op_req,
     encode_stream_start_req,
     normalize_sle_mac,
+    parse_at_stat_line,
     parse_bin_scan_response,
     parse_bin_status,
     parse_stream_batch,
@@ -615,7 +619,7 @@ class MockDapBackend(DapBackend):
 class SerialDapBackend(DapBackend):
     """Full-duplex pipelined CMSIS-DAP backend over E528H high-speed binary UART (or legacy AT)."""
 
-    ROLE_RE = re.compile(r"^\+E5ROLE:([A-Z]+),([A-Z]+),([A-Z]+),([0-9A-F]{12}),([0-9A-F]{12})$")
+    MODE_RE = re.compile(r"^\+E5MODE:(IDLE|WIRED|SLE|WIFI)$")
     PEER_RE = re.compile(r"^\+E5PEER:(ANY|[0-9A-F]{12})$")
     SCAN_RE = re.compile(r"^\+E5SCAN:([0-9A-F]{12}),(-?\d+),(ANY|[0-9A-F]{12}),(\d+)$")
     BIN_OK_RE = re.compile(r"^\+E5BIN:OK,(\d+),(\d+)$")
@@ -673,6 +677,7 @@ class SerialDapBackend(DapBackend):
         self._serial_number = "NEARDAP-0001"
         self._binary_mode = False
         self._binary_version = 0
+        self._mode_select = False
         self._packet_size = DAP_HID_PACKET_SIZE
         self._packet_count = 1
         self._bin_rx_buf = bytearray()
@@ -939,30 +944,30 @@ class SerialDapBackend(DapBackend):
                 return parse_bin_status(res[1])
         return None
 
-    def _query_role_unlocked(self, timeout_s: float = 0.6) -> Optional[Tuple[str, str, str, str, str]]:
-        self._serial.write(b"AT+E5ROLE?\r\n")
+    def _query_stat_unlocked(self, timeout_s: float = 0.6) -> Optional[dict]:
+        self._serial.write(b"AT+E5STAT?\r\n")
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             line = self._serial.readline(min(0.2, max(0.03, deadline - time.monotonic())))
             if line is None:
                 continue
-            m = self.ROLE_RE.match(line)
-            if m:
-                return (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5))
+            stat = parse_at_stat_line(line)
+            if stat is not None:
+                return stat
             if line == "ERROR":
                 return None
         return None
 
-    def _set_role_unlocked(self, mode: str, timeout_s: float = 1.5) -> Optional[Tuple[str, str, str, str, str]]:
-        self._serial.write(f"AT+E5ROLE={mode}\r\n".encode("ascii"))
+    def _set_mode_unlocked(self, mode: str, timeout_s: float = 1.5) -> Optional[str]:
+        self._serial.write(f"AT+E5MODE={mode}\r\n".encode("ascii"))
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             line = self._serial.readline(min(0.2, max(0.03, deadline - time.monotonic())))
             if line is None:
                 continue
-            m = self.ROLE_RE.match(line)
+            m = self.MODE_RE.match(line)
             if m:
-                return (m.group(1), m.group(2), m.group(3), m.group(4), m.group(5))
+                return m.group(1)
             if line == "ERROR":
                 return None
         return None
@@ -988,8 +993,21 @@ class SerialDapBackend(DapBackend):
                 return None
         return None
 
-    def _unpair_unlocked(self, timeout_s: float = 2.5) -> Optional[Tuple[str, str, str, str, str]]:
-        return self._set_role_unlocked("UNPAIR", timeout_s=timeout_s)
+    def _unpair_unlocked(self, timeout_s: float = 2.5) -> Optional[str]:
+        self._serial.write(b"AT+E5PEER=UNPAIR\r\n")
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            line = self._serial.readline(min(0.2, max(0.03, deadline - time.monotonic())))
+            if line is None:
+                continue
+            m = self.PEER_RE.match(line)
+            if m:
+                return m.group(1)
+            if line == "OK":
+                return "ANY"
+            if line == "ERROR":
+                return None
+        return None
 
     def _enter_binary_from_at(self, target_baud: int) -> Optional[dict]:
         self._serial.write(f"AT+E5BIN={target_baud}\r\n".encode("ascii"))
@@ -1028,8 +1046,12 @@ class SerialDapBackend(DapBackend):
         payload = nonce
         if not self.wireless and features & FW_FEAT_WIRED_SESSION_PAUSE:
             payload += bytes([BIN_SESSION_FLAG_WIRED])
-        elif (self.wireless and status["active_role"] == "HOST" and features & FW_FEAT_SLE_RX_DMA
-              and status["baudrate"] == 2000000):
+        elif (
+            self.wireless
+            and (status.get("board_mode") == "SLE" or (self._binary_version < 4 and status.get("active_role") == "HOST"))
+            and features & FW_FEAT_SLE_RX_DMA
+            and status["baudrate"] == 2000000
+        ):
             payload += bytes([BIN_SESSION_FLAG_SLE_RX_DMA])
         for attempt in range(3):
             res = command(BIN_CMD_NEW_SESSION, payload, timeout_s=1.5)
@@ -1066,23 +1088,24 @@ class SerialDapBackend(DapBackend):
             self._serial.write(b"\r\n")
             time.sleep(0.02)
             self._serial.flush_input()
-            at_status = self._query_role_unlocked()
+            at_status = self._query_stat_unlocked()
             if at_status is None:
                 # If the board was left in binary mode at another baudrate, the 115200 AT traffic
                 # above triggers framing-error auto-fallback back to 115200 AT.
                 time.sleep(0.08)
                 self._serial.flush_input()
-                at_status = self._query_role_unlocked()
+                at_status = self._query_stat_unlocked()
             if at_status is not None:
-                boot_mode, active_role, link_state, local_mac, peer_mac = at_status
+                local_mac = at_status["local_mac"]
                 self._serial_number = f"NEARDAP-{local_mac}"
                 print(
-                    f"[Near-DAP] Board on {self.port_name}: boot={boot_mode} active={active_role} "
-                    f"link={link_state} local={local_mac} peer={peer_mac}"
+                    f"[Near-DAP] Board on {self.port_name}: mode={at_status['board_mode']} "
+                    f"link={at_status['link_state']} local={local_mac} peer={at_status['peer_mac'] or 'NONE'}"
                 )
-                if self.wireless and active_role != "HOST":
-                    print(f"[Near-DAP] Switching {self.port_name} to HOST role...")
-                    at_status = self._set_role_unlocked("HOST") or at_status
+                if self.wireless and at_status["board_mode"] != "SLE":
+                    print(f"[Near-DAP] Switching {self.port_name} to SLE mode...")
+                    if self._set_mode_unlocked("SLE") == "SLE":
+                        at_status = self._query_stat_unlocked() or at_status
 
             if self.high_baud > 0:
                 status_dict = self._enter_binary_from_at(self.high_baud)
@@ -1091,7 +1114,7 @@ class SerialDapBackend(DapBackend):
                     self._serial.set_baudrate(self.at_baudrate)
                     time.sleep(0.05)
                     self._serial.flush_input()
-                    if self._query_role_unlocked(timeout_s=0.3) is not None:
+                    if self._query_stat_unlocked(timeout_s=0.3) is not None:
                         status_dict = self._enter_binary_from_at(921600)
                         if status_dict is not None:
                             print(
@@ -1113,6 +1136,7 @@ class SerialDapBackend(DapBackend):
 
         if self._binary_mode and status_dict is not None:
             self._binary_version = status_dict["proto_ver"]
+            self._mode_select = self._binary_version == 4 and bool((status_dict.get("features") or 0) & FW_FEAT_MODE_SELECT)
             if self._binary_version >= 2:
                 self._new_binary_session(status_dict)
                 # Discard any partial frame preceding the acknowledged session boundary.
@@ -1140,16 +1164,25 @@ class SerialDapBackend(DapBackend):
                     raise OSError(f"Failed to configure SLE peer ({label}) on {self.port_name}")
                 if st_p is not None:
                     status_dict = st_p
-            if self.wireless and status_dict["active_role"] != "HOST":
-                print(f"[Near-DAP] Switching {self.port_name} to HOST role...")
-                res = self._bin_command_active(BIN_CMD_SET_ROLE, bytes([1, 0]), timeout_s=1.5)
+            if self.wireless and status_dict.get("board_mode") != "SLE" and (
+                self._binary_version >= 4 or status_dict.get("active_role") != "HOST"
+            ):
+                if not self._mode_select:
+                    raise OSError("Switching to SLE requires Near-DAP protocol v4 with MODE_SELECT")
+                print(f"[Near-DAP] Switching {self.port_name} to SLE mode...")
+                res = self._bin_command_active(
+                    BIN_CMD_SET_MODE, bytes([BOARD_MODE_VALUES["SLE"]]), timeout_s=1.5
+                )
                 if res is None or res[0] != BIN_STATUS_OK or len(res[1]) < BIN_STATUS_PAYLOAD_SIZE:
-                    raise OSError("Near-DAP did not acknowledge the HOST role")
+                    raise OSError("Near-DAP did not acknowledge SLE mode")
                 status_dict = parse_bin_status(res[1])
-                if status_dict["active_role"] != "HOST":
-                    raise OSError("Near-DAP did not switch to HOST")
-                if (self._binary_version >= 2 and status_dict["baudrate"] == 2000000
-                        and (status_dict.get("features") or 0) & FW_FEAT_SLE_RX_DMA):
+                if status_dict.get("board_mode") != "SLE":
+                    raise OSError("Near-DAP did not switch to SLE mode")
+                if (
+                    self._binary_version >= 2
+                    and status_dict["baudrate"] == 2000000
+                    and (status_dict.get("features") or 0) & FW_FEAT_SLE_RX_DMA
+                ):
                     self._new_binary_session(status_dict, active=True)
                     status_dict = self.query_status() or status_dict
 
@@ -1219,12 +1252,12 @@ class SerialDapBackend(DapBackend):
             if self._unpair_on_start:
                 print(f"[Near-DAP] Clearing stored SLE pairings on {self.port_name}...")
                 if self._unpair_unlocked() is None:
-                    raise OSError(f"Failed to clear SLE pairings (AT+E5ROLE=UNPAIR) on {self.port_name}")
+                    raise OSError(f"Failed to clear SLE pairings (AT+E5PEER=UNPAIR) on {self.port_name}")
             if self._requested_peer_set:
                 if (
                     self._requested_peer is not None
                     and at_status is not None
-                    and self._requested_peer == at_status[3]
+                    and self._requested_peer == at_status["local_mac"]
                 ):
                     raise ValueError(
                         f"Cannot pin {self.port_name} to its own SLE MAC ({self._requested_peer})"
@@ -1235,22 +1268,23 @@ class SerialDapBackend(DapBackend):
                 if self._set_peer_unlocked(self._requested_peer, persist=self._peer_save) is None:
                     raise OSError(f"Failed to configure SLE peer ({label}) on {self.port_name}")
             if self.wireless:
-                status = self._query_role_unlocked()
+                status = self._query_stat_unlocked()
                 deadline = time.monotonic() + link_wait_s
-                while status is not None and status[2] != "READY" and time.monotonic() < deadline:
+                while status is not None and status["link_state"] != "READY" and time.monotonic() < deadline:
                     time.sleep(0.2)
-                    status = self._query_role_unlocked() or status
-                if status is not None and status[2] == "READY":
-                    if self._requested_peer is not None and status[4] != self._requested_peer:
+                    status = self._query_stat_unlocked() or status
+                if status is not None and status["link_state"] == "READY":
+                    if self._requested_peer is not None and status["peer_mac"] != self._requested_peer:
                         raise OSError(
-                            f"Connected to unexpected SLE target {status[4]} (expected {self._requested_peer})"
+                            f"Connected to unexpected SLE peer {status['peer_mac']} "
+                            f"(expected {self._requested_peer})"
                         )
-                    print(f"[Near-DAP] Legacy AT SLE READY: host={status[3]} <-> target={status[4]}")
+                    print(f"[Near-DAP] Legacy AT SLE READY: local={status['local_mac']} <-> peer={status['peer_mac']}")
                 else:
-                    state_note = f"state={status[2]}, " if status is not None else ""
+                    state_note = f"state={status['link_state']}, " if status is not None else ""
                     print(
                         f"[Near-DAP] Legacy AT mode active; SLE link not ready yet "
-                        f"({state_note}target offline or still connecting)."
+                        f"({state_note}peer offline or still connecting)."
                     )
 
     def get_serial_number(self) -> str:
@@ -1286,13 +1320,35 @@ class SerialDapBackend(DapBackend):
             self.last_status = st
         return (status == BIN_STATUS_OK, st)
 
+    def set_mode(self, mode: str) -> Tuple[bool, Optional[dict]]:
+        """Switch persisted board mode (IDLE, WIRED, SLE, WIFI)."""
+        key = mode.strip().upper()
+        if key not in BOARD_MODE_VALUES:
+            raise ValueError(f"Unsupported board mode: {mode}")
+        if not self._binary_mode:
+            with self._at_lock:
+                res = self._set_mode_unlocked(key)
+            return (res == key, None)
+        if not self._mode_select:
+            return (False, None)
+        res = self._bin_command_active(BIN_CMD_SET_MODE, bytes([BOARD_MODE_VALUES[key]]), timeout_s=2.0)
+        if res is None:
+            return (False, None)
+        status, rsp_payload = res
+        st = parse_bin_status(rsp_payload) if len(rsp_payload) >= BIN_STATUS_PAYLOAD_SIZE else None
+        if st is not None:
+            self.last_status = st
+        return (status == BIN_STATUS_OK and st is not None and st.get("board_mode") == key, st)
+
     def unpair(self) -> Tuple[bool, Optional[dict]]:
         """Clear all stored SLE pairing keys on the attached board."""
         if not self._binary_mode:
             with self._at_lock:
                 res = self._unpair_unlocked()
             return (res is not None, None)
-        res = self._bin_command_active(BIN_CMD_SET_ROLE, bytes([3, 0]), timeout_s=2.5)
+        if not self._mode_select:
+            return (False, None)
+        res = self._bin_command_active(BIN_CMD_SET_MODE, bytes([BIN_SET_MODE_OP_UNPAIR]), timeout_s=2.5)
         if res is None:
             return (False, None)
         status, rsp_payload = res
@@ -2427,7 +2483,7 @@ def discover_wifi_probes(
     broadcast_addr: str = "255.255.255.255",
     port: int = WIFI_DISCOVERY_PORT,
 ) -> list[dict]:
-    """Broadcast a LAN UDP discovery probe; only Wi-Fi probes allowlisting this host reply."""
+    """Broadcast a LAN UDP discovery request to nearby Wi-Fi probes."""
     found: dict[Tuple[str, str], dict] = {}
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
