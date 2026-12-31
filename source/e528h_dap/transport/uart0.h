@@ -43,6 +43,7 @@ bool e528h_uart0_should_fallback(uint64_t now_us);
 void e528h_uart0_send_frame(uint8_t type, uint8_t status, uint16_t seq, const uint8_t *payload, uint16_t len);
 void e528h_uart0_send_sle_reply(uint32_t wired_gen, uint32_t link_gen, uint8_t type, uint16_t seq,
                                 const uint8_t *payload, uint16_t len);
+bool e528h_uart0_write_bridge(const uint8_t *data, uint16_t len);
 
 bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t len, uint16_t expected_sid);
 bool e528h_uart0_stream_send_wired(uint16_t seq, const uint8_t *payload, uint16_t len,

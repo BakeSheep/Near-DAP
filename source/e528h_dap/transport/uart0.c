@@ -27,6 +27,9 @@
 _Static_assert((uint32_t)E528H_BOARD_UART0_BUS == (uint32_t)UART_BUS_0, "Primary UART bus mismatch");
 _Static_assert((uint32_t)E528H_BOARD_TIMER_SOFT_INDEX == (uint32_t)TIMER_INDEX_1, "Shared software timer mismatch");
 
+extern errcode_t __real_uapi_uart_register_rx_callback(uart_bus_t bus, uart_rx_condition_t condition,
+                                                      uint32_t size, uart_rx_callback_t callback);
+
 #if defined(__GNUC__) && !defined(NEAR_DAP_HOST_TEST)
 #define UART0_SRAM_FUNC __attribute__((section(".patch.text.on.sram")))
 #else
@@ -994,7 +997,7 @@ static bool configure_binary_uart(uint32_t baudrate, bool sle_rx)
             (void)osal_irq_set_priority(UART_0_IRQN, 5U);
         }
         g_rx_mode = E528H_UART_RX_MODE_IRQ;
-        (void)uapi_uart_register_rx_callback(
+        (void)__real_uapi_uart_register_rx_callback(
             UART_BUS_0,
             UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE,
             16U,
@@ -1002,7 +1005,7 @@ static bool configure_binary_uart(uint32_t baudrate, bool sle_rx)
     }
 #else
     g_rx_mode = E528H_UART_RX_MODE_IRQ;
-    (void)uapi_uart_register_rx_callback(
+    (void)__real_uapi_uart_register_rx_callback(
         UART_BUS_0,
         UART_RX_CONDITION_FULL_OR_SUFFICIENT_DATA_OR_IDLE,
         16U,
@@ -1189,6 +1192,17 @@ void e528h_uart0_send_sle_reply(uint32_t wired_gen, uint32_t link_gen, uint8_t t
 {
     const sle_reply_generation_t generation = { wired_gen, link_gen };
     send_frame_internal(&generation, type, E528H_BIN_STATUS_OK, seq, payload, len);
+}
+
+bool e528h_uart0_write_bridge(const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0U || g_uart0_bin_active) {
+        return false;
+    }
+    uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
+    bool ok = !g_uart0_bin_active && (uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len);
+    uart_porting_unlock(UART_BUS_0, tx_lock);
+    return ok;
 }
 
 bool e528h_uart0_stream_push_sle(uint16_t seq, const uint8_t *payload, uint16_t len, uint16_t expected_sid)

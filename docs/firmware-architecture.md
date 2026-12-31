@@ -38,6 +38,8 @@ source/e528h_dap/
 │   ├── link_policy.h/.c        # Wi-Fi 加密白名单 (WPA2/WPA3) 与 SLE 删配对安全策略
 │   ├── uart0_state.h/.c        # UART0 RX 单写指针、TX 环形队列与 DMA 超时 cookie 状态机
 │   ├── uart0.h/.c              # UART0 硬件驱动、DMA 与 FIFO 中断发送、115200 AT 恢复
+│   ├── uart_bridge_state.h/.c  # 纯 C SPSC 字节环、UART0 AT+E5/AT+RST 前缀分流器与串口共存路由策略
+│   ├── uart_bridge.h/.c        # UART2 (GPIO_07/08, 115200 8N1) 驱动与有线/星闪自动串口透传桥
 │   ├── sle_state.h/.c          # SLE 暂停掩码、信用计数、握手看门狗、MTU 校验与 RSSI 缓存
 │   └── wifi_session.h/.c       # Wi-Fi 会话代数、select 轮询规划、发送截止预算与 NV 清除状态
 └── cmsis_dap/
@@ -46,7 +48,7 @@ source/e528h_dap/
 ```
 
 **分层依赖原则**：
-- `core/`、`board/`、`protocol/`、`transport/*_state.c`、`stream/read_plan.c`、`stream/tx.c`、`services/identify.c`、`services/led_state.c` 均为可独立在宿主机 C11 编译测试的纯 C 状态机模块，不直接依赖 WS63 SDK 硬件寄存器。
+- `core/`、`board/`、`protocol/`、`transport/*_state.c`、`stream/read_plan.c`、`stream/tx.c`、`services/identify.c`、`services/led_state.c`、`services/boot_button.c` 均为可独立在宿主机 C11 编译测试的纯 C 状态机模块，不直接依赖 WS63 SDK 硬件寄存器。
 - 宿主机离线单元测试位于 `tests/firmware/`，通过 CMake + Ninja + CTest 运行，不依赖实板或 SDK。
 
 ---
@@ -63,10 +65,10 @@ WS63 预编译 LiteOS 的 `LOSCFG_BASE_CORE_TSK_LIMIT = 28`。启动期 `wifi_ho
 | `E528hDapWifi` | `e528h_dap_wifi.c` | `14` | `0x2000` (8 KiB) | Wi-Fi STA 状态机、`lwip_select` 接入与 UDP 发现 |
 | `E528hWifiCmd` | `e528h_dap_wifi.c` | `14` | `0x1400` (5 KiB) | Wi-Fi TCP 命令队列执行与响应聚包发送 |
 | `E528hDapTgt` | `e528h_dap_sle.c` | `14` | `0x2800` (10 KiB) | SLE TARGET 请求处理与回包 |
-| `E528hDapBin` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | UART0 RX 中断或 DMA 环形缓冲区收帧解析与控制/路由分发 |
+| `E528hDapBin` | `e528h_dap_bin.c` / `transport/uart_bridge.c` | `15` | `0x2000` (8 KiB) | 二进制态 UART0 帧解析与控制/路由分发；空闲态复用执行有线/星闪自动串口透传与 AT 前缀分流 |
 | `E528hDapBinTx` | `e528h_dap_bin.c` | `15` | `0x2000` (8 KiB) | SLE HOST 异步回包与无线流批包转发至 UART0 |
 | `E528hWired` | `e528h_dap_bin.c` / `protocol/at.c` | `16` | `0x1000` (4 KiB) | 有线二进制 `DAP_WIRED` 串行执行与传统 AT 异步 `DAP_Transfer` 复用工人 |
-| `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 状态灯轮询（16 ms，就绪/SWD/故障稳态零刷屏）与 SLE 延迟初始化/看门狗（50 ms） |
+| `E528hDapBg` | `e528h_dap.c` / `e528h_dap_led.c` / `e528h_dap_sle.c` | `24` | `0x2000` (8 KiB) | WS2812 RGB 状态灯轮询（16 ms）、BOOT 按键手势检测与 SLE 延迟初始化/看门狗（50 ms） |
 | **合计** | **10 个任务** | — | **`0x10000` (64 KiB)** | — |
 
 ---
@@ -77,13 +79,13 @@ E528H-WS63 的固定硬件分配通过 `_Static_assert` 在编译期强制防冲
 
 | 资源 | 归属 | 状态 | 说明 |
 | --- | --- | --- | --- |
-| `UART0` | 系统固定 | 占用 | 上位机 AT / 二进制帧主链路；禁止直接混入未封装的扩展原始字节 |
+| `UART0` | 系统固定 | 占用 | 上位机 AT / 二进制帧主链路；空闲态下通过 `AT+E5`/`AT+RST` 前缀分流兼作 115200 串口透传口 |
 | `UART1` (`GPIO_16` RX1 / `GPIO_15` TX1) | 系统固定 | 保留用于 SWD | `GPIO_16` = `SWDIO`，`GPIO_15` 强制高阻输入；根 `CMakeLists.txt` 使用 `--wrap=uapi_uart_init` 等拦截 SDK 误初始化 |
 | `GPIO_12` / `GPIO_13` | 系统固定 | SWD 端口 | `GPIO_12` = `SWCLK`，`GPIO_13` = 可选开漏 `nRESET`（断连高阻无上下拉） |
 | `GPIO_05` | 系统固定 | 状态灯 | WS2812 RGB 单线 LED；空闲就绪/SWD 访问/自主采样/故障常亮均直达目标色，稳态零关中断刷屏 |
 | `TIMER_1` | 系统固定 | 软定时池 | UART0 RX 轮询与 SLE 流控信用等待软定时器 |
 | `TIMER_2` | 系统固定 | 硬件采样定时器 | 自主高频流专用硬件周期定时器（动态读取 TCXO 频率） |
-| `UART2` (`GPIO_07` / `GPIO_08`) | 候选扩展 | 默认未初始化 | 仅在未来真实串口透传扩展开启且通过 `e528h_res_acquire` 申请 `E528H_RES_UART2_CAND` 时才可占用 |
+| `UART2` (`GPIO_07` RX2 / `GPIO_08` TX2) | 串口透传桥 | 按需启用（0 DMA） | 仅在 `WIRED` 或已就绪 `SLE` 且无 SWD/二进制会话/采样时以 `115200 8N1` FIFO 中断启用；关闭时双脚拉高输入避免假 Break |
 | `B_DMA`（共 4 通道） | 共享预算 | 受限资源 | WS63 `B_DMA_CHANNEL_MAX_NUM = 4`，UART0 TX DMA 动态占用一路，协商成功的星闪 Host 另占一路 RX DMA。扩展服务必须显式声明通道需求并在失败时全量回滚 |
 
 ### 关键内存热区预算（ITCM / SRAM）

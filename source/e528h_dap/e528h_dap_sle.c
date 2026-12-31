@@ -10,6 +10,8 @@
 #include "transport/link_policy.h"
 #include "transport/sle_state.h"
 #include "transport/uart0.h"
+#include "transport/uart_bridge.h"
+#include "transport/uart_bridge_state.h"
 #include "DAP.h"
 #include "efuse.h"
 #include "los_task.h"
@@ -66,11 +68,11 @@
 #define E528H_NV_KEY_CONFIG 0x5280U
 #define E528H_DIE_ID_LEN 20U
 
-#define SLE_LOG(fmt, ...)                      \
-    do {                                       \
-        if (!e528h_dap_bin_is_active()) {      \
-            osal_printk(fmt, ##__VA_ARGS__);   \
-        }                                      \
+#define SLE_LOG(fmt, ...)                                                            \
+    do {                                                                             \
+        if (!e528h_dap_bin_is_active() && !e528h_uart_bridge_suppress_logs()) {      \
+            osal_printk(fmt, ##__VA_ARGS__);                                         \
+        }                                                                            \
     } while (0)
 
 typedef struct {
@@ -114,6 +116,8 @@ static sle_dap_frame_t g_rem_reply_buf;
 static sle_dap_frame_t g_tx_frame;
 static sle_dap_frame_t g_sync_rx_frame;
 static sle_dap_frame_t g_async_rx_frame;
+static uint8_t g_uart_sle_tx_buf[sizeof(uint32_t) + E528H_UART_BRIDGE_SLE_CHUNK_MAX];
+static uint32_t g_uart_sle_seq;
 
 _Static_assert(E528H_STREAM_TX_HEADROOM >= sizeof(uint32_t),
                "Stream TX headroom must fit SLE stream tag");
@@ -1170,6 +1174,7 @@ static void connection_changed(uint16_t conn_id, const sle_addr_t *addr, sle_acb
             notify_remote_release();
             wake_local_waiters_on_disconnect();
             e528h_dap_bin_sle_disconnected();
+            e528h_uart_bridge_on_sle_disconnect();
             SLE_LOG("E528H SLE DAP peer disconnected\r\n");
         }
     }
@@ -1289,6 +1294,7 @@ static void discovery_complete(uint8_t client_id, uint16_t conn_id, ssapc_find_s
         (void)sle_air_send_once(E528H_SLE_SIDE_INITIATOR, conn_id, peer_prop, (uint8_t *)&ready_tag, sizeof(ready_tag));
 
         SLE_LOG("E528H SLE DAP link ready (initiator), handle=0x%x mtu=%u\r\n", peer_prop, (unsigned)g_mtu_size);
+        e528h_uart_bridge_wake();
         request_initial_phy(conn_id);
     } else {
         backoff_record_peer(&g_peer_address, SLE_DAP_PEER_BACKOFF_MS);
@@ -1325,11 +1331,29 @@ static void sle_on_air_rx(uint16_t conn_id, const uint8_t *raw, uint16_t raw_len
             }
             osal_irq_restore(irq);
             SLE_LOG("E528H SLE DAP link ready (responder), mtu=%u\r\n", (unsigned)mtu);
+            e528h_uart_bridge_wake();
+        }
+        return;
+    }
+
+    if (kind == SLE_TAG_UART_CTRL) {
+        if (ready) {
+            e528h_uart_bridge_on_sle_ctrl(tag & SLE_TAG_SEQ_MASK);
         }
         return;
     }
 
     if (raw_len <= sizeof(uint32_t)) {
+        return;
+    }
+
+    if (kind == SLE_TAG_UART_DATA) {
+        if (ready) {
+            uint16_t payload_len = (uint16_t)(raw_len - sizeof(uint32_t));
+            if (payload_len <= E528H_UART_BRIDGE_SLE_CHUNK_MAX) {
+                e528h_uart_bridge_on_sle_data(tag & SLE_UART_DIR_MASK, raw + sizeof(uint32_t), payload_len);
+            }
+        }
         return;
     }
 
@@ -1384,6 +1408,7 @@ static void sle_on_air_rx(uint16_t conn_id, const uint8_t *raw, uint16_t raw_len
     }
 
     if (kind == SLE_TAG_DAP_REQ || kind == SLE_TAG_STREAM_CTRL_REQ) {
+        e528h_uart_bridge_on_remote_dap_activity();
         /* Defensive: receiving a valid encrypted request after MTU also confirms link readiness. */
         if (!ready && side == E528H_SLE_SIDE_RESPONDER && mtu >= SLE_DAP_MIN_MTU) {
             irq = osal_irq_lock();
@@ -1579,6 +1604,7 @@ static void teardown_active_radio_locked(void)
     e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
     wake_local_waiters_on_disconnect();
     e528h_dap_bin_sle_disconnected();
+    e528h_uart_bridge_on_sle_disconnect();
     notify_remote_release();
 }
 
@@ -2049,6 +2075,74 @@ bool e528h_dap_sle_send_async(uint32_t req_tag, const uint8_t *packet, size_t si
         ok = check_status("send async request",
                           sle_air_send_once(side, conn_id, peer_prop, (uint8_t *)&g_tx_frame,
                                             (uint16_t)(sizeof(g_tx_frame.sequence) + size)));
+    }
+    if (g_sle_tx_mutex_ready) {
+        osal_mutex_unlock(&g_sle_tx_mutex);
+    }
+    return ok;
+}
+
+bool e528h_dap_sle_send_uart_data(uint32_t dir_flag, const uint8_t *data, uint16_t len)
+{
+    if (data == NULL || len == 0U || len > E528H_UART_BRIDGE_SLE_CHUNK_MAX ||
+        (dir_flag != SLE_UART_DIR_FROM_UART0 && dir_flag != SLE_UART_DIR_FROM_UART2)) {
+        return false;
+    }
+    unsigned int irq = osal_irq_lock();
+    bool ready = g_link_ready && g_sle_radio_wanted && !g_switching &&
+                 g_connection != SLE_DAP_NO_CONNECTION && g_link_side != E528H_SLE_SIDE_NONE;
+    e528h_sle_link_side_t side = g_link_side;
+    uint16_t conn_id = g_connection;
+    uint16_t peer_prop = g_peer_property;
+    uint32_t epoch = g_connection_epoch;
+    osal_irq_restore(irq);
+
+    if (!ready || !wait_sle_tx_credit(20U)) {
+        return false;
+    }
+    if (g_sle_tx_mutex_ready) {
+        (void)osal_mutex_lock(&g_sle_tx_mutex);
+    }
+    bool ok = false;
+    if (g_link_ready && g_sle_radio_wanted && !g_switching &&
+        g_connection == conn_id && g_connection_epoch == epoch) {
+        uint32_t tag = SLE_TAG_UART_DATA | dir_flag | (++g_uart_sle_seq & SLE_TAG_SEQ_MASK);
+        (void)memcpy(g_uart_sle_tx_buf, &tag, sizeof(tag));
+        (void)memcpy(g_uart_sle_tx_buf + sizeof(tag), data, len);
+        ok = (sle_air_send_once(side, conn_id, peer_prop, g_uart_sle_tx_buf,
+                                (uint16_t)(sizeof(tag) + len)) == ERRCODE_SUCC);
+    }
+    if (g_sle_tx_mutex_ready) {
+        osal_mutex_unlock(&g_sle_tx_mutex);
+    }
+    return ok;
+}
+
+bool e528h_dap_sle_send_uart_ctrl(uint32_t ctrl_op)
+{
+    if (ctrl_op != SLE_UART_CTRL_PAUSE && ctrl_op != SLE_UART_CTRL_RESUME) {
+        return false;
+    }
+    unsigned int irq = osal_irq_lock();
+    bool ready = g_link_ready && g_sle_radio_wanted && !g_switching &&
+                 g_connection != SLE_DAP_NO_CONNECTION && g_link_side != E528H_SLE_SIDE_NONE;
+    e528h_sle_link_side_t side = g_link_side;
+    uint16_t conn_id = g_connection;
+    uint16_t peer_prop = g_peer_property;
+    uint32_t epoch = g_connection_epoch;
+    osal_irq_restore(irq);
+
+    if (!ready || !wait_sle_tx_credit(20U)) {
+        return false;
+    }
+    if (g_sle_tx_mutex_ready) {
+        (void)osal_mutex_lock(&g_sle_tx_mutex);
+    }
+    bool ok = false;
+    if (g_link_ready && g_sle_radio_wanted && !g_switching &&
+        g_connection == conn_id && g_connection_epoch == epoch) {
+        uint32_t tag = SLE_TAG_UART_CTRL | (ctrl_op & SLE_TAG_SEQ_MASK);
+        ok = (sle_air_send_once(side, conn_id, peer_prop, (uint8_t *)&tag, sizeof(tag)) == ERRCODE_SUCC);
     }
     if (g_sle_tx_mutex_ready) {
         osal_mutex_unlock(&g_sle_tx_mutex);

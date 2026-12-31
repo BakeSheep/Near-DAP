@@ -17,17 +17,30 @@
 #define E528H_NV_VERSION_V1 1U
 #define E528H_NV_VERSION 2U
 
-/* Unified 4-mode board model: persisted in NV 0x5280 and authoritative everywhere. */
+/* Active 3-mode board model (WIRED/SLE/WIFI); IDLE (0) is retired and normalized to WIRED. */
 typedef enum {
-    E528H_MODE_IDLE = 0,
+    E528H_MODE_IDLE = 0, /* Legacy wire/NV value; normalized to E528H_MODE_WIRED. */
     E528H_MODE_WIRED = 1,
     E528H_MODE_SLE = 2,
     E528H_MODE_WIFI = 3,
 } e528h_mode_t;
 
+#define E528H_MODE_DEFAULT E528H_MODE_WIRED
+
 static inline bool e528h_mode_is_valid(uint8_t mode)
 {
     return mode <= (uint8_t)E528H_MODE_WIFI;
+}
+
+static inline e528h_mode_t e528h_mode_normalize(uint8_t mode)
+{
+    if (mode == (uint8_t)E528H_MODE_SLE) {
+        return E528H_MODE_SLE;
+    }
+    if (mode == (uint8_t)E528H_MODE_WIFI) {
+        return E528H_MODE_WIFI;
+    }
+    return E528H_MODE_WIRED;
 }
 
 static inline bool e528h_mode_uses_sle(e528h_mode_t mode)

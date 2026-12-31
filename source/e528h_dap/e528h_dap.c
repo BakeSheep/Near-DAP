@@ -11,6 +11,7 @@
 #include "protocol/dap_at.h"
 #include "protocol/dap_validate.h"
 #include "services/boot_button.h"
+#include "transport/uart_bridge.h"
 #include "DAP.h"
 #include "soc_osal.h"
 #include "tcxo.h"
@@ -28,7 +29,7 @@ static bool g_dap_mutex_ready;
 static osal_mutex g_mode_mutex;
 static bool g_mode_mutex_ready;
 static volatile bool g_mode_changing;
-static volatile e528h_mode_t g_board_mode = E528H_MODE_IDLE;
+static volatile e528h_mode_t g_board_mode = E528H_MODE_DEFAULT;
 static e528h_arbiter_t g_arbiter;
 static e528h_arbiter_snapshot_t g_arbiter_snap = {
     .owner = { .sink = E528H_DAP_NONE, .generation = 0U },
@@ -86,6 +87,7 @@ void e528h_dap_release_session(e528h_dap_session_t session)
     apply_arbiter_effects_locked(&fx);
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
+    e528h_uart_bridge_wake();
 }
 
 void e528h_dap_release_all(void)
@@ -105,6 +107,7 @@ void e528h_dap_release_all(void)
     e528h_dap_led_clear_activity(E528H_STREAM_SINK_SLE);
     e528h_dap_led_clear_activity(E528H_STREAM_SINK_WIFI);
     e528h_dap_led_clear_error();
+    e528h_uart_bridge_wake();
 }
 
 void e528h_dap_get_arbiter_snapshot(e528h_arbiter_snapshot_t *snap_out)
@@ -158,6 +161,9 @@ bool e528h_dap_acquire_port_for_stream(e528h_dap_session_t session)
     }
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
+    if (st == E528H_ARB_GRANTED) {
+        e528h_uart_bridge_wake();
+    }
     return st == E528H_ARB_GRANTED;
 }
 
@@ -173,6 +179,7 @@ static void release_port_for_stream_internal(e528h_dap_session_t session, bool k
     apply_arbiter_effects_locked(&fx);
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
+    e528h_uart_bridge_wake();
 }
 
 void e528h_dap_release_port_for_stream(e528h_dap_session_t session, bool keep_connected, bool aborted)
@@ -283,6 +290,9 @@ static uint16_t e528h_dap_execute_internal(uint8_t *packet, size_t size, uint8_t
 
     publish_arbiter_snapshot_locked();
     osal_mutex_unlock(&g_dap_mutex);
+    if (command == ID_DAP_Connect || command == ID_DAP_Disconnect) {
+        e528h_uart_bridge_wake();
+    }
     return response_size;
 }
 
@@ -314,6 +324,7 @@ void e528h_dap_end_mode_change(void)
     g_mode_changing = false;
     osal_mutex_unlock(&g_dap_mutex);
     osal_mutex_unlock(&g_mode_mutex);
+    e528h_uart_bridge_wake();
 }
 
 bool e528h_dap_begin_mode_change(void)
@@ -347,6 +358,7 @@ bool e528h_dap_apply_reserved_mode(e528h_mode_t mode, bool persist)
     if (!g_mode_changing || !e528h_mode_is_valid((uint8_t)mode)) {
         return false;
     }
+    mode = e528h_mode_normalize((uint8_t)mode);
     if (mode == E528H_MODE_WIFI && persist) {
         bool wifi_saved = false;
         e528h_dap_wifi_get_snapshot(NULL, NULL, &wifi_saved, NULL, NULL, 0U);
@@ -385,12 +397,21 @@ bool e528h_dap_apply_mode(e528h_mode_t mode, bool persist)
     return ok;
 }
 
-void e528h_dap_enter_idle_from_button(void)
+void e528h_dap_enter_mode_from_button(e528h_mode_t target_mode)
 {
     if (!g_mode_mutex_ready || !g_dap_mutex_ready) {
         return;
     }
-    /* Physical recovery is the only forced transition. */
+    target_mode = e528h_mode_normalize((uint8_t)target_mode);
+    if (target_mode == E528H_MODE_WIFI) {
+        bool wifi_saved = false;
+        e528h_dap_wifi_get_snapshot(NULL, NULL, &wifi_saved, NULL, NULL, 0U);
+        if (!wifi_saved) {
+            e528h_dap_led_note_error();
+            return;
+        }
+    }
+    /* Physical BOOT button gestures force-stop active sessions before switching modes. */
     (void)osal_mutex_lock(&g_mode_mutex);
     (void)osal_mutex_lock(&g_dap_mutex);
     g_mode_changing = true;
@@ -398,12 +419,12 @@ void e528h_dap_enter_idle_from_button(void)
     e528h_dap_bin_force_exit();
     e528h_dap_stream_force_stop_all();
     e528h_dap_release_all();
-    bool saved = e528h_dap_sle_save_nv_mode(E528H_MODE_IDLE);
-    (void)e528h_dap_apply_reserved_mode(E528H_MODE_IDLE, false);
+    bool ok = e528h_dap_apply_reserved_mode(target_mode, true);
     e528h_dap_end_mode_change();
-    e528h_dap_led_identify(DAP_BOOT_BTN_CONFIRM_LED_MS);
-    if (!e528h_dap_bin_is_active()) {
-        osal_printk("E528H BOOT button -> IDLE (%s)\r\n", saved ? "saved" : "NV error");
+    if (ok) {
+        e528h_dap_led_identify(DAP_BOOT_BTN_CONFIRM_LED_MS);
+    } else {
+        e528h_dap_led_note_error();
     }
 }
 
@@ -454,8 +475,14 @@ static int dap_bg_task(void *arg)
         osal_msleep(DAP_BG_POLL_MS);
         uint64_t now = uapi_tcxo_get_us();
 
-        if (e528h_boot_btn_poll(&boot_btn, e528h_dap_gpio_read_boot_button(), now) == E528H_BOOT_BTN_EVT_LONG_PRESS) {
-            e528h_dap_enter_idle_from_button();
+        e528h_boot_btn_event_t btn_evt =
+            e528h_boot_btn_poll(&boot_btn, e528h_dap_gpio_read_boot_button(), now);
+        if (btn_evt == E528H_BOOT_BTN_EVT_LONG_PRESS) {
+            e528h_dap_enter_mode_from_button(E528H_MODE_WIRED);
+        } else if (btn_evt == E528H_BOOT_BTN_EVT_DOUBLE_CLICK) {
+            e528h_dap_enter_mode_from_button(E528H_MODE_SLE);
+        } else if (btn_evt == E528H_BOOT_BTN_EVT_TRIPLE_CLICK) {
+            e528h_dap_enter_mode_from_button(E528H_MODE_WIFI);
         }
         if (led_ready) {
             e528h_dap_led_poll();
@@ -500,9 +527,9 @@ static void e528h_dap_entry(void)
     e528h_dap_sle_start();
     e528h_nv_config_t nv_cfg;
     if (e528h_dap_sle_load_nv_config(&nv_cfg) && e528h_mode_is_valid(nv_cfg.mode)) {
-        g_board_mode = (e528h_mode_t)nv_cfg.mode;
+        g_board_mode = e528h_mode_normalize(nv_cfg.mode);
     } else {
-        g_board_mode = E528H_MODE_IDLE;
+        g_board_mode = E528H_MODE_DEFAULT;
     }
     if (g_dap_mutex_ready) {
         e528h_dap_wifi_start();
@@ -511,14 +538,15 @@ static void e528h_dap_entry(void)
         bool wifi_saved = false;
         e528h_dap_wifi_get_snapshot(NULL, NULL, &wifi_saved, NULL, NULL, 0U);
         if (!wifi_saved) {
-            g_board_mode = E528H_MODE_IDLE;
-            (void)e528h_dap_sle_save_nv_mode(E528H_MODE_IDLE);
+            g_board_mode = E528H_MODE_DEFAULT;
+            (void)e528h_dap_sle_save_nv_mode(E528H_MODE_DEFAULT);
         }
     }
     (void)e528h_dap_sle_set_enabled(g_board_mode == E528H_MODE_SLE);
     e528h_dap_wifi_set_enabled(g_board_mode == E528H_MODE_WIFI);
 
     e528h_dap_stream_start_tasks();
+    e528h_uart_bridge_init();
     e528h_dap_bin_start();
     e528h_dap_at_start();
     start_bg_task();

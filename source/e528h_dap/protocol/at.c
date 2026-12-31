@@ -266,7 +266,7 @@ static at_ret_t stat_read_command(void)
     char line[256];
     (void)snprintf(line, sizeof(line),
                    "+E5STAT:%s,%s,%s,%s,%s,%s,%s,%d,%s,%s,%u,%d,%s,%04X,%s\r\n",
-                   g_mode_names[mode <= E528H_MODE_WIFI ? mode : E528H_MODE_IDLE],
+                   g_mode_names[e528h_mode_normalize((uint8_t)mode)],
                    mac_hex,
                    E528H_FW_VERSION_STR,
                    E528H_FW_GIT_SHA,
@@ -532,9 +532,9 @@ static at_ret_t wireless_command(const void *arg)
 
 static at_ret_t mode_read_command(void)
 {
-    e528h_mode_t m = e528h_dap_mode();
+    e528h_mode_t m = e528h_mode_normalize((uint8_t)e528h_dap_mode());
     char line[32];
-    (void)snprintf(line, sizeof(line), "+E5MODE:%s\r\n", g_mode_names[m <= E528H_MODE_WIFI ? m : E528H_MODE_IDLE]);
+    (void)snprintf(line, sizeof(line), "+E5MODE:%s\r\n", g_mode_names[m]);
     uapi_at_report(line);
     return AT_RET_OK;
 }
