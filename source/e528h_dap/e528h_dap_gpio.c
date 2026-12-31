@@ -177,7 +177,7 @@ void e528h_dap_gpio_config_uart2(bool enable)
         (void)uapi_pin_set_pull(GPIO_07, PIN_PULL_TYPE_UP);
         enable_pad_input(GPIO_07);
         (void)uapi_pin_set_mode(GPIO_08, PIN_MODE_2);
-        (void)uapi_pin_set_pull(GPIO_08, PIN_PULL_TYPE_DISABLE);
+        (void)uapi_pin_set_pull(GPIO_08, PIN_PULL_TYPE_UP);
     } else {
         /* Park both pins as pulled-up inputs so an attached target MCU never sees a fake BREAK. */
         (void)uapi_gpio_set_dir(GPIO_07, GPIO_DIRECTION_INPUT);

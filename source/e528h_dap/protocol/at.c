@@ -12,6 +12,7 @@
 #include "e528h_dap_transport.h"
 #include "protocol/dap_validate.h"
 #include "services/identify.h"
+#include "transport/uart_bridge.h"
 #include "transport/wifi_session.h"
 #ifdef E528H_RF_LAB
 #include "services/rf_lab.h"
@@ -814,7 +815,7 @@ static const at_cmd_entry_t g_dap_commands[] = {
 void e528h_dap_at_start(void)
 {
     if (uapi_at_cmd_table_register(g_dap_commands, sizeof(g_dap_commands) / sizeof(g_dap_commands[0]),
-                                  sizeof(e528h_wifi_args_t)) == 0) {
-        osal_printk("E528H Near-DAP ready: 4-mode symmetric SLE, BOOT=IO03, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);
+                                  sizeof(e528h_wifi_args_t)) == 0 && !e528h_uart_bridge_suppress_logs()) {
+        osal_printk("E528H Near-DAP ready: 3-mode symmetric SLE, BOOT=IO03, pkt=%u\r\n", (unsigned)DAP_PACKET_SIZE);
     }
 }

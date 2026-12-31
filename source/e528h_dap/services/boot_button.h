@@ -16,6 +16,7 @@
  * - Triple click: switch to persistent WIFI mode (requires saved credentials).
  * - Single click: ignored to prevent accidental touches. */
 #define E528H_BOOT_BTN_DEBOUNCE_US 30000ULL
+#define E528H_BOOT_BTN_CLICK_MAX_PRESS_US 500000ULL
 #define E528H_BOOT_BTN_LONG_PRESS_US 1500000ULL
 #define E528H_BOOT_BTN_CLICK_GAP_US 400000ULL
 

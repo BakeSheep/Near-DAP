@@ -21,19 +21,31 @@ static void test_boot_button_long_press_and_boot_strapping_guard(void)
     TEST_CHECK(e528h_boot_btn_poll(&btn, false, 35000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(!btn.debounced_pressed);
 
-    /* Single short press (800 ms) is ignored even after the multi-click gap elapses. */
+    /* Single short click (200 ms) is ignored even after the multi-click gap elapses. */
     TEST_CHECK(e528h_boot_btn_poll(&btn, true, 100000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(e528h_boot_btn_poll(&btn, true, 130000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(btn.debounced_pressed);
-    TEST_CHECK(e528h_boot_btn_poll(&btn, true, 900000ULL) == E528H_BOOT_BTN_EVT_NONE);
-    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 950000ULL) == E528H_BOOT_BTN_EVT_NONE);
-    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 980000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 300000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 330000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(!btn.debounced_pressed && btn.click_count == 1U);
-    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 1400000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 750000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(btn.click_count == 0U);
 
+    /* Short click followed by an aborted long press (1.0 s < 1.5 s) does NOT emit DOUBLE_CLICK. */
+    TEST_CHECK(e528h_boot_btn_poll(&btn, true, 800000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, true, 830000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 900000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 930000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(btn.click_count == 1U);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, true, 1000000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, true, 1030000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 2030000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 2060000ULL) == E528H_BOOT_BTN_EVT_NONE);
+    TEST_CHECK(btn.click_count == 0U);
+    TEST_CHECK(e528h_boot_btn_poll(&btn, false, 2500000ULL) == E528H_BOOT_BTN_EVT_NONE);
+
     /* Double click within 400 ms window emits DOUBLE_CLICK after gap expires. */
-    uint64_t t = 2000000ULL;
+    uint64_t t = 3000000ULL;
     TEST_CHECK(e528h_boot_btn_poll(&btn, true, t) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(e528h_boot_btn_poll(&btn, true, t + 30000ULL) == E528H_BOOT_BTN_EVT_NONE);
     TEST_CHECK(e528h_boot_btn_poll(&btn, false, t + 100000ULL) == E528H_BOOT_BTN_EVT_NONE);

@@ -1200,7 +1200,29 @@ bool e528h_uart0_write_bridge(const uint8_t *data, uint16_t len)
         return false;
     }
     uint32_t tx_lock = uart_porting_lock(UART_BUS_0);
-    bool ok = !g_uart0_bin_active && (uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len);
+    if (g_uart0_bin_active) {
+        uart_porting_unlock(UART_BUS_0, tx_lock);
+        return false;
+    }
+    bool ok = false;
+    if (g_uart_tx_done_sem_ready) {
+        while (osal_sem_down_timeout(&g_uart_tx_done_sem, 0U) == OSAL_SUCCESS) {
+        }
+        uint32_t cookie = e528h_uart_tx_int_alloc_cookie(&g_tx_int);
+        e528h_uart_tx_int_arm_wait(&g_tx_int, cookie);
+        if (uapi_uart_write_int(UART_BUS_0, data, len, (void *)(uintptr_t)cookie, uart0_tx_done_cb) == ERRCODE_SUCC) {
+            uint64_t deadline = uapi_tcxo_get_us() + 250000ULL;
+            while (!e528h_uart_tx_int_is_reached(&g_tx_int, cookie) && uapi_tcxo_get_us() < deadline) {
+                (void)osal_sem_down_timeout(&g_uart_tx_done_sem, 50U);
+            }
+            ok = e528h_uart_tx_int_is_reached(&g_tx_int, cookie);
+            e528h_uart_tx_int_arm_wait(&g_tx_int, 0U);
+            uart_porting_unlock(UART_BUS_0, tx_lock);
+            return ok;
+        }
+        e528h_uart_tx_int_arm_wait(&g_tx_int, 0U);
+    }
+    ok = (uapi_uart_write(UART_BUS_0, data, len, 0) == (int32_t)len);
     uart_porting_unlock(UART_BUS_0, tx_lock);
     return ok;
 }

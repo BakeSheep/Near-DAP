@@ -16,7 +16,9 @@
 #define E528H_UART_BRIDGE_BAUD 115200U
 #define E528H_UART_BRIDGE_SLE_CHUNK_MAX 256U
 #define E528H_UART_BRIDGE_PREFIX_MAX 6U
+#define E528H_UART_BRIDGE_AT_LINE_MAX 256U
 #define E528H_UART_BRIDGE_PREFIX_TIMEOUT_US 25000ULL
+#define E528H_UART_BRIDGE_CRLF_WAIT_US 3000ULL
 #define E528H_UART_BRIDGE_AT_LINE_TIMEOUT_US 500000ULL
 #define E528H_UART_BRIDGE_AT_GUARD_US 2000000ULL
 #define E528H_UART_BRIDGE_IMPLICIT_DAP_PAUSE_US 2000000ULL
@@ -33,16 +35,18 @@ typedef struct {
 void e528h_byte_ring_init(e528h_byte_ring_t *ring, uint8_t *storage, uint32_t size_pow2);
 void e528h_byte_ring_reset(e528h_byte_ring_t *ring);
 uint32_t e528h_byte_ring_push(e528h_byte_ring_t *ring, const uint8_t *data, uint32_t len);
+uint32_t e528h_byte_ring_peek(const e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max_len);
+void e528h_byte_ring_consume(e528h_byte_ring_t *ring, uint32_t len);
 uint32_t e528h_byte_ring_pop(e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max_len);
 bool e528h_byte_ring_has_data(const e528h_byte_ring_t *ring);
 
-/* UART0 idle splitter: routes AT+E5... and AT+RST... to the AT engine while
- * passing all other bytes transparently to the target UART bridge. */
+/* UART0 idle splitter: buffers complete AT+E5... / AT+RST... lines for atomic
+ * delivery to the AT engine while passing all other bytes transparently. */
 typedef enum {
     E528H_SPLIT_PASS = 0,
     E528H_SPLIT_MATCHING = 1,
     E528H_SPLIT_AT_LINE = 2,
-    E528H_SPLIT_AT_EAT_LF = 3,
+    E528H_SPLIT_AT_WAIT_LF = 3,
 } e528h_uart0_split_state_t;
 
 typedef struct {
@@ -55,6 +59,8 @@ typedef struct {
     e528h_uart0_split_state_t state;
     uint8_t prefix[E528H_UART_BRIDGE_PREFIX_MAX];
     uint8_t prefix_len;
+    uint8_t at_line[E528H_UART_BRIDGE_AT_LINE_MAX];
+    uint16_t at_line_len;
     uint64_t match_start_us;
     uint64_t last_at_rx_us;
 } e528h_uart0_splitter_t;
@@ -73,6 +79,12 @@ typedef enum {
     E528H_UART_ROUTE_LOCAL = 1,
     E528H_UART_ROUTE_SLE = 2,
 } e528h_uart_route_t;
+
+typedef enum {
+    E528H_SLE_CTRL_NONE = 0,
+    E528H_SLE_CTRL_SEND_PAUSE = 1,
+    E528H_SLE_CTRL_SEND_RESUME = 2,
+} e528h_uart_bridge_sle_ctrl_action_t;
 
 typedef struct {
     bool uart2_hw_wanted;
@@ -99,6 +111,13 @@ void e528h_uart_bridge_policy_on_remote_dap(e528h_uart_bridge_policy_t *pol, uin
 void e528h_uart_bridge_policy_on_sle_disconnect(e528h_uart_bridge_policy_t *pol);
 bool e528h_uart_bridge_policy_at_muted(const e528h_uart_bridge_policy_t *pol, uint64_t now_us);
 bool e528h_uart_bridge_policy_remote_paused(const e528h_uart_bridge_policy_t *pol, uint64_t now_us);
+e528h_uart_bridge_sle_ctrl_action_t e528h_uart_bridge_policy_next_sle_ctrl(const e528h_uart_bridge_policy_t *pol,
+                                                                           e528h_mode_t mode,
+                                                                           bool sle_link_ready,
+                                                                           bool busy,
+                                                                           uint64_t now_us);
+void e528h_uart_bridge_policy_commit_sle_ctrl(e528h_uart_bridge_policy_t *pol,
+                                              e528h_uart_bridge_sle_ctrl_action_t sent_action);
 e528h_uart_bridge_routes_t e528h_uart_bridge_eval_routes(const e528h_uart_bridge_policy_t *pol,
                                                          e528h_mode_t mode,
                                                          bool bin_active,

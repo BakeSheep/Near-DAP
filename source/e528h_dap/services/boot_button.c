@@ -38,10 +38,13 @@ e528h_boot_btn_event_t e528h_boot_btn_poll(e528h_boot_btn_t *btn, bool raw_press
         if (!btn->debounced_pressed) {
             bool was_armed = btn->armed;
             bool was_long = btn->long_fired;
+            uint64_t held_since = btn->pressed_since_us;
+            bool short_click = (held_since != 0ULL && now_us >= held_since &&
+                                (now_us - held_since) < E528H_BOOT_BTN_CLICK_MAX_PRESS_US);
             btn->armed = true;
             btn->long_fired = false;
             btn->pressed_since_us = 0ULL;
-            if (was_armed && !was_long) {
+            if (was_armed && !was_long && short_click) {
                 btn->click_count++;
                 btn->last_release_us = now_us;
                 if (btn->click_count >= 3U) {

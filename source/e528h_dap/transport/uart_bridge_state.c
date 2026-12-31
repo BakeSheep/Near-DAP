@@ -8,6 +8,13 @@
 
 #include <string.h>
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define UART_BRIDGE_COMPILER_BARRIER() _ReadWriteBarrier()
+#else
+#define UART_BRIDGE_COMPILER_BARRIER() __asm__ volatile("" ::: "memory")
+#endif
+
 static uint8_t ascii_upper_u8(uint8_t ch)
 {
     return (ch >= (uint8_t)'a' && ch <= (uint8_t)'z') ? (uint8_t)(ch - (uint8_t)'a' + (uint8_t)'A') : ch;
@@ -63,12 +70,12 @@ uint32_t e528h_byte_ring_push(e528h_byte_ring_t *ring, const uint8_t *data, uint
     if (to_copy > first) {
         (void)memcpy(ring->buf, data + first, to_copy - first);
     }
-    __asm__ volatile("" ::: "memory");
+    UART_BRIDGE_COMPILER_BARRIER();
     ring->head = (head + to_copy) & ring->mask;
     return to_copy;
 }
 
-uint32_t e528h_byte_ring_pop(e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max_len)
+uint32_t e528h_byte_ring_peek(const e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max_len)
 {
     if (ring == NULL || ring->buf == NULL || ring->size == 0U || dst == NULL || max_len == 0U) {
         return 0U;
@@ -88,9 +95,29 @@ uint32_t e528h_byte_ring_pop(e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max
     if (to_copy > first) {
         (void)memcpy(dst + first, ring->buf, to_copy - first);
     }
-    __asm__ volatile("" ::: "memory");
-    ring->tail = (tail + to_copy) & ring->mask;
     return to_copy;
+}
+
+void e528h_byte_ring_consume(e528h_byte_ring_t *ring, uint32_t len)
+{
+    if (ring == NULL || ring->size == 0U || len == 0U) {
+        return;
+    }
+    uint32_t head = ring->head;
+    uint32_t tail = ring->tail;
+    uint32_t avail = (head - tail) & ring->mask;
+    uint32_t step = (len < avail) ? len : avail;
+    UART_BRIDGE_COMPILER_BARRIER();
+    ring->tail = (tail + step) & ring->mask;
+}
+
+uint32_t e528h_byte_ring_pop(e528h_byte_ring_t *ring, uint8_t *dst, uint32_t max_len)
+{
+    uint32_t got = e528h_byte_ring_peek(ring, dst, max_len);
+    if (got > 0U) {
+        e528h_byte_ring_consume(ring, got);
+    }
+    return got;
 }
 
 bool e528h_byte_ring_has_data(const e528h_byte_ring_t *ring)
@@ -141,6 +168,18 @@ static void emit_at_bytes(const e528h_uart0_splitter_cbs_t *cbs, void *ctx, cons
 {
     if (cbs != NULL && cbs->emit_at != NULL && data != NULL && len > 0U) {
         cbs->emit_at(ctx, data, len);
+    }
+}
+
+static void flush_at_line(e528h_uart0_splitter_t *sp, const e528h_uart0_splitter_cbs_t *cbs, void *ctx)
+{
+    if (sp->at_line_len > 0U) {
+        uint16_t n = sp->at_line_len;
+        sp->at_line_len = 0U;
+        sp->state = E528H_SPLIT_PASS;
+        emit_at_bytes(cbs, ctx, sp->at_line, n);
+    } else {
+        sp->state = E528H_SPLIT_PASS;
     }
 }
 
@@ -195,7 +234,8 @@ void e528h_uart0_splitter_feed(e528h_uart0_splitter_t *sp, const uint8_t *data, 
                 if (cbs != NULL && cbs->on_at_begin != NULL) {
                     cbs->on_at_begin(ctx);
                 }
-                emit_at_bytes(cbs, ctx, sp->prefix, sp->prefix_len);
+                (void)memcpy(sp->at_line, sp->prefix, sp->prefix_len);
+                sp->at_line_len = sp->prefix_len;
                 sp->prefix_len = 0U;
                 sp->last_at_rx_us = now_us;
                 sp->state = E528H_SPLIT_AT_LINE;
@@ -215,28 +255,46 @@ void e528h_uart0_splitter_feed(e528h_uart0_splitter_t *sp, const uint8_t *data, 
             continue;
         }
 
-        if (sp->state == E528H_SPLIT_AT_EAT_LF) {
+        if (sp->state == E528H_SPLIT_AT_WAIT_LF) {
             if (data[i] == (uint8_t)'\n') {
-                emit_at_bytes(cbs, ctx, data + i, 1U);
+                if (sp->at_line_len < E528H_UART_BRIDGE_AT_LINE_MAX) {
+                    sp->at_line[sp->at_line_len++] = (uint8_t)'\n';
+                }
                 i++;
             }
-            sp->state = E528H_SPLIT_PASS;
+            flush_at_line(sp, cbs, ctx);
             continue;
         }
 
-        /* E528H_SPLIT_AT_LINE: forward contiguous bytes up to CR/LF directly to AT engine. */
-        uint16_t start = i;
-        while (i < len && data[i] != (uint8_t)'\r' && data[i] != (uint8_t)'\n') {
-            i++;
-        }
-        if (i < len) {
-            uint8_t term = data[i++];
-            emit_at_bytes(cbs, ctx, data + start, (uint16_t)(i - start));
+        /* E528H_SPLIT_AT_LINE: buffer entire AT command up to CR/LF so incomplete lines never
+         * poison SDK at_channel.c and CRLF commands dispatch in a single atomic callback. */
+        uint8_t b = data[i++];
+        if (b == (uint8_t)'\r') {
+            if (sp->at_line_len < E528H_UART_BRIDGE_AT_LINE_MAX) {
+                sp->at_line[sp->at_line_len++] = b;
+            }
             sp->last_at_rx_us = now_us;
-            sp->state = (term == (uint8_t)'\r') ? E528H_SPLIT_AT_EAT_LF : E528H_SPLIT_PASS;
-        } else if (i > start) {
-            emit_at_bytes(cbs, ctx, data + start, (uint16_t)(i - start));
+            if (i < len && data[i] == (uint8_t)'\n') {
+                if (sp->at_line_len < E528H_UART_BRIDGE_AT_LINE_MAX) {
+                    sp->at_line[sp->at_line_len++] = data[i];
+                }
+                i++;
+                flush_at_line(sp, cbs, ctx);
+            } else {
+                sp->state = E528H_SPLIT_AT_WAIT_LF;
+            }
+        } else if (b == (uint8_t)'\n') {
+            if (sp->at_line_len < E528H_UART_BRIDGE_AT_LINE_MAX) {
+                sp->at_line[sp->at_line_len++] = b;
+            }
+            flush_at_line(sp, cbs, ctx);
+        } else if ((uint32_t)sp->at_line_len + 2U <= E528H_UART_BRIDGE_AT_LINE_MAX) {
+            sp->at_line[sp->at_line_len++] = b;
             sp->last_at_rx_us = now_us;
+        } else {
+            /* Exceeded maximum Near-DAP AT line without CR/LF: drop cleanly without poisoning AT. */
+            sp->at_line_len = 0U;
+            sp->state = E528H_SPLIT_PASS;
         }
     }
 }
@@ -256,10 +314,12 @@ void e528h_uart0_splitter_poll(e528h_uart0_splitter_t *sp, uint64_t now_us,
         sp->state = E528H_SPLIT_PASS;
     } else if (sp->state == E528H_SPLIT_AT_LINE && now_us >= sp->last_at_rx_us &&
                (now_us - sp->last_at_rx_us) >= E528H_UART_BRIDGE_AT_LINE_TIMEOUT_US) {
+        /* Discard stale unterminated AT line so SDK at_channel stays clean for future commands. */
+        sp->at_line_len = 0U;
         sp->state = E528H_SPLIT_PASS;
-    } else if (sp->state == E528H_SPLIT_AT_EAT_LF && now_us >= sp->last_at_rx_us &&
-               (now_us - sp->last_at_rx_us) >= E528H_UART_BRIDGE_PREFIX_TIMEOUT_US) {
-        sp->state = E528H_SPLIT_PASS;
+    } else if (sp->state == E528H_SPLIT_AT_WAIT_LF && now_us >= sp->last_at_rx_us &&
+               (now_us - sp->last_at_rx_us) >= E528H_UART_BRIDGE_CRLF_WAIT_US) {
+        flush_at_line(sp, cbs, ctx);
     }
 }
 
@@ -345,6 +405,38 @@ bool e528h_uart_bridge_policy_remote_paused(const e528h_uart_bridge_policy_t *po
         return true;
     }
     return pol->remote_dap_pause_until_us != 0ULL && now_us < pol->remote_dap_pause_until_us;
+}
+
+e528h_uart_bridge_sle_ctrl_action_t e528h_uart_bridge_policy_next_sle_ctrl(const e528h_uart_bridge_policy_t *pol,
+                                                                           e528h_mode_t mode,
+                                                                           bool sle_link_ready,
+                                                                           bool busy,
+                                                                           uint64_t now_us)
+{
+    if (pol == NULL || !sle_link_ready || e528h_mode_normalize((uint8_t)mode) != E528H_MODE_SLE) {
+        return E528H_SLE_CTRL_NONE;
+    }
+    bool want_pause = busy || e528h_uart_bridge_policy_at_muted(pol, now_us);
+    if (want_pause && !pol->peer_pause_sent) {
+        return E528H_SLE_CTRL_SEND_PAUSE;
+    }
+    if (!want_pause && pol->peer_pause_sent) {
+        return E528H_SLE_CTRL_SEND_RESUME;
+    }
+    return E528H_SLE_CTRL_NONE;
+}
+
+void e528h_uart_bridge_policy_commit_sle_ctrl(e528h_uart_bridge_policy_t *pol,
+                                              e528h_uart_bridge_sle_ctrl_action_t sent_action)
+{
+    if (pol == NULL) {
+        return;
+    }
+    if (sent_action == E528H_SLE_CTRL_SEND_PAUSE) {
+        pol->peer_pause_sent = true;
+    } else if (sent_action == E528H_SLE_CTRL_SEND_RESUME) {
+        pol->peer_pause_sent = false;
+    }
 }
 
 e528h_uart_bridge_routes_t e528h_uart_bridge_eval_routes(const e528h_uart_bridge_policy_t *pol,
