@@ -15,6 +15,7 @@
 #endif
 #include "transport/uart0.h"
 #include "transport/uart0_state.h"
+#include "transport/uart_bridge.h"
 #include "DAP.h"
 #include "soc_osal.h"
 #include "tcxo.h"
@@ -404,6 +405,7 @@ void e528h_dap_bin_sle_disconnected(void)
 
 static void switch_uart0_to_binary(uint32_t baudrate)
 {
+    e528h_uart_bridge_on_bin_enter();
     const e528h_dap_session_t at_session = { E528H_STREAM_SINK_UART, 0U };
     e528h_dap_release_session(at_session);
     g_wired_generation++;
@@ -422,6 +424,7 @@ static void switch_uart0_to_binary(uint32_t baudrate)
 
     if (!e528h_uart0_enter_binary(baudrate)) {
         e528h_dap_sle_set_async_mode(false);
+        e528h_uart_bridge_on_bin_exit();
         return;
     }
     e528h_dap_sle_set_async_mode(true);
@@ -439,6 +442,7 @@ static void switch_uart0_to_at(void)
     osal_irq_restore(irq);
     e528h_uart0_exit_to_at();
     reset_pipeline_state();
+    e528h_uart_bridge_on_bin_exit();
 }
 
 static void wait_wired_commands(void)
@@ -1360,7 +1364,11 @@ static int bin_worker_task(void *arg)
 
         if (!e528h_uart0_is_active()) {
             g_force_exit_bin = false;
-            e528h_uart0_rx_wait_inactive(200U);
+            uint32_t wait_ms = 200U;
+            e528h_uart_bridge_step(&wait_ms);
+            if (wait_ms > 0U && g_pending_enter_baud == 0U) {
+                e528h_uart0_rx_wait_inactive(wait_ms);
+            }
             continue;
         }
 
@@ -1524,6 +1532,11 @@ void e528h_dap_bin_force_exit(void)
 bool e528h_dap_bin_is_active(void)
 {
     return e528h_uart0_is_active();
+}
+
+bool e528h_dap_bin_enter_pending(void)
+{
+    return g_pending_enter_baud != 0U;
 }
 
 bool e528h_dap_bin_wired_active(void)

@@ -7,9 +7,12 @@
 #include "DAP_config.h"
 #include "board/resources.h"
 #include "e528h_dap_transport.h"
+#include "transport/uart_bridge.h"
 #include "gpio.h"
 
 _Static_assert(GPIO_03 == E528H_BOARD_PIN_BOOT_BTN, "BOOT button pin mismatch with board/resources.h");
+_Static_assert(GPIO_07 == E528H_BOARD_PIN_UART2_RX, "UART2 RX pin mismatch with board/resources.h");
+_Static_assert(GPIO_08 == E528H_BOARD_PIN_UART2_TX, "UART2 TX pin mismatch with board/resources.h");
 _Static_assert(DAP_SWDIO_PIN == E528H_BOARD_PIN_SWDIO, "SWDIO pin mismatch with board/resources.h");
 _Static_assert(DAP_SWCLK_PIN == E528H_BOARD_PIN_SWCLK, "SWCLK pin mismatch with board/resources.h");
 _Static_assert(DAP_NRESET_PIN == E528H_BOARD_PIN_NRESET, "nRESET pin mismatch with board/resources.h");
@@ -54,6 +57,9 @@ errcode_t __wrap_uapi_uart_register_rx_callback(uart_bus_t bus, uart_rx_conditio
     /* The SDK can register its log callback after an early UART1 init error. */
     if (bus == UART_BUS_1) {
         return ERRCODE_NOT_SUPPORT;
+    }
+    if (bus == UART_BUS_0 && callback != NULL) {
+        callback = e528h_uart_bridge_intercept_at_rx(callback);
     }
     return __real_uapi_uart_register_rx_callback(bus, condition, size, callback);
 }
@@ -160,4 +166,25 @@ void e528h_dap_gpio_init_boot_button(void)
 bool e528h_dap_gpio_read_boot_button(void)
 {
     return uapi_gpio_get_val(GPIO_03) == GPIO_LEVEL_HIGH;
+}
+
+void e528h_dap_gpio_config_uart2(bool enable)
+{
+    if (enable) {
+        /* WS63 IO MUX: GPIO_07 PIN_MODE_2 = UART2_RXD, GPIO_08 PIN_MODE_2 = UART2_TXD.
+         * Pull RX2 up internally so an unconnected header pin never floats into false start bits. */
+        (void)uapi_pin_set_mode(GPIO_07, PIN_MODE_2);
+        (void)uapi_pin_set_pull(GPIO_07, PIN_PULL_TYPE_UP);
+        enable_pad_input(GPIO_07);
+        (void)uapi_pin_set_mode(GPIO_08, PIN_MODE_2);
+        (void)uapi_pin_set_pull(GPIO_08, PIN_PULL_TYPE_UP);
+    } else {
+        /* Park both pins as pulled-up inputs so an attached target MCU never sees a fake BREAK. */
+        (void)uapi_gpio_set_dir(GPIO_07, GPIO_DIRECTION_INPUT);
+        (void)uapi_gpio_set_dir(GPIO_08, GPIO_DIRECTION_INPUT);
+        (void)uapi_pin_set_mode(GPIO_07, PIN_MODE_0);
+        (void)uapi_pin_set_mode(GPIO_08, PIN_MODE_0);
+        (void)uapi_pin_set_pull(GPIO_07, PIN_PULL_TYPE_UP);
+        (void)uapi_pin_set_pull(GPIO_08, PIN_PULL_TYPE_UP);
+    }
 }

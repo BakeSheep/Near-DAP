@@ -96,10 +96,18 @@
 #define SLE_TAG_STREAM_CTRL_RSP 0x40000000U
 #define SLE_TAG_STREAM_DATA     0x50000000U
 #define SLE_TAG_LINK_CTRL       0x60000000U
+#define SLE_TAG_UART_DATA       0x70000000U
+#define SLE_TAG_UART_CTRL       0x80000000U
 
 #define SLE_TAG_FLAG_NATIVE_DAP 0x08000000U
 #define SLE_TAG_SEQ_MASK        0x00FFFFFFU
 #define SLE_LINK_CTRL_READY     0x00000001U
+
+#define SLE_UART_DIR_MASK       0x0F000000U
+#define SLE_UART_DIR_FROM_UART0 0x01000000U /* PC UART0 RX -> peer target UART2 TX */
+#define SLE_UART_DIR_FROM_UART2 0x02000000U /* Target UART2 RX -> peer PC UART0 TX */
+#define SLE_UART_CTRL_PAUSE     0x00000001U
+#define SLE_UART_CTRL_RESUME    0x00000002U
 
 #define E528H_WIFI_SSID_MAX 32U
 #define E528H_WIFI_KEY_MAX 64U
@@ -165,6 +173,7 @@ void e528h_dap_abort_stream_start(e528h_dap_session_t session);
 
 void e528h_dap_gpio_init_boot_button(void);
 bool e528h_dap_gpio_read_boot_button(void);
+void e528h_dap_gpio_config_uart2(bool enable);
 
 bool e528h_dap_led_init(void);
 void e528h_dap_led_poll(void);
@@ -187,7 +196,7 @@ bool e528h_dap_apply_reserved_mode(e528h_mode_t mode, bool persist);
 bool e528h_dap_mode_changing(void);
 bool e528h_dap_stream_busy(void);
 bool e528h_dap_bin_mode_busy(void);
-void e528h_dap_enter_idle_from_button(void);
+void e528h_dap_enter_mode_from_button(e528h_mode_t target_mode);
 
 void e528h_dap_wifi_start(void);
 void e528h_dap_wifi_set_enabled(bool enable);
@@ -223,6 +232,8 @@ bool e528h_dap_sle_recv_async(uint32_t *seq, uint8_t response[DAP_PACKET_SIZE], 
 bool e528h_dap_sle_send_stream(uint32_t generation, uint16_t seq, uint8_t *payload, uint16_t size,
                                uint32_t *credit_waits_out, uint32_t *credit_wait_us_out,
                                const volatile bool *abort_flag);
+bool e528h_dap_sle_send_uart_data(uint32_t dir_flag, const uint8_t *data, uint16_t len);
+bool e528h_dap_sle_send_uart_ctrl(uint32_t ctrl_op);
 bool e528h_dap_sle_set_conn_interval(uint16_t interval_slots);
 void e528h_dap_sle_set_stream_interval_boost(bool active);
 void e528h_dap_sle_set_stream_interval_boost_for(bool active, uint32_t link_gen, uint32_t stream_token);
@@ -246,6 +257,7 @@ bool e528h_dap_bin_submit_at_job(e528h_at_job_fn_t fn);
 bool e528h_dap_bin_schedule_enter(uint32_t baudrate);
 void e528h_dap_bin_force_exit(void);
 bool e528h_dap_bin_is_active(void);
+bool e528h_dap_bin_enter_pending(void);
 bool e528h_dap_bin_wired_active(void);
 bool e528h_dap_bin_wired_session_is_current(uint32_t generation);
 uint64_t e528h_dap_bin_last_rx_us(void);

@@ -8,9 +8,9 @@ This document summarizes the control and transport protocols implemented by the 
 
 | Command | Description |
 | --- | --- |
-| `AT+E5STAT?` | Atomic single-line board snapshot: `+E5STAT:<MODE>,<MAC12>,<FW>,<SHA>,<SLE_STATE>,<PEER\|NONE>,<PIN\|ANY>,<SLERSSI>,<WIFI_STATE>,<WIFI_IP>,<WIFI_SAVED>,<WIFIRSSI>,<SWD_OWNER>,<FEATURES_HEX>,<SSID_HEX>` (`<MODE>` is `IDLE`, `WIRED`, `SLE`, or `WIFI`). |
-| `AT+E5MODE?` | Read the current board mode: `+E5MODE:IDLE`, `WIRED`, `SLE`, or `WIFI`. |
-| `AT+E5MODE=IDLE\|WIRED\|SLE\|WIFI` | Switch board mode and immediately persist to NV Key `0x5280`. Switching stops inactive radios first and rejects changes while SWD or an autonomous stream is active. `IDLE` stops all radios and releases SWD. `WIFI` resumes saved credentials from NV `0x5281`. |
+| `AT+E5STAT?` | Atomic single-line board snapshot: `+E5STAT:<MODE>,<MAC12>,<FW>,<SHA>,<SLE_STATE>,<PEER\|NONE>,<PIN\|ANY>,<SLERSSI>,<WIFI_STATE>,<WIFI_IP>,<WIFI_SAVED>,<WIFIRSSI>,<SWD_OWNER>,<FEATURES_HEX>,<SSID_HEX>` (`<MODE>` is `WIRED`, `SLE`, or `WIFI`; legacy `IDLE` normalizes to `WIRED`). |
+| `AT+E5MODE?` | Read the current board mode: `+E5MODE:WIRED`, `SLE`, or `WIFI`. |
+| `AT+E5MODE=WIRED\|SLE\|WIFI` | Switch board mode and immediately persist to NV Key `0x5280` (legacy `IDLE` is accepted and normalized to `WIRED`). Switching stops inactive radios first and rejects changes while SWD or an autonomous stream is active. `WIFI` resumes saved credentials from NV `0x5281`. |
 | `AT+E5PEER?` | Query peer MAC filter (`+E5PEER:ANY` or `+E5PEER:<12HEX>`). |
 | `AT+E5PEER=ANY\|<12HEX>\|UNPAIR` | Pin SLE peer MAC (symmetric on both peers), clear pinning (`ANY`), or clear all SLE bonding keys and restart SLE (`UNPAIR`). Persisted automatically to NV Key `0x5280`. Rejects all-zero, multicast/broadcast, and local self-MAC values. |
 | `AT+E5SCAN?` | List nearby Near-DAP SLE peers seen during recent scanning, sorted by priority (`pinned-to-us > unpinned > pinned-to-other`) then RSSI (`+E5SCAN:<MAC>,<RSSI>,<ANY\|PINNED_MAC>,<AGE_MS>` or `+E5SCAN:NONE`). |
@@ -21,7 +21,7 @@ This document summarizes the control and transport protocols implemented by the 
 | `AT+E5BIN?` | Query UART mode, baud rate, and max DAP packet size: `+E5BIN:<AT\|BIN>,<BAUD>,<PKT_SIZE>` |
 | `AT+E5WIFI=<SSID_HEX>[,<KEY_HEX\|OPEN>[,SAVE]]` | Connect to a 2.4 GHz open or WPA2/WPA3 personal AP. Without `SAVE`, erase any previously saved credentials and enter `WIFI` temporarily. With `SAVE`, persist credentials in NV key `0x5281` and mode in `0x5280`. All LAN clients can read and write via TCP DAP on port `4441` without authentication. |
 | `AT+E5WIFI?` | Query Wi-Fi DAP state: line 1 `+E5WIFI:<OFF\|JOINING\|DHCP\|READY\|RETRY\|UNAVAILABLE>,<IPV4>,<PORT>`, followed by line 2 `+E5WIFIINFO:<REASON>,<RSSI>,<CHANNEL>,<PEER_IPV4>,<CLIENT_CONNECTED>,<DENIED_COUNT>,<SAVED>` where `<REASON>` is `NONE`, `AP_NOT_FOUND`, `AUTH_FAIL`, `ASSOC_FAIL`, `DHCP_TIMEOUT` or `LINK_LOST`. |
-| `AT+E5WIFI` | Stop the Wi-Fi DAP server, disconnect STA, wipe NV-saved Wi-Fi config (`0x5281`), and return the board to `IDLE` if currently in `WIFI` mode. |
+| `AT+E5WIFI` | Stop the Wi-Fi DAP server, disconnect STA, wipe NV-saved Wi-Fi config (`0x5281`), and return the board to `WIRED` if currently in `WIFI` mode. |
 | `AT+E5DAP=<TAG4><HEX>` | Execute a legacy 64B CMSIS-DAP command over local wired SWD |
 | `AT+E5SLE=<TAG4><HEX>` | Forward a legacy 64B CMSIS-DAP command over the active symmetric SLE link |
 
@@ -64,7 +64,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
   - `0x0E` `SCAN` — `[]` or `[0]` reads the sorted SLE target scan cache; `[1]` or `[1, duration_ms(u16le)]` runs an active discovery scan (`200..3000 ms`, default `1200 ms`, returns `BUSY` if an SLE stream/session is active). Response: `[count(u8), active(u8), count * 18B entries]` where each entry is `[mac(6B), rssi(i8), peer_pinned(u8), pinned_mac(6B), age_ms(u32le)]`.
   - `0x0F` `IDENTIFY` — `[]` (default `3000 ms`) or `[duration_ms(u16le)]` (`0..10000 ms`; `0` cancels) flashes the WS2812 LED fast white to locate the board.
   - `0x10` `REBOOT` — accepts an empty or 1-byte payload (`len <= 1`; rejects `len > 1` with `PARAM_ERR`), retires the binary session, replies `OK`, drains UART TX, and performs a clean chip reboot.
-  - `0x12` `SET_MODE` takes exactly one byte (`0=IDLE`, `1=WIRED`, `2=SLE`, `3=WIFI`, `4=UNPAIR`). Modes 0 through 3 persist in NV key `0x5280`. The reply contains the 58-byte v4 status. An active SWD owner, stream or pending DMA switch returns `BUSY` before configuration changes. Retry with the same sequence after the owner releases the probe.
+  - `0x12` `SET_MODE` takes exactly one byte (`0=legacy IDLE -> normalized to WIRED`, `1=WIRED`, `2=SLE`, `3=WIFI`, `4=UNPAIR`). Modes 0 through 3 persist in NV key `0x5280` (with `0` normalized to `1=WIRED`). The reply contains the 58-byte v4 status. An active SWD owner, stream or pending DMA switch returns `BUSY` before configuration changes. Retry with the same sequence after the owner releases the probe.
 - **Response status** is `0x00` OK, `0x01` SLE link unavailable, `0x02` parameter error or failed management action, `0x03` CRC/ordering NACK, `0x04` unknown command, or `0x05` busy.
 - **UART Self-Recovery**: If UART0 is in high-speed binary mode (`>115200` baud) and receives `4+` UART framing/break errors after at least `250 ms` without valid binary frames (for example, when a tool opens the port at 115200 AT after a crashed bridge), or receives ASCII `AT+E5` / `AT+RST` while quiet (`>=250 ms` since the last valid binary frame), firmware cleanly retires the binary session and falls back to `115200` AT mode automatically.
 - **Ordering and reliability** use Go-Back-N sequence tracking (`1..65535`), an 8-slot reply cache scoped to each session, and resynchronization after a 50 ms truncated-frame timeout. Hosts start a new session before submitting requests. `EXIT_BIN` and `REBOOT` reject stale or zero sequence numbers with an ordering NACK. Idle forward resynchronization is allowed. A `BUSY` response permits retrying the same sequence. A host attaching to version 1 firmware cycles through AT mode to clear its previous binary cache.
@@ -74,11 +74,11 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
 
 | Offset | Type | Field |
 | --- | --- | --- |
-| 0 | `u8` | Protocol version (`4` = unified 4-mode model + symmetric SLE + `wifi_ip[4]`) |
+| 0 | `u8` | Protocol version (`4` = unified mode model + symmetric SLE + `wifi_ip[4]`) |
 | 1 | `u8` | Flags: bit0 `sle_enabled`, bit1 `connected`, bit2 `link_ready`, bit3 `peer_pinned`, bit4 `advertising`, bit5 `scanning`, bit6 `pipelined`, bit7 `stream_supported` |
 | 2 | `u16le` | `DAP_PACKET_SIZE` (`1024`; older firmware may report `512`) |
 | 4 | `u32le` | Current UART baud rate |
-| 8 | `u8` | Authoritative board mode (`0=IDLE`, `1=WIRED`, `2=SLE`, `3=WIFI`) |
+| 8 | `u8` | Authoritative board mode (`1=WIRED`, `2=SLE`, `3=WIFI`; legacy `0=IDLE` normalizes to `1=WIRED`) |
 | 9 | `u8` | Packed link side & Wi-Fi saved bit: `bits 0..1` = SLE link side (`0=NONE`, `1=INITIATOR`, `2=RESPONDER`), `bit 2 (0x04)` = `wifi_saved` |
 | 10 | `u8` | SLE link state (`0=OFF`, `1=IDLE`, `2=ADV`, `3=SCAN`, `4=CONN`, `5=READY`, `6=CONNECTING`) |
 | 11 | `u8` | TX PHY (`0=1M`, `1=2M`, `2=4M`) |
@@ -112,8 +112,9 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
 
 ## 3. SLE (NearLink) Wireless Transport
 
-- **Power-up, persistence, and BOOT button (`GPIO_03`)**: NV key `0x5280` v2 stores the authoritative 4-mode state (`0=IDLE`, `1=WIRED`, `2=SLE`, `3=WIFI`) and optional pinned SLE peer MAC (blank flash defaults to `IDLE`; v1 NV records migrate automatically). Each mode stays active across SWD transactions, `EXIT_BIN`, and host disconnects. Long-pressing the onboard `BOOT` button (`S2` / `GPIO_03`, active HIGH) for `1.5 s` after boot stops any active SWD/stream/binary session, powers down active radios, switches & persists `IDLE` mode, and flashes white to confirm.
-- **Symmetric Role-Free SLE**: Both boards run identical peer firmware with SSAP Server and Client registered. In `SLE` mode, peers alternate short ADV/SCAN windows and break ties deterministically by SLE MAC address (`local_mac > peer_mac` initiates; the lower-MAC peer yields into ADV for `1.5 s`). Once connected, either end can forward CMSIS-DAP requests (`DAP_REQ`/`DAP_RSP`), stream control (`STREAM_CTRL_REQ`/`STREAM_CTRL_RSP`), or receive stream batches (`STREAM_DATA`) symmetrically over the persistent SLE link without ever configuring Host vs Target roles.
+- **Power-up, persistence, and BOOT button (`GPIO_03`)**: NV key `0x5280` v2 stores the active 3-mode state (`1=WIRED`, `2=SLE`, `3=WIFI`; legacy `0=IDLE` and blank flash default/migrate to `WIRED`) and optional pinned SLE peer MAC. Each mode stays active across SWD transactions, `EXIT_BIN`, and host disconnects. Onboard `BOOT` button (`S2` / `GPIO_03`, active HIGH) gestures after boot release: **long press (`1.5 s`)** force-switches to persistent `WIRED`, **double click** switches to persistent `SLE`, **triple click** switches to persistent `WIFI` (flashes red if no Wi-Fi credentials are saved), and **single click** is ignored.
+- **Automatic 115200 8N1 UART2 Passthrough (`WIRED` / `SLE`)**: When no SWD session, binary DAP session, or autonomous stream is active (and not in `WIFI` mode), `UART2` (`GPIO_07` RX2 with internal pull-up / `GPIO_08` TX2) automatically bridges raw serial traffic with `UART0` (`115200 8N1`) locally in `WIRED` mode or symmetrically across the SLE link in `SLE` mode. `UART0` idle RX splits `AT+E5...` / `AT+RST...` control commands to the AT engine (muting `UART2 -> UART0` for a 2 s guard window and sending SLE `PAUSE`) while forwarding all other bytes directly to the target `UART2`. Entering binary mode or SWD pauses UART passthrough and parks `GPIO_07`/`GPIO_08` pulled-up high; exiting resumes automatically.
+- **Symmetric Role-Free SLE**: Both boards run identical peer firmware with SSAP Server and Client registered. In `SLE` mode, peers alternate short ADV/SCAN windows and break ties deterministically by SLE MAC address (`local_mac > peer_mac` initiates; the lower-MAC peer yields into ADV for `1.5 s`). Once connected, either end can forward CMSIS-DAP requests (`DAP_REQ`/`DAP_RSP`), stream control (`STREAM_CTRL_REQ`/`STREAM_CTRL_RSP`), receive stream batches (`STREAM_DATA`), or relay raw serial bytes (`UART_DATA`/`UART_CTRL`) symmetrically over the persistent SLE link without ever configuring Host vs Target roles.
 - **Service UUID**: `D72538B1-0EEF-4CC1-B43F-BD52E5280001`
 - **Property UUID**: `D72538B1-0EEF-4CC1-B43F-BD52E5280002` (`WRITE_NO_RSP | NOTIFY`, `ENCRYPTION_NEED`)
 - **Board Address & Identity**: Deterministic locally-administered unicast address (`E2:xx:xx:xx:xx:xx`) derived via FNV-1a 64-bit hash of the WS63 eFuse Die-ID. Also exposed as `NEARDAP-<12HEX>` via CMSIS-DAP `DAP_Info(ID_SER_NUM)`.
@@ -125,7 +126,7 @@ After replying `+E5BIN:OK,<BAUD>,1024` and `OK`, UART0 switches to the requested
   - While single-board Wi-Fi DAP is `READY`, while a wired USB-UART DAP session holds the local SWD port, or throughout an active wired binary session (`BIN_SESSION_FLAG_WIRED` / wired DAP traffic until exit or role switch), `TARGET` SLE radio is paused so nearby unpinned SLE hosts cannot hijack the target board between debug operations.
 - **Link Parameters**: Negotiates `MTU 1500`, `DLE 1500`, `4M PHY / MCS 10 / 16:1 pilot` (candidate adaptive tiers: Tier 0 `4M/MCS10/16:1`, Tier 1 `4M/MCS6/4:1`, Tier 2 `2M/MCS6/16:1`, Tier 3 `2M/MCS4/4:1`; idle, interactive, Flash, and `>= -88 dBm` prioritize 4M; downshift requires fresh RSSI + independent non-overload streaming loss; `STREAM_STOP` clears the old window and schedules recovery back to Tier 0; transient 4M failures back off without permanently locking out 4M while explicit capability-unsupported peers pin `min_tier=2`), default `0x0C` (`1.50 ms`) interactive connection interval (serialized single-in-flight parameter controller: boosted to `0x20` / `4.00 ms` while SLE autonomous streaming runs, deferred `150 ms` restore after confirmed clean `STREAM_STOP` cancelled on immediate re-`START` or explicit `SET_INTV`, preserving user-configured interval), `3.0 s` (`0x12C`) supervision timeout, zero slave latency, and periodic RSSI polling (`sle_read_remote_device_rssi`).
 - **In-Flight Expiry & Safe Retry**: Binary SLE commands separate non-idempotent/write (`3.5 s`), `STREAM_STOP` (`2.2 s`), and strictly side-effect-free `STATS`/safe-address `< 0x40000000` aligned read (`2.0 s`) in-flight deadlines. Writes, `STREAM_START`, `EXPECT`, mixed batches, and peripheral/MMIO addresses (`>= 0x40000000`) never blindly re-sequence; timed-out `STREAM_STOP` reconciles via `STREAM_STATS` + SID verification before any bounded fresh-seq retry. Cleanly stopped non-dirty sessions (`AUTO_ATTACH` / `SYNTHETIC` / `KEEP_CONNECTED` after confirmed remote `DAP_Disconnect`) exit without restarting the SLE link.
-  - **Air Frame**: `[tag (u32le), payload]` where bits `31..28` identify the symmetric message kind (`0x1`=DAP request, `0x2`=DAP response, `0x3`=stream control request, `0x4`=stream control response, `0x5`=stream batch data, `0x6`=link control `READY` handshake) and bit `27` marks native-backend fast activity indication. Either end of the SLE link can initiate requests and serve local SWD symmetrically.
+  - **Air Frame**: `[tag (u32le), payload]` where bits `31..28` identify the symmetric message kind (`0x1`=DAP request, `0x2`=DAP response, `0x3`=stream control request, `0x4`=stream control response, `0x5`=stream batch data, `0x6`=link control `READY` handshake, `0x7`=raw UART2/UART0 passthrough data with direction bits `27..24` `0x1=FROM_UART0` / `0x2=FROM_UART2`, `0x8`=UART passthrough `PAUSE`/`RESUME` control) and bit `27` marks native-backend fast activity indication on DAP frames. Either end of the SLE link can initiate requests and serve local SWD or UART symmetrically.
 
 ---
 
@@ -191,17 +192,16 @@ Matches the OpenOCD CMSIS-DAP TCP backend protocol over port `4441`, extended wi
 
 ## 5. WS2812 RGB Status LED (GPIO 05)
 
-Steady states (`IDLE`, `WIRED`, `SLE READY`, `WIFI READY`, `ERROR`) snap immediately with a single 24-bit pixel write and perform **zero** 30 µs IRQ-off writes while steady:
+Steady states (`WIRED`, `SLE READY`, `WIFI READY`, `ERROR`) snap immediately with a single 24-bit pixel write and perform **zero** 30 µs IRQ-off writes while steady:
 
 | Priority | Mode / State | Color & Pattern |
 | ---: | --- | --- |
-| 1 | Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) or BOOT-button IDLE confirmation | Fast-pulsing white (steady white during active autonomous streaming) |
+| 1 | Identify (`AT+E5ID` / `BIN_CMD_IDENTIFY`) or BOOT-button mode switch confirmation | Fast-pulsing white (steady white during active autonomous streaming) |
 | 2 | Boot alive (`300 ms` on power-up) | Soft white fade-in pulse |
-| 3 | Error / alert (SWD fault, Wi-Fi `RETRY`, stream failure) | Steady red |
-| 4 | `IDLE` mode | Steady soft **Green** |
-| 5 | `WIRED` mode | Steady **Cyan** (brighter during active SWD/streaming) |
-| 6 | `SLE` mode | **Blue**: slow breath (searching), double-pulse (connecting), steady (link `READY`, brighter during active SWD/streaming) |
-| 7 | `WIFI` mode | **Warm Amber**: slow breath (`JOINING`/`DHCP`), steady (`READY`, brighter during active SWD/streaming) |
+| 3 | Error / alert (SWD fault, Wi-Fi `RETRY`, stream failure, unconfigured `WIFI` triple-click) | Steady red |
+| 4 | `WIRED` mode (default) | Steady **Cyan** (brighter during active SWD/streaming) |
+| 5 | `SLE` mode | **Blue**: slow breath (searching), double-pulse (connecting), steady (link `READY`, brighter during active SWD/streaming) |
+| 6 | `WIFI` mode | **Warm Amber**: slow breath (`JOINING`/`DHCP`), steady (`READY`, brighter during active SWD/streaming) |
 
 ## 6. USB/IP and TCP Access to a Shared Backend
 

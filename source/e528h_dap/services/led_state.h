@@ -14,7 +14,7 @@
 
 /* WS2812 pixel encoding is 24-bit GRB (bits 23..16 = G, 15..8 = R, 7..0 = B). */
 #define E528H_LED_COLOR_OFF        0x000000U
-#define E528H_LED_COLOR_READY      0x060000U /* Soft green: IDLE mode. */
+#define E528H_LED_COLOR_READY      0x060000U /* Soft green: legacy IDLE fallback. */
 #define E528H_LED_COLOR_ERROR      0x001600U /* Red: Wi-Fi, SWD, or UART error. */
 #define E528H_LED_COLOR_SWD_UART   0x0A000CU /* Bright cyan: WIRED mode / wired SWD active. */
 #define E528H_LED_COLOR_SWD_SLE    0x000010U /* Bright blue: SLE ready / SLE SWD active. */

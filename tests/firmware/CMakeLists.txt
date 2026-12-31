@@ -170,3 +170,8 @@ near_dap_add_fw_test(test_service_resources
 )
 target_include_directories(test_service_resources PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 target_compile_definitions(test_service_resources PRIVATE E528H_ENABLE_TEST_SERVICES=1)
+
+near_dap_add_fw_test(test_uart_bridge
+    "${CMAKE_CURRENT_LIST_DIR}/test_uart_bridge.c"
+    "${NEAR_DAP_FW_DIR}/transport/uart_bridge_state.c"
+)

@@ -30,7 +30,7 @@ static e528h_mode_t migrate_v1_mode(uint8_t v1_boot_mode, uint8_t v1_mode)
     if (v1_mode == 0U && (v1_boot_mode == 1U || v1_boot_mode == 2U)) {
         return E528H_MODE_SLE;
     }
-    return E528H_MODE_IDLE;
+    return E528H_MODE_DEFAULT;
 }
 
 bool e528h_nv_config_load(const uint8_t raw[16], e528h_nv_config_t *out, bool *migrated_out)
@@ -44,7 +44,7 @@ bool e528h_nv_config_load(const uint8_t raw[16], e528h_nv_config_t *out, bool *m
     (void)memset(out, 0, sizeof(*out));
     out->magic = E528H_NV_MAGIC;
     out->version = E528H_NV_VERSION;
-    out->mode = (uint8_t)E528H_MODE_IDLE;
+    out->mode = (uint8_t)E528H_MODE_DEFAULT;
 
     if (raw == NULL) {
         return false;
@@ -60,6 +60,12 @@ bool e528h_nv_config_load(const uint8_t raw[16], e528h_nv_config_t *out, bool *m
         (void)memcpy(&parsed, raw, sizeof(parsed));
         if (!e528h_nv_config_valid(&parsed)) {
             return false;
+        }
+        if (parsed.mode == (uint8_t)E528H_MODE_IDLE) {
+            parsed.mode = (uint8_t)E528H_MODE_DEFAULT;
+            if (migrated_out != NULL) {
+                *migrated_out = true;
+            }
         }
         *out = parsed;
         return true;
@@ -91,7 +97,7 @@ void e528h_nv_config_update(e528h_nv_config_t *cfg, e528h_mode_t mode, const uin
     }
     cfg->magic = E528H_NV_MAGIC;
     cfg->version = E528H_NV_VERSION;
-    cfg->mode = e528h_mode_is_valid((uint8_t)mode) ? (uint8_t)mode : (uint8_t)E528H_MODE_IDLE;
+    cfg->mode = (uint8_t)e528h_mode_normalize((uint8_t)mode);
     cfg->reserved = 0U;
     cfg->pad[0] = 0U;
     cfg->pad[1] = 0U;

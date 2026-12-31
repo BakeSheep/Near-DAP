@@ -16,12 +16,14 @@
  * session may reserve a circular RX DMA channel. */
 #define E528H_BOARD_SLE_RX_DMA 1U
 #define E528H_BOARD_UART1_BUS 1U /* Reserved for SWD: RX1=SWDIO, TX1 forced high-Z. */
-#define E528H_BOARD_UART2_BUS 2U /* Candidate only (default GPIO7/GPIO8); not initialized by default. */
+#define E528H_BOARD_UART2_BUS 2U /* Target UART passthrough bridge (GPIO_07=RX2, GPIO_08=TX2, 115200 8N1). */
 
 #define E528H_BOARD_PIN_BOOT_BTN 3U
 #define E528H_BOARD_PIN_LED 5U
-#define E528H_BOARD_PIN_UART2_CAND_A 7U
-#define E528H_BOARD_PIN_UART2_CAND_B 8U
+#define E528H_BOARD_PIN_UART2_RX 7U
+#define E528H_BOARD_PIN_UART2_TX 8U
+#define E528H_BOARD_PIN_UART2_CAND_A E528H_BOARD_PIN_UART2_RX
+#define E528H_BOARD_PIN_UART2_CAND_B E528H_BOARD_PIN_UART2_TX
 #define E528H_BOARD_PIN_SWCLK 12U
 #define E528H_BOARD_PIN_NRESET 13U
 #define E528H_BOARD_PIN_TX1_HIZ 15U

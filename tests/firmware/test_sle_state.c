@@ -17,18 +17,18 @@ static void test_nv_config_v2_and_v1_migration(void)
     TEST_CHECK(sizeof(saved) == 16U);
     TEST_CHECK(!e528h_nv_config_valid(&saved));
 
-    /* Blank flash defaults to IDLE with migrated=false. */
+    /* Blank flash defaults to WIRED with migrated=false. */
     uint8_t blank[16];
     (void)memset(blank, 0xFF, sizeof(blank));
     e528h_nv_config_t loaded;
     bool migrated = true;
     TEST_CHECK(!e528h_nv_config_load(blank, &loaded, &migrated));
-    TEST_CHECK(!migrated && loaded.mode == E528H_MODE_IDLE && loaded.peer_pinned == 0U);
+    TEST_CHECK(!migrated && loaded.mode == E528H_MODE_WIRED && loaded.peer_pinned == 0U);
 
-    /* v2 round-trip preserves mode & peer independently. */
+    /* v2 round-trip preserves active modes & peer independently. */
     e528h_nv_config_update(&saved, E528H_MODE_SLE, peer, true);
     TEST_CHECK(e528h_nv_config_valid(&saved));
-    const e528h_mode_t modes[] = { E528H_MODE_IDLE, E528H_MODE_WIRED, E528H_MODE_SLE, E528H_MODE_WIFI };
+    const e528h_mode_t modes[] = { E528H_MODE_WIRED, E528H_MODE_SLE, E528H_MODE_WIFI };
     for (size_t i = 0U; i < sizeof(modes) / sizeof(modes[0]); i++) {
         e528h_nv_config_update(&saved, modes[i], NULL, false);
         uint8_t raw[16];
@@ -38,7 +38,15 @@ static void test_nv_config_v2_and_v1_migration(void)
         TEST_CHECK(loaded.peer_pinned == 1U && memcmp(loaded.peer_addr, peer, 6U) == 0);
     }
 
-    /* v1 migration: HOST/TARGET -> SLE, WIRED -> WIRED, WIFI -> WIFI, DEFAULT+AUTO -> IDLE. */
+    /* Legacy v2 IDLE record migrates to WIRED while preserving peer pin. */
+    saved.mode = (uint8_t)E528H_MODE_IDLE;
+    uint8_t legacy_v2_idle[16];
+    (void)memcpy(legacy_v2_idle, &saved, sizeof(legacy_v2_idle));
+    TEST_CHECK(e528h_nv_config_load(legacy_v2_idle, &loaded, &migrated));
+    TEST_CHECK(migrated && loaded.mode == E528H_MODE_WIRED &&
+               loaded.peer_pinned == 1U && memcmp(loaded.peer_addr, peer, 6U) == 0);
+
+    /* v1 migration: HOST/TARGET -> SLE, WIRED -> WIRED, WIFI -> WIFI, DEFAULT+AUTO -> WIRED. */
     uint8_t v1[16];
     (void)memset(v1, 0, sizeof(v1));
     uint32_t magic = E528H_NV_MAGIC;
@@ -66,7 +74,7 @@ static void test_nv_config_v2_and_v1_migration(void)
 
     v1[5] = 0U; v1[7] = 0U; /* v1 DEFAULT + AUTO */
     TEST_CHECK(e528h_nv_config_load(v1, &loaded, &migrated));
-    TEST_CHECK(migrated && loaded.mode == E528H_MODE_IDLE);
+    TEST_CHECK(migrated && loaded.mode == E528H_MODE_WIRED);
 }
 
 static void test_symmetric_sle_rendezvous(void)

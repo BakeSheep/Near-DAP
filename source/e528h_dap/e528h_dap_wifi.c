@@ -1363,7 +1363,7 @@ static bool clear_saved_reserved(void)
     ip4_addr_set_zero(&g_address);
     osal_mutex_unlock(&g_wifi_mutex);
     shutdown_active_client_if_any();
-    return e528h_dap_mode() != E528H_MODE_WIFI || e528h_dap_apply_reserved_mode(E528H_MODE_IDLE, true);
+    return e528h_dap_mode() != E528H_MODE_WIFI || e528h_dap_apply_reserved_mode(E528H_MODE_WIRED, true);
 }
 
 bool e528h_dap_wifi_clear_saved(void)
